@@ -1,0 +1,372 @@
+use serde_json::json;
+use sq_alpha::{
+    domain::{
+        draft::{AutomatedState, CurrentnessStage, ReviewChecklist, ValidationContext},
+        ids::content_hash,
+    },
+    editorial::{
+        journal::{ReceivedAttempt, RevisionRecord},
+        short::{brief::ShortBrief, plan::ShortPlan, render, validate::ShortPostValidator},
+    },
+    providers::{CompletionResponse, FinishCategory, PrivateBytes, ResponseMetadata, TokenUsage},
+    retry::Operation,
+    storage::{
+        repository::{self, Command},
+        sqlite::Store,
+    },
+    telegram::{
+        client::{Identity, SentMessage},
+        deliver::SendEvent,
+    },
+};
+use std::{
+    process::{Command as Process, Output},
+    sync::Arc,
+    time::Duration,
+};
+
+fn invoke(project: &std::path::Path, args: &[&str]) -> Output {
+    Process::new(env!("CARGO_BIN_EXE_sq-alpha"))
+        .arg("--project-dir")
+        .arg(project)
+        .args(["--env-file", "absent.fixture"])
+        .args(args)
+        .env_remove("COARENA_API_KEY")
+        .env_remove("TELEGRAM_BOT_TOKEN")
+        .env_remove("TELEGRAM_CHAT_ID")
+        .output()
+        .unwrap()
+}
+fn succeeds(project: &std::path::Path, args: &[&str]) -> String {
+    let output = invoke(project, args);
+    assert!(
+        output.status.success(),
+        "{}: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+fn fixture(project: &std::path::Path) -> String {
+    succeeds(project, &["init"]);
+    let now = chrono::Utc::now();
+    let path = project.join("state");
+    let mut store = Store::open(&path, now.timestamp_millis()).unwrap();
+    let raw=json!({"schema_version":1,"opportunities":[{"id":"synthetic","project":"Example","kind":"free_mint","what_is_free":"biaya mint","deadline":null,"supply":null,"costs":"gas_only","official_url":"https://example.org/","verification_url":"https://example.org/source","verified_at":now.to_rfc3339(),"verified_by":"test reviewer"}]}).to_string();
+    repository::enqueue(
+        &path,
+        "import-fixture",
+        &Command::Import { raw },
+        now.timestamp_millis(),
+    )
+    .unwrap();
+    repository::enqueue(
+        &path,
+        "draft-fixture",
+        &Command::Draft {
+            format: "short".into(),
+            lane: "opportunity".into(),
+            opportunity: Some("synthetic".into()),
+        },
+        now.timestamp_millis(),
+    )
+    .unwrap();
+    store
+        .process_commands(now.timestamp_millis(), 100, 20)
+        .unwrap();
+    let snapshot: i64 = store
+        .read()
+        .query_row("SELECT snapshot_id FROM opportunities", [], |r| r.get(0))
+        .unwrap();
+    let evidence = Arc::new(repository::load_snapshot(store.read(), snapshot).unwrap());
+    store
+        .bind_evidence(&store.job(1).unwrap(), &evidence, now.timestamp_millis())
+        .unwrap();
+    let brief = ShortBrief::opportunity(evidence.clone()).unwrap();
+    let plan = ShortPlan {
+        schema_version: 1,
+        factual_frame_id: brief.frame_id().into(),
+        commentary: vec!["Gue nyimak catatan ini pelan-pelan.".into()],
+        emoji: None,
+    };
+    let copy = render::render(&plan, &brief).unwrap();
+    let context =
+        ValidationContext {
+            now,
+            stage: CurrentnessStage::Generation,
+            active_opportunity_version:
+                if let sq_alpha::domain::evidence::EvidenceData::Opportunity(o) = evidence.data() {
+                    Some(o.version_hash().into())
+                } else {
+                    None
+                },
+            delivered: Vec::new(),
+        };
+    let report = ShortPostValidator::validate(&plan, &copy, &brief, &context);
+    assert!(report.passed);
+    let attempt = store
+        .reserve_operation(
+            Some(&store.job(1).unwrap()),
+            Operation::ModelPost,
+            json!({}),
+            now.timestamp_millis(),
+            8,
+            6000,
+        )
+        .unwrap();
+    let raw = serde_json::to_string(&plan).unwrap();
+    let response = CompletionResponse {
+        raw_response: PrivateBytes::new(raw.as_bytes().to_vec()),
+        assistant_content: raw,
+        returned_model: "gpt-6-luna".into(),
+        provider_request_id: None,
+        finish: FinishCategory::Complete,
+        usage: TokenUsage::default(),
+        reported_cost_usd: None,
+        estimated_cost_usd: None,
+        elapsed: Duration::ZERO,
+        effective_output_tokens: 4096,
+        allowance_reduced: false,
+        metadata: ResponseMetadata::default(),
+    };
+    store
+        .save_candidate(
+            &store.job(1).unwrap(),
+            attempt,
+            &ReceivedAttempt::Response(Box::new(response)),
+            now.timestamp_millis(),
+        )
+        .unwrap();
+    let job = store.job(1).unwrap();
+    let record = RevisionRecord {
+        job_id: "1".into(),
+        expected_version: job.version as u32,
+        format: "short",
+        lane: brief.lane(),
+        snapshot_hash: evidence.hash().into(),
+        copy: copy.text.clone(),
+        segments: copy.segments,
+        report,
+        state: AutomatedState::Validated,
+        checklist: ReviewChecklist::default(),
+        prompt_hash: "synthetic-prompt".into(),
+        renderer_version: render::SHORT_RENDERER_VERSION,
+    };
+    store
+        .commit_revision(&job, &record, now.timestamp_millis())
+        .unwrap();
+    store
+        .telegram_setup(
+            &Identity {
+                bot_id: 99,
+                destination: "synthetic-destination".into(),
+            },
+            now.timestamp_millis(),
+        )
+        .unwrap();
+    for index in 0..3 {
+        let at = now.timestamp_millis() + index * 1000;
+        let task = store
+            .reserve_send("synthetic-destination", at)
+            .unwrap()
+            .unwrap();
+        let message = SentMessage {
+            message_id: 100 + index,
+            date: now.timestamp(),
+            payload_hash: content_hash(task.payload.as_bytes()),
+        };
+        store
+            .finish_send(
+                &SendEvent {
+                    task,
+                    result: Ok(message),
+                    panicked: false,
+                },
+                at,
+            )
+            .unwrap();
+    }
+    copy.text
+}
+
+#[test]
+fn review_edit_regenerate_resend_retry_and_editable_export_use_cli_inbox() {
+    let project = tempfile::tempdir().unwrap();
+    let copy = fixture(project.path());
+    let path = project.path();
+    succeeds(
+        path,
+        &[
+            "--request-id",
+            "approve",
+            "review",
+            "1",
+            "--revision",
+            "1",
+            "--ready",
+        ],
+    );
+    succeeds(path, &["run", "--once"]);
+    assert!(succeeds(
+        path,
+        &[
+            "--request-id",
+            "approve",
+            "review",
+            "1",
+            "--revision",
+            "1",
+            "--ready"
+        ]
+    )
+    .contains("Already applied"));
+    let replacement = copy.replace(
+        "Gue nyimak catatan ini pelan-pelan.",
+        "Gue membaca catatan ini dengan tenang.",
+    );
+    succeeds(path, &["edit", "1", "--text", &replacement]);
+    succeeds(path, &["run", "--once"]);
+    let exported = succeeds(path, &["export", "--editable", "1"]);
+    assert_eq!(exported.trim_end(), replacement);
+    let invalid = copy.replace("Gue nyimak catatan ini pelan-pelan.", "Gue beli sekarang.");
+    succeeds(
+        path,
+        &[
+            "--request-id",
+            "invalid-edit",
+            "review",
+            "1",
+            "--revision",
+            "2",
+            "--edit",
+            &invalid,
+        ],
+    );
+    succeeds(path, &["run", "--once"]);
+    assert_eq!(
+        invoke(
+            path,
+            &[
+                "--request-id",
+                "invalid-edit",
+                "review",
+                "1",
+                "--revision",
+                "2",
+                "--edit",
+                &invalid
+            ]
+        )
+        .status
+        .code(),
+        Some(3)
+    );
+    let replacement = replacement.replace("membaca", "melihat");
+    succeeds(
+        path,
+        &["review", "1", "--revision", "2", "--edit", &replacement],
+    );
+    succeeds(path, &["run", "--once"]);
+    succeeds(
+        path,
+        &[
+            "--request-id",
+            "stale",
+            "review",
+            "1",
+            "--revision",
+            "1",
+            "--ready",
+        ],
+    );
+    succeeds(path, &["run", "--once"]);
+    assert_eq!(
+        invoke(
+            path,
+            &[
+                "--request-id",
+                "stale",
+                "review",
+                "1",
+                "--revision",
+                "1",
+                "--ready"
+            ]
+        )
+        .status
+        .code(),
+        Some(4)
+    );
+    succeeds(
+        path,
+        &[
+            "review",
+            "1",
+            "--revision",
+            "4",
+            "--reject",
+            "--reason",
+            "Revise the angle.",
+        ],
+    );
+    succeeds(path, &["regenerate", "1"]);
+    succeeds(path, &["delivery", "--resend", "1"]);
+    succeeds(path, &["run", "--once"]);
+    let mut store =
+        Store::open(&path.join("state"), chrono::Utc::now().timestamp_millis()).unwrap();
+    assert_eq!(store.job(2).unwrap().stage, "evidence_ready");
+    let job = store.job(2).unwrap();
+    store
+        .transition(
+            &job,
+            "input_failed",
+            "synthetic terminal failure",
+            job.not_before,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .unwrap();
+    drop(store);
+    succeeds(path, &["retry", "2"]);
+    succeeds(path, &["run", "--once"]);
+    let c = rusqlite::Connection::open(path.join("state/sq-alpha.sqlite3")).unwrap();
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM jobs WHERE parent_job IS NOT NULL",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        2
+    );
+    assert_eq!(
+        c.query_row("SELECT current_revision FROM drafts WHERE id=1", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap(),
+        4
+    );
+    assert_eq!(
+        c.query_row(
+            "SELECT count(*) FROM attempts WHERE operation='model'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        c.query_row("SELECT count(*) FROM human_submissions", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        invoke(
+            path,
+            &["review", "1", "--revision", "4", "--ready", "--reject"]
+        )
+        .status
+        .code(),
+        Some(2)
+    );
+}

@@ -1,0 +1,438 @@
+//! One bounded raw Bot API request per call. Errors never retain token URLs.
+use crate::{
+    clock::Clock,
+    config::{Settings, TelegramSecrets},
+    providers::DeliveryCertainty,
+    retry::{self, Failure, FailureKind},
+};
+use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{io::Read, sync::Arc, time::Duration};
+
+#[derive(Clone, Serialize)]
+pub struct TelegramError {
+    pub code: &'static str,
+    pub failure: Failure,
+    pub http_status: Option<u16>,
+    pub retry_after_invalid: bool,
+    pub body_complete: bool,
+    pub bytes_observed: usize,
+    #[serde(skip)]
+    pub raw: Vec<u8>,
+}
+impl std::fmt::Debug for TelegramError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TelegramError")
+            .field("code", &self.code)
+            .field("failure", &self.failure)
+            .field("http_status", &self.http_status)
+            .field("body_complete", &self.body_complete)
+            .finish_non_exhaustive()
+    }
+}
+impl std::fmt::Display for TelegramError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Telegram {}", self.code)
+    }
+}
+impl std::error::Error for TelegramError {}
+impl TelegramError {
+    pub fn new(code: &'static str, kind: FailureKind, certainty: DeliveryCertainty) -> Self {
+        Self {
+            code,
+            failure: Failure {
+                kind,
+                certainty,
+                retry_after: None,
+                reset_at: None,
+            },
+            http_status: None,
+            retry_after_invalid: false,
+            body_complete: false,
+            bytes_observed: 0,
+            raw: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SentMessage {
+    pub message_id: i64,
+    pub date: i64,
+    pub payload_hash: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Identity {
+    pub bot_id: i64,
+    pub destination: String,
+}
+#[derive(Debug, Clone)]
+pub struct UpdateBatch {
+    pub updates: Vec<Value>,
+}
+
+pub(crate) fn safe_error_body(bytes: &[u8]) -> Vec<u8> {
+    // Escaped strings and malformed JSON cannot be made safe by literal replacement.
+    // The typed error keeps classification; provenance retains only a bounded receipt.
+    json!({"redacted":true,"captured_bytes":bytes.len(),"captured_sha256":crate::domain::ids::content_hash(bytes)}).to_string().into_bytes()
+}
+
+#[derive(Clone)]
+pub struct TelegramClient {
+    http: Client,
+    base: String,
+    secrets: TelegramSecrets,
+    clock: Arc<dyn Clock>,
+    send_timeout: Duration,
+    setup_timeout: Duration,
+    poll_timeout: Duration,
+    max_updates: usize,
+}
+impl std::fmt::Debug for TelegramClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TelegramClient([REDACTED])")
+    }
+}
+impl TelegramClient {
+    pub fn new(
+        settings: &Settings,
+        secrets: TelegramSecrets,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, TelegramError> {
+        Self::construct(settings, secrets, clock, "https://api.telegram.org".into())
+    }
+    fn construct(
+        settings: &Settings,
+        secrets: TelegramSecrets,
+        clock: Arc<dyn Clock>,
+        base: String,
+    ) -> Result<Self, TelegramError> {
+        let http = Client::builder()
+            .connect_timeout(Duration::from_secs(settings.http.connect_timeout_seconds))
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .no_proxy()
+            .build()
+            .map_err(|_| {
+                TelegramError::new(
+                    "CLIENT_UNAVAILABLE",
+                    FailureKind::Transport,
+                    DeliveryCertainty::NotDispatched,
+                )
+            })?;
+        Ok(Self {
+            http,
+            base,
+            secrets,
+            clock,
+            send_timeout: Duration::from_secs(settings.http.telegram_send_timeout_seconds),
+            setup_timeout: Duration::from_secs(settings.http.telegram_setup_timeout_seconds),
+            poll_timeout: Duration::from_secs(settings.http.telegram_poll_timeout_seconds),
+            max_updates: settings.http.telegram_updates_max_bytes,
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn loopback(
+        settings: &Settings,
+        secrets: TelegramSecrets,
+        clock: Arc<dyn Clock>,
+        base: String,
+    ) -> Self {
+        let url = reqwest::Url::parse(&base).unwrap();
+        assert_eq!(url.scheme(), "http");
+        assert_eq!(url.host_str(), Some("127.0.0.1"));
+        Self::construct(settings, secrets, clock, base).unwrap()
+    }
+    pub fn destination(&self) -> String {
+        self.secrets.fingerprint()
+    }
+    pub(crate) fn chat(&self) -> i64 {
+        self.secrets.chat
+    }
+
+    fn request(
+        &self,
+        method: &'static str,
+        body: Value,
+        timeout: Duration,
+        sending: bool,
+    ) -> Result<Value, TelegramError> {
+        self.request_until(method, body, timeout, sending, None)
+    }
+    fn request_until(
+        &self,
+        method: &'static str,
+        body: Value,
+        timeout: Duration,
+        sending: bool,
+        expires_at: Option<i64>,
+    ) -> Result<Value, TelegramError> {
+        let certainty = if sending {
+            DeliveryCertainty::OutcomeUnknown
+        } else {
+            DeliveryCertainty::NotDispatched
+        };
+        let request = self
+            .http
+            .post(format!(
+                "{}/bot{}/{method}",
+                self.base,
+                self.secrets.token.expose()
+            ))
+            .timeout(timeout)
+            .json(&body);
+        if expires_at.is_some_and(|expires| self.clock.now_utc().timestamp_millis() >= expires) {
+            return Err(TelegramError::new(
+                "DELIVERY_EXPIRED",
+                FailureKind::InvalidInput,
+                DeliveryCertainty::NotDispatched,
+            ));
+        }
+        let mut response = request.send().map_err(|e| {
+            TelegramError::new(
+                if e.is_timeout() {
+                    "TIMEOUT"
+                } else {
+                    "TRANSPORT"
+                },
+                if e.is_timeout() {
+                    FailureKind::Timeout
+                } else {
+                    FailureKind::Transport
+                },
+                certainty,
+            )
+        })?;
+        let status = response.status().as_u16();
+        let now = self.clock.now_utc();
+        let header = response.headers().get(reqwest::header::RETRY_AFTER);
+        let header_due = header
+            .and_then(|h| h.to_str().ok())
+            .and_then(|h| retry::parse_retry_after(h, now));
+        let invalid = header.is_some() && header_due.is_none();
+        let limit = if method == "getUpdates" {
+            self.max_updates
+        } else {
+            65536
+        };
+        let mut bytes = Vec::new();
+        let complete = response
+            .by_ref()
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
+            .is_ok()
+            && bytes.len() <= limit;
+        let observed = bytes.len();
+        bytes.truncate(limit);
+        // Telegram may echo a token or destination in error descriptions. Retain only
+        // bounded, redacted diagnostics; never format a reqwest error or remote description.
+        let safe = safe_error_body(&bytes);
+        let mut error = TelegramError::new(
+            "MALFORMED_RESPONSE",
+            FailureKind::MalformedResponse,
+            certainty,
+        );
+        error.http_status = Some(status);
+        error.retry_after_invalid = invalid;
+        error.failure.retry_after = header_due;
+        error.body_complete = complete;
+        error.bytes_observed = observed;
+        error.raw = safe;
+        if !complete {
+            return Err(error);
+        }
+        let value: Value = serde_json::from_slice(&bytes).map_err(|_| error.clone())?;
+        if status >= 500 {
+            error.code = "SERVICE_UNAVAILABLE";
+            error.failure.kind = FailureKind::Http(status);
+            return Err(error);
+        }
+        if value["ok"] == false {
+            let code = value["error_code"]
+                .as_u64()
+                .and_then(|c| u16::try_from(c).ok())
+                .unwrap_or(status);
+            error.code = "REJECTED";
+            if method == "editMessageText"
+                && code == 400
+                && value["description"]
+                    .as_str()
+                    .is_some_and(|description| description.contains("message is not modified"))
+            {
+                error.code = "MESSAGE_NOT_MODIFIED";
+            }
+            error.failure.kind = match code {
+                429 => FailureKind::FloodControl,
+                409 => FailureKind::WebhookConflict,
+                other => FailureKind::Http(other),
+            };
+            error.failure.certainty = DeliveryCertainty::ResponseReceived;
+            let parameter = value["parameters"]["retry_after"]
+                .as_u64()
+                .and_then(|s| i64::try_from(s).ok())
+                .filter(|s| *s <= i64::MAX / 1000)
+                .and_then(|s| now.checked_add_signed(chrono::TimeDelta::seconds(s)));
+            error.retry_after_invalid |=
+                value["parameters"].get("retry_after").is_some() && parameter.is_none();
+            error.failure.retry_after = header_due.into_iter().chain(parameter).max();
+            // Only a documented parsed rejection proves a send was rejected.
+            if sending && !matches!(code, 400 | 401 | 403 | 429) {
+                error.failure.certainty = DeliveryCertainty::OutcomeUnknown;
+                error.failure.kind = FailureKind::MalformedResponse;
+            }
+            return Err(error);
+        }
+        if !(200..300).contains(&status) || value["ok"] != true || value.get("result").is_none() {
+            return Err(error);
+        }
+        Ok(value["result"].clone())
+    }
+    pub fn setup(&self) -> Result<Identity, TelegramError> {
+        let me = self.request("getMe", json!({}), self.setup_timeout, false)?;
+        let bot_id = me["id"]
+            .as_i64()
+            .filter(|id| *id > 0)
+            .filter(|_| me["is_bot"] == true)
+            .ok_or_else(|| {
+                TelegramError::new(
+                    "BOT_IDENTITY_INVALID",
+                    FailureKind::InvalidInput,
+                    DeliveryCertainty::ResponseReceived,
+                )
+            })?;
+        let chat = self.request(
+            "getChat",
+            json!({"chat_id": self.secrets.chat}),
+            self.setup_timeout,
+            false,
+        )?;
+        if chat["id"].as_i64() != Some(self.secrets.chat) || chat["type"] != "private" {
+            return Err(TelegramError::new(
+                "PRIVATE_RECIPIENT_REQUIRED",
+                FailureKind::InvalidInput,
+                DeliveryCertainty::ResponseReceived,
+            ));
+        }
+        let webhook = self.request("getWebhookInfo", json!({}), self.setup_timeout, false)?;
+        if webhook["url"].as_str() != Some("") {
+            return Err(TelegramError::new(
+                "WEBHOOK_CONFLICT",
+                FailureKind::WebhookConflict,
+                DeliveryCertainty::ResponseReceived,
+            ));
+        }
+        Ok(Identity {
+            bot_id,
+            destination: self.destination(),
+        })
+    }
+    pub fn send(&self, text: &str) -> Result<SentMessage, TelegramError> {
+        self.send_or_edit(text, None, None)
+    }
+    pub fn edit(&self, text: &str, message: i64) -> Result<SentMessage, TelegramError> {
+        self.send_or_edit(text, Some(message), None)
+    }
+    pub(crate) fn send_before(
+        &self,
+        text: &str,
+        message: Option<i64>,
+        expires_at: i64,
+    ) -> Result<SentMessage, TelegramError> {
+        self.send_or_edit(text, message, Some(expires_at))
+    }
+    fn send_or_edit(
+        &self,
+        text: &str,
+        message: Option<i64>,
+        expires_at: Option<i64>,
+    ) -> Result<SentMessage, TelegramError> {
+        if !super::package::bounded(text) {
+            return Err(TelegramError::new(
+                "PAYLOAD_INVALID",
+                FailureKind::InvalidInput,
+                DeliveryCertainty::NotDispatched,
+            ));
+        }
+        let mut body = json!({"chat_id": self.secrets.chat, "text": text, "link_preview_options": {"is_disabled": true}, "protect_content": false});
+        if let Some(message) = message {
+            body["message_id"] = json!(message);
+        }
+        let value = match self.request_until(
+            if message.is_some() {
+                "editMessageText"
+            } else {
+                "sendMessage"
+            },
+            body,
+            self.send_timeout,
+            true,
+            expires_at,
+        ) {
+            Ok(value) => value,
+            Err(error) if error.code == "MESSAGE_NOT_MODIFIED" => {
+                return Ok(SentMessage {
+                    message_id: message.unwrap(),
+                    date: self.clock.now_utc().timestamp(),
+                    payload_hash: crate::domain::ids::content_hash(text.as_bytes()),
+                })
+            }
+            Err(error) => return Err(error),
+        };
+        let id = value["message_id"].as_i64().filter(|id| *id > 0);
+        let date = value["date"].as_i64().filter(|date| *date > 0);
+        if id.is_none()
+            || date.is_none()
+            || value["chat"]["id"].as_i64() != Some(self.secrets.chat)
+            || value["text"].as_str() != Some(text)
+            || message.is_some_and(|expected| id != Some(expected))
+        {
+            return Err(TelegramError::new(
+                "UNCONFIRMED_MESSAGE",
+                FailureKind::MalformedResponse,
+                DeliveryCertainty::OutcomeUnknown,
+            ));
+        }
+        Ok(SentMessage {
+            message_id: id.unwrap(),
+            date: date.unwrap(),
+            payload_hash: crate::domain::ids::content_hash(text.as_bytes()),
+        })
+    }
+    pub fn poll(&self, offset: Option<i64>, once: bool) -> Result<UpdateBatch, TelegramError> {
+        let seconds = if once {
+            0
+        } else {
+            self.poll_timeout.as_secs().saturating_sub(10).min(50)
+        };
+        let mut body = json!({"timeout": seconds, "limit": 20, "allowed_updates": ["message"]});
+        if let Some(offset) = offset {
+            body["offset"] = json!(offset);
+        }
+        let value = self.request("getUpdates", body, self.poll_timeout, false)?;
+        let updates = value
+            .as_array()
+            .filter(|updates| updates.len() <= 20)
+            .ok_or_else(|| {
+                TelegramError::new(
+                    "MALFORMED_UPDATES",
+                    FailureKind::MalformedResponse,
+                    DeliveryCertainty::ResponseReceived,
+                )
+            })?;
+        if updates.iter().any(|u| {
+            u["update_id"]
+                .as_i64()
+                .is_none_or(|id| id < 0 || id == i64::MAX)
+        }) {
+            return Err(TelegramError::new(
+                "MALFORMED_UPDATE_ID",
+                FailureKind::MalformedResponse,
+                DeliveryCertainty::ResponseReceived,
+            ));
+        }
+        Ok(UpdateBatch {
+            updates: updates.clone(),
+        })
+    }
+}

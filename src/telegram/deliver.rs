@@ -1,0 +1,729 @@
+//! Controller-owned delivery transactions and the single bounded sender role.
+use super::{
+    client::{Identity, SentMessage, TelegramClient, TelegramError},
+    package::{self, PackageInput},
+};
+use crate::{
+    app::workers::{dispatch_channel, event_channel},
+    domain::{
+        evidence::EvidenceData,
+        ids::{content_hash, ordered_hash},
+    },
+    retry::{self, Operation, RetryContext, RetryDecision},
+    storage::{
+        repository::{load_snapshot, utc},
+        sqlite::{counter, event, Store, StoreError},
+    },
+};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    sync::mpsc::{Receiver, SyncSender, TryRecvError},
+    thread::JoinHandle,
+};
+
+type DuePartRow = (i64, i64, i64, u32, i64, String, Option<i64>, String);
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TelegramState {
+    pub schema_version: u32,
+    pub identity: Option<Identity>,
+    pub setup_due: i64,
+    pub setup_attempts: u32,
+    pub setup_blocked: bool,
+    pub send_due: i64,
+    pub send_blocked: bool,
+    pub poll_due: i64,
+    pub poll_attempts: u32,
+    pub poll_blocked: bool,
+    pub last_poll: Option<String>,
+    pub last_send: Option<String>,
+    pub last_poll_at: Option<i64>,
+    pub last_send_at: Option<i64>,
+    pub idle_cursor: bool,
+    pub authorized_user: Option<i64>,
+    pub authorized_chat: Option<i64>,
+}
+pub fn state(c: &Connection) -> Result<TelegramState, StoreError> {
+    let raw: String = c.query_row("SELECT telegram_json FROM service_state", [], |r| r.get(0))?;
+    Ok(serde_json::from_str(&raw)?)
+}
+pub(crate) fn save_state(tx: &Transaction<'_>, value: &TelegramState) -> Result<(), StoreError> {
+    tx.execute(
+        "UPDATE service_state SET telegram_json=?1",
+        [serde_json::to_string(value)?],
+    )?;
+    Ok(())
+}
+pub fn current(
+    c: &Connection,
+    draft: i64,
+    revision: u32,
+    now: i64,
+    ready: bool,
+) -> Result<bool, StoreError> {
+    let (format, current, reconcile): (String, Option<u32>, bool) = c.query_row(
+        "SELECT format,current_revision,reconciliation_required FROM drafts WHERE id=?1",
+        [draft],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let clock: bool = c.query_row("SELECT clock_blocked FROM service_state", [], |r| r.get(0))?;
+    if current != Some(revision) || reconcile || clock {
+        return Ok(false);
+    }
+    let table = if format == "short" {
+        "short_revisions"
+    } else {
+        "article_revisions"
+    };
+    let snapshot: i64 = c.query_row(
+        &format!("SELECT snapshot_id FROM {table} WHERE draft_id=?1 AND revision=?2 AND valid=1"),
+        params![draft, revision],
+        |r| r.get(0),
+    )?;
+    let snapshot = load_snapshot(c, snapshot)?;
+    Ok(match snapshot.data() {
+        EvidenceData::Market(observations) => {
+            let age = match (format.as_str(), ready) {
+                ("short", false) => 1800000,
+                ("short", true) => 7200000,
+                (_, false) => 21600000,
+                (_, true) => 86400000,
+            };
+            observations.iter().all(|o| {
+                o.close_time().timestamp_millis() >= now - age
+                    && o.close_time().timestamp_millis() <= now + 300000
+            })
+        }
+        EvidenceData::Opportunity(o) => {
+            let active: Option<String> = c
+                .query_row(
+                    "SELECT version_hash FROM opportunities WHERE external_id=?1 AND active=1",
+                    [o.id()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            o.current_errors(utc(now)?, active.as_deref()).is_empty()
+        }
+    })
+}
+
+fn effective_deadline(
+    c: &Connection,
+    delivery: i64,
+    draft: i64,
+    revision: u32,
+    purpose: &str,
+) -> Result<i64, StoreError> {
+    let mut expires: i64 = c.query_row(
+        "SELECT expires_at FROM outbox_deliveries WHERE id=?1",
+        [delivery],
+        |r| r.get(0),
+    )?;
+    if purpose != "review" {
+        return Ok(expires);
+    }
+    let (format,snapshot):(String,i64)=c.query_row("SELECT f.format,r.snapshot_id FROM drafts f JOIN (SELECT draft_id,revision,snapshot_id FROM short_revisions UNION ALL SELECT draft_id,revision,snapshot_id FROM article_revisions) r ON r.draft_id=f.id AND r.revision=?2 WHERE f.id=?1",params![draft,revision],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    let evidence = load_snapshot(c, snapshot)?;
+    match evidence.data() {
+        EvidenceData::Market(rows) => {
+            let age = if format == "short" {
+                1_800_000
+            } else {
+                21_600_000
+            };
+            for row in rows {
+                expires = expires.min(row.close_time().timestamp_millis().saturating_add(age));
+            }
+        }
+        EvidenceData::Opportunity(opportunity) => {
+            expires = expires.min(
+                opportunity
+                    .verified_at()
+                    .timestamp_millis()
+                    .saturating_add(86_400_000),
+            );
+            if let Some(deadline) = opportunity.deadline() {
+                expires = expires.min(deadline.timestamp_millis());
+            }
+        }
+    }
+    Ok(expires)
+}
+
+fn delivered_duplicate(c: &Connection, delivery: i64) -> Result<Option<i64>, StoreError> {
+    c.query_row("SELECT other.draft_id FROM outbox_deliveries target JOIN drafts own ON own.id=target.draft_id JOIN (SELECT draft_id,revision,content_hash FROM short_revisions WHERE valid=1 UNION ALL SELECT draft_id,revision,content_hash FROM article_revisions WHERE valid=1) content ON content.draft_id=target.draft_id AND content.revision=target.revision JOIN (SELECT draft_id,revision,content_hash FROM short_revisions WHERE valid=1 UNION ALL SELECT draft_id,revision,content_hash FROM article_revisions WHERE valid=1) other ON other.content_hash=content.content_hash JOIN drafts previous ON previous.id=other.draft_id AND previous.format=own.format AND previous.lane=own.lane JOIN outbox_deliveries sent ON sent.draft_id=other.draft_id AND sent.revision=other.revision AND sent.state='delivered' AND sent.package_purpose='review' WHERE target.id=?1 AND target.resend_generation=0 AND target.actor_ref IS NULL AND sent.id!=target.id ORDER BY sent.id LIMIT 1",[delivery],|r|r.get(0)).optional().map_err(Into::into)
+}
+
+/// Called in the passing-revision transaction, including when delivery is unconfigured.
+pub(crate) fn enqueue_package(
+    tx: &Transaction<'_>,
+    draft: i64,
+    revision: u32,
+    now: i64,
+) -> Result<i64, StoreError> {
+    enqueue_new_package(tx, draft, revision, now, 0, None)
+}
+pub(crate) fn enqueue_new_package(
+    tx: &Transaction<'_>,
+    draft: i64,
+    revision: u32,
+    now: i64,
+    generation: i64,
+    actor: Option<&str>,
+) -> Result<i64, StoreError> {
+    let (format,lane,copy,hash,snapshot,expires): (String,String,String,String,i64,i64) = tx.query_row("SELECT d.format,d.lane,r.copy,r.content_hash,r.snapshot_id,d.expires_at FROM drafts d JOIN (SELECT draft_id,revision,copy,content_hash,snapshot_id FROM short_revisions UNION ALL SELECT draft_id,revision,copy,content_hash,snapshot_id FROM article_revisions) r ON r.draft_id=d.id AND r.revision=?2 WHERE d.id=?1", params![draft,revision], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
+    let ns: String = tx.query_row("SELECT review_namespace FROM service_state", [], |r| {
+        r.get(0)
+    })?;
+    let evidence = load_snapshot(tx, snapshot)?;
+    let tg = state(tx)?;
+    let destination = tg
+        .identity
+        .as_ref()
+        .map_or("unconfigured", |i| i.destination.as_str());
+    let parts = package::build(&PackageInput {
+        namespace: &ns,
+        draft,
+        revision,
+        format: &format,
+        lane: &lane,
+        copy: &copy,
+        hash: &hash,
+        provenance: &crate::sources::facts::source_references(&evidence).join("\n"),
+        current_until: expires,
+    })
+    .map_err(|_| StoreError::Input)?;
+    let package_hash = ordered_hash(parts.iter().map(|p| p.payload.clone()));
+    tx.execute("INSERT INTO outbox_deliveries(draft_id,revision,package_purpose,package_hash,destination_fingerprint,state,expires_at,resend_generation,actor_ref) VALUES(?1,?2,'review',?3,?4,?5,?6,?7,?8) ON CONFLICT(draft_id,revision,package_purpose,resend_generation) DO NOTHING", params![draft,revision,package_hash,destination,if tg.identity.is_some(){"pending"}else{"blocked_package"},expires,generation,actor])?;
+    let delivery:i64=tx.query_row("SELECT id FROM outbox_deliveries WHERE draft_id=?1 AND revision=?2 AND package_purpose='review' AND resend_generation=?3",params![draft,revision,generation],|r|r.get(0))?;
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM outbox_parts WHERE delivery_id=?1)",
+        [delivery],
+        |r| r.get(0),
+    )?;
+    if exists {
+        return Ok(delivery);
+    }
+    for (index, part) in parts.iter().enumerate() {
+        tx.execute("INSERT INTO outbox_parts(delivery_id,sequence,purpose,payload,body_start,body_end,payload_hash,state,not_before) VALUES(?1,?2,?3,?4,?5,?6,?7,'pending',?8)", params![delivery,index as i64,part.purpose,part.payload,part.body.as_ref().map(|r|r.start as i64),part.body.as_ref().map(|r|r.end as i64),content_hash(part.payload.as_bytes()),now])?;
+    }
+    let ids: Vec<i64> = tx
+        .prepare("SELECT id FROM outbox_parts WHERE delivery_id=?1 ORDER BY sequence")?
+        .query_map([delivery], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let card = format!(
+        "{}\nDelivery {delivery}; part IDs: {}.",
+        parts[0].payload,
+        ids.iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    if !package::bounded(&card) {
+        return Err(StoreError::Input);
+    }
+    tx.execute(
+        "UPDATE outbox_parts SET payload=?1,payload_hash=?2 WHERE id=?3",
+        params![card, content_hash(card.as_bytes()), ids[0]],
+    )?;
+    let payloads: Vec<String> = tx
+        .prepare("SELECT payload FROM outbox_parts WHERE delivery_id=?1 ORDER BY sequence")?
+        .query_map([delivery], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    tx.execute(
+        "UPDATE outbox_deliveries SET package_hash=?1 WHERE id=?2",
+        params![ordered_hash(payloads), delivery],
+    )?;
+    event(
+        tx,
+        now,
+        "outbox_enqueued",
+        Some(draft),
+        &json!({"draft":draft,"revision":revision,"delivery":delivery}),
+    )?;
+    Ok(delivery)
+}
+
+pub struct SendTask {
+    pub part: i64,
+    pub delivery: i64,
+    pub attempt: i64,
+    pub version: i64,
+    pub payload: String,
+    pub edit: Option<i64>,
+    pub expires_at: i64,
+}
+impl std::fmt::Debug for SendTask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SendTask")
+            .field("part", &self.part)
+            .field("delivery", &self.delivery)
+            .field("attempt", &self.attempt)
+            .finish_non_exhaustive()
+    }
+}
+pub struct SendEvent {
+    pub task: SendTask,
+    pub result: Result<SentMessage, TelegramError>,
+    pub panicked: bool,
+}
+pub struct Sender {
+    dispatch: Option<SyncSender<SendTask>>,
+    pub events: Receiver<SendEvent>,
+    handle: Option<JoinHandle<()>>,
+}
+impl Sender {
+    pub fn start(client: TelegramClient) -> Result<Self, StoreError> {
+        let (dispatch, tasks) = dispatch_channel::<SendTask>();
+        let (results, events) = event_channel();
+        let handle = std::thread::Builder::new()
+            .name("telegram-sender".into())
+            .spawn(move || {
+                while let Ok(task) = tasks.recv() {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        client.send_before(&task.payload, task.edit, task.expires_at)
+                    }));
+                    let panicked = result.is_err();
+                    let result = result.unwrap_or_else(|_| {
+                        Err(TelegramError::new(
+                            "WORKER_PANIC",
+                            crate::retry::FailureKind::Transport,
+                            crate::providers::DeliveryCertainty::OutcomeUnknown,
+                        ))
+                    });
+                    if results
+                        .send(SendEvent {
+                            task,
+                            result,
+                            panicked,
+                        })
+                        .is_err()
+                        || panicked
+                    {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            dispatch: Some(dispatch),
+            events,
+            handle: Some(handle),
+        })
+    }
+    pub fn dispatch(&self, task: SendTask) -> Result<(), StoreError> {
+        if !package::bounded(&task.payload) {
+            return Err(StoreError::Input);
+        }
+        self.dispatch
+            .as_ref()
+            .unwrap()
+            .try_send(task)
+            .map_err(|_| StoreError::Blocked)
+    }
+    pub fn try_event(&self) -> Result<Option<SendEvent>, StoreError> {
+        match self.events.try_recv() {
+            Ok(event) => Ok(Some(event)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(_) => Err(StoreError::Blocked),
+        }
+    }
+    pub fn join(mut self) -> Result<(), StoreError> {
+        self.dispatch.take();
+        if self.handle.take().is_some_and(|h| h.join().is_err()) {
+            return Err(StoreError::Blocked);
+        }
+        Ok(())
+    }
+}
+
+impl Store {
+    pub fn expire_telegram_deliveries(&mut self, now: i64) -> Result<(), StoreError> {
+        let clock_blocked: bool =
+            self.read()
+                .query_row("SELECT clock_blocked FROM service_state", [], |r| r.get(0))?;
+        if clock_blocked {
+            return Ok(());
+        }
+        let expired:Vec<(i64,i64,u32,String)>=self.read().prepare("SELECT id,draft_id,revision,package_purpose FROM outbox_deliveries WHERE expires_at<=?1 AND state IN('pending','sending','retry_wait','blocked_package')")?.query_map([now],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<Result<_,_>>()?;
+        for (delivery, draft, revision, purpose) in expired {
+            self.write(now,"delivery_expired",Some(delivery),json!({"delivery":delivery,"draft":draft,"revision":revision,"reason":"delivery_deadline"}),|tx|{
+                tx.execute("UPDATE outbox_parts SET state='canceled' WHERE delivery_id=?1 AND state='pending'",[delivery])?;
+                tx.execute("UPDATE outbox_deliveries SET state='expired',state_version=state_version+1 WHERE id=?1",[delivery])?;
+                if purpose=="review"{
+                    tx.execute("UPDATE drafts SET lifecycle='expired',state_version=state_version+1 WHERE id=?1 AND current_revision=?2 AND lifecycle IN('awaiting_delivery','delivery_uncertain')",params![draft,revision])?;
+                    if tx.changes()>0{super::review::status(tx,draft,revision,"Delivery expired before the complete review package was confirmed. Do not approve incomplete copy.",now)?;}
+                }Ok(())
+            })?;
+        }
+        Ok(())
+    }
+    pub fn package_legacy_deliveries(&mut self, now: i64) -> Result<(), StoreError> {
+        let pending:Vec<(i64,u32)>=self.read().prepare("SELECT d.draft_id,d.revision FROM outbox_deliveries d JOIN drafts f ON f.id=d.draft_id WHERE d.state='blocked_package' AND f.current_revision=d.revision AND NOT EXISTS(SELECT 1 FROM outbox_parts p WHERE p.delivery_id=d.id)")?.query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<Result<_,_>>()?;
+        for (draft, revision) in pending {
+            self.write(
+                now,
+                "legacy_package_prepared",
+                Some(draft),
+                json!({"revision":revision}),
+                |tx| enqueue_package(tx, draft, revision, now).map(|_| ()),
+            )?;
+        }
+        Ok(())
+    }
+    pub fn reserve_send(
+        &mut self,
+        destination: &str,
+        now: i64,
+    ) -> Result<Option<SendTask>, StoreError> {
+        let waiting_since = std::time::Instant::now();
+        let clock_blocked: bool =
+            self.read()
+                .query_row("SELECT clock_blocked FROM service_state", [], |r| r.get(0))?;
+        if clock_blocked {
+            return Ok(None);
+        }
+        self.expire_telegram_deliveries(now)?;
+        let tg = state(self.read())?;
+        if tg
+            .identity
+            .as_ref()
+            .is_none_or(|i| i.destination != destination)
+            || tg.send_due > now
+            || tg.send_blocked
+        {
+            return Ok(None);
+        }
+        let next:Option<DuePartRow> = self.read().query_row(
+            "SELECT p.id,d.id,d.draft_id,d.revision,d.state_version,p.payload,p.edit_message_id,d.destination_fingerprint FROM outbox_parts p JOIN outbox_deliveries d ON d.id=p.delivery_id JOIN drafts f ON f.id=d.draft_id WHERE p.state='pending' AND p.not_before<=?1 AND p.attempts<5 AND d.state IN('pending','sending','retry_wait') AND d.reconciliation_required=0 AND (d.package_purpose!='review' OR (f.current_revision=d.revision AND f.lifecycle='awaiting_delivery')) AND NOT EXISTS(SELECT 1 FROM outbox_parts earlier WHERE earlier.delivery_id=d.id AND earlier.sequence<p.sequence AND earlier.state!='sent') ORDER BY CASE WHEN d.package_purpose='status' THEN 0 ELSE 1 END,d.id,p.sequence LIMIT 1", [now], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?))).optional()?;
+        let Some((part, delivery, draft, revision, version, payload, edit, bound)) = next else {
+            return Ok(None);
+        };
+        if bound != destination {
+            self.write(now,"delivery_destination_blocked",Some(delivery),json!({"delivery":delivery}),|tx|{tx.execute("UPDATE outbox_deliveries SET state='blocked_destination',state_version=state_version+1 WHERE id=?1",[delivery])?;Ok(())})?;
+            return Ok(None);
+        }
+        let purpose: String = self.read().query_row(
+            "SELECT package_purpose FROM outbox_deliveries WHERE id=?1",
+            [delivery],
+            |r| r.get(0),
+        )?;
+        if purpose == "review" && !current(self.read(), draft, revision, now, false)? {
+            self.write(now,"delivery_expired",Some(delivery),json!({"delivery":delivery,"reason":"source_currentness"}),|tx|{tx.execute("UPDATE outbox_parts SET state='canceled' WHERE delivery_id=?1 AND state='pending'",[delivery])?;tx.execute("UPDATE outbox_deliveries SET state='expired',state_version=state_version+1 WHERE id=?1",[delivery])?;tx.execute("UPDATE drafts SET lifecycle='expired',state_version=state_version+1 WHERE id=?1 AND current_revision=?2",params![draft,revision])?;Ok(())})?;
+            return Ok(None);
+        }
+        let reserved=self.write(now,"send_started",Some(part),json!({"delivery":delivery,"draft":draft,"revision":revision,"before":"pending","after":"sending"}),|tx|{
+            // D28: the dispatch decision uses refreshed time, so a storage wait cannot
+            // outlive the delivery deadline. Only the decision uses refreshed time;
+            // spacing and attempt timestamps keep the caller's `now`, so parts
+            // reserved exactly one spacing interval apart stay reservable (D18).
+            let decision_now=now.saturating_add(waiting_since.elapsed().as_millis().min(i64::MAX as u128) as i64);
+            let expires_at=effective_deadline(tx,delivery,draft,revision,&purpose)?;
+            if decision_now>=expires_at || purpose=="review" && !current(tx,draft,revision,decision_now,false)? {
+                tx.execute("UPDATE outbox_parts SET state='canceled' WHERE delivery_id=?1 AND state='pending'",[delivery])?;
+                tx.execute("UPDATE outbox_deliveries SET state='expired',state_version=state_version+1 WHERE id=?1",[delivery])?;
+                if purpose=="review" { tx.execute("UPDATE drafts SET lifecycle='expired',state_version=state_version+1 WHERE id=?1 AND current_revision=?2",params![draft,revision])?; }
+                event(tx,decision_now,"delivery_expired",Some(delivery),&json!({"reason":"dispatch_deadline"}))?;
+                return Ok(None);
+            }
+            if purpose=="review" {
+                if let Some(previous)=delivered_duplicate(tx,delivery)? {
+                    tx.execute("UPDATE outbox_parts SET state='canceled' WHERE delivery_id=?1 AND state='pending'",[delivery])?;
+                    tx.execute("UPDATE outbox_deliveries SET state='canceled',state_version=state_version+1 WHERE id=?1",[delivery])?;
+                    tx.execute("UPDATE drafts SET lifecycle='superseded',deduplication_ref=?1,state_version=state_version+1 WHERE id=?2 AND current_revision=?3",params![previous,draft,revision])?;
+                    event(tx,now,"delivery_deduplicated",Some(delivery),&json!({"draft":draft,"previous_draft":previous}))?;
+                    return Ok(None);
+                }
+            }
+            let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM outbox_parts WHERE state='sending')",[],|r|r.get(0))?;
+            if active {return Err(StoreError::Blocked);}
+            if tx.execute("UPDATE outbox_deliveries SET state='sending' WHERE id=?1 AND state_version=?2",params![delivery,version])?!=1{return Err(StoreError::Conflict);}
+            tx.execute("INSERT INTO attempts(operation,part_id,expected_version,request_hash,request_json,started_at) VALUES('send',?1,?2,?3,?4,?5)",params![part,version,content_hash(payload.as_bytes()),json!({"schema_version":1,"payload_hash":content_hash(payload.as_bytes()),"edit_message_id":edit}).to_string(),now])?;
+            let attempt=tx.last_insert_rowid();
+            tx.execute("UPDATE outbox_parts SET state='sending',attempts=attempts+1 WHERE id=?1 AND state='pending'",[part])?;
+            let mut tg=state(tx)?;tg.send_due=now+1000;save_state(tx,&tg)?;Ok(Some((attempt,expires_at)))
+        })?;
+        let Some((attempt, expires_at)) = reserved else {
+            return Ok(None);
+        };
+        Ok(Some(SendTask {
+            part,
+            delivery,
+            attempt,
+            version,
+            payload,
+            edit,
+            expires_at,
+        }))
+    }
+    pub fn finish_send(&mut self, result_event: &SendEvent, now: i64) -> Result<(), StoreError> {
+        let task = &result_event.task;
+        self.write(now,"send_result",Some(task.part),json!({"attempt":task.attempt,"delivery":task.delivery,"success":result_event.result.is_ok(),"code":result_event.result.as_ref().err().map(|e|e.code)}),|tx|{
+            let (version,expires,attempts,draft,revision,purpose):(i64,i64,u32,i64,u32,String)=tx.query_row("SELECT d.state_version,d.expires_at,p.attempts,d.draft_id,d.revision,d.package_purpose FROM outbox_parts p JOIN outbox_deliveries d ON d.id=p.delivery_id WHERE p.id=?1",[task.part],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
+            let mut tg=state(tx)?;tg.last_send_at=Some(now);
+            match &result_event.result {
+                Ok(sent)=>{
+                    tx.execute("UPDATE attempts SET outcome='complete',certainty='response_received',finished_at=?1,response_json=?2 WHERE id=?3 AND outcome='in_flight'",params![now,serde_json::to_string(sent)?,task.attempt])?;
+                    if tx.changes()==0{return Ok(());}
+                    tx.execute("UPDATE outbox_parts SET state='sent',telegram_message_id=?1,acknowledgment_source='api' WHERE id=?2 AND state='sending'",params![sent.message_id,task.part])?;
+                    tg.last_send=Some("confirmed".into());
+                    if version==task.version {
+                        let remaining:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM outbox_parts WHERE delivery_id=?1 AND state!='sent')",[task.delivery],|r|r.get(0))?;
+                        tx.execute("UPDATE outbox_deliveries SET state=?1,current_part=current_part+1 WHERE id=?2",params![if remaining{"pending"}else{"delivered"},task.delivery])?;
+                        if !remaining&&purpose=="review" {
+                            tx.execute("UPDATE drafts SET lifecycle='awaiting_review',state_version=state_version+1 WHERE id=?1 AND current_revision=?2 AND lifecycle='awaiting_delivery'",params![draft,revision])?;
+                        }
+                    }
+                    counter(tx,"sq_alpha_telegram_send_total","outcome=\"confirmed\"",1)?;
+                }
+                Err(error)=>{
+                    if matches!(error.failure.kind,crate::retry::FailureKind::Http(401|403)|crate::retry::FailureKind::Authentication){tg.send_blocked=true;}
+                    let key=format!("telegram-part-{}",task.part);
+                    let mut failure=error.failure;
+                    if task.edit.is_some()&&retry::classify(Operation::TelegramSend,failure)==retry::Classification::Uncertain{
+                        failure.kind=crate::retry::FailureKind::Transport;failure.certainty=crate::providers::DeliveryCertainty::NotDispatched;
+                    }
+                    let decision=if error.code=="DELIVERY_EXPIRED" { RetryDecision::Expired } else { retry::decide(Operation::TelegramSend,failure,&RetryContext{operation_id:&key,now:utc(now)?,expires_at:utc(expires)?,dispatched_attempts:attempts,candidate_responses:0,repairs_used:0,request_spacing_until:Some(utc(tg.send_due)?),breaker_until:None}) };
+                    let (part_state,delivery_state,due)=match decision{RetryDecision::RetryAt(at)=>("pending","retry_wait",at.timestamp_millis()),RetryDecision::Uncertain=>("uncertain","uncertain",now),RetryDecision::Expired=>("canceled","expired",now),_=>("failed","failed",now)};
+                    tx.execute("UPDATE attempts SET outcome=?1,certainty=?2,finished_at=?3,http_status=?4,raw=?5,retry_classification=?6,not_before=?7,response_json=?8 WHERE id=?9 AND outcome='in_flight'",params![part_state,if error.code=="DELIVERY_EXPIRED" {"not_dispatched"} else if delivery_state=="uncertain"{"outcome_unknown"}else{"response_received"},now,error.http_status,error.raw,format!("{decision:?}"),due,json!({"schema_version":1,"code":error.code,"failure":error.failure,"body_complete":error.body_complete,"bytes_observed":error.bytes_observed,"retry_after_invalid":error.retry_after_invalid}).to_string(),task.attempt])?;
+                    if tx.changes()==0{return Ok(());}
+                    tx.execute("UPDATE outbox_parts SET state=?1,not_before=?2 WHERE id=?3 AND state='sending'",params![part_state,due,task.part])?;
+                    tg.last_send=Some(if delivery_state=="uncertain"{"uncertain"}else{error.code}.into());
+                    if due>now {tg.send_due=tg.send_due.max(due);}
+                    if version==task.version {
+                        tx.execute("UPDATE outbox_deliveries SET state=?1 WHERE id=?2",params![delivery_state,task.delivery])?;
+                        if error.code=="DELIVERY_EXPIRED" && purpose=="review" {
+                            tx.execute("UPDATE outbox_parts SET state='canceled' WHERE delivery_id=?1 AND state='pending'",[task.delivery])?;
+                            tx.execute("UPDATE drafts SET lifecycle='expired',state_version=state_version+1 WHERE id=?1 AND current_revision=?2 AND lifecycle='awaiting_delivery'",params![draft,revision])?;
+                        }
+                        if delivery_state=="uncertain"&&purpose=="review" {tx.execute("UPDATE drafts SET lifecycle='delivery_uncertain',state_version=state_version+1 WHERE id=?1 AND current_revision=?2 AND lifecycle='awaiting_delivery'",params![draft,revision])?;}
+                    }
+                    if task.edit.is_some()&&error.http_status==Some(400)&&attempts<5{
+                        // One separately tracked replacement-status send if the old card
+                        // no longer exists or cannot be edited. No copy is regenerated.
+                        tx.execute("UPDATE outbox_parts SET edit_message_id=NULL,state='pending',not_before=?1 WHERE id=?2",params![tg.send_due.max(now+1000),task.part])?;
+                        tx.execute("UPDATE outbox_deliveries SET state='pending' WHERE id=?1 AND state_version=?2",params![task.delivery,task.version])?;
+                    }
+                    counter(tx,"sq_alpha_telegram_send_total",if delivery_state=="uncertain"{"outcome=\"uncertain\""}else{"outcome=\"failed\""},1)?;
+                    event(tx,now,"send_retry_decision",Some(task.part),&json!({"attempt":task.attempt,"delivery":task.delivery,"decision":format!("{decision:?}")}))?;
+                }
+            }
+            save_state(tx,&tg)
+        })
+    }
+}
+
+#[cfg(test)]
+mod medium_tests {
+    use super::*;
+    use crate::{
+        app::phase5_tests as p5,
+        clock::Clock,
+        storage::repository::{self, Command},
+    };
+    use std::{
+        sync::{atomic::AtomicUsize, Arc},
+        time::Duration,
+    };
+
+    #[test]
+    fn d18_pending_identical_copies_are_deduplicated_before_dispatch() {
+        let (_root, mut store, clock) = crate::telegram::review::medium_tests::ready_store();
+        let at = clock.now_utc().timestamp_millis();
+        repository::enqueue(
+            store.directory(),
+            "duplicate",
+            &Command::Draft {
+                format: "short".into(),
+                lane: "opportunity".into(),
+                opportunity: Some("sample".into()),
+            },
+            at,
+        )
+        .unwrap();
+        store.process_commands(at, 100, 20).unwrap();
+        clock.advance(Duration::from_secs(10));
+        let mut controller = p5::controller(
+            store,
+            "short",
+            true,
+            clock.clone(),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        p5::healthy(&mut controller);
+        for _ in 0..8 {
+            p5::step(&mut controller);
+            if controller.store.job(2).unwrap().stage == "complete" {
+                break;
+            }
+        }
+        let mut store = p5::into_store(controller);
+        assert_eq!(store.job(2).unwrap().stage, "complete");
+        let count: i64 = store
+            .read()
+            .query_row(
+                "SELECT count(DISTINCT content_hash) FROM short_revisions",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        store
+            .telegram_setup(
+                &Identity {
+                    bot_id: 99,
+                    destination: "synthetic-destination".into(),
+                },
+                at,
+            )
+            .unwrap();
+        // Complete the first package with positively acknowledged parts.
+        for sequence in 0..3 {
+            let task = store
+                .reserve_send("synthetic-destination", at + 20_000 + sequence * 1000)
+                .unwrap()
+                .unwrap();
+            assert_eq!(task.delivery, 1);
+            let sent = SentMessage {
+                message_id: 100 + sequence,
+                date: at / 1000,
+                payload_hash: content_hash(task.payload.as_bytes()),
+            };
+            store
+                .finish_send(
+                    &SendEvent {
+                        task,
+                        result: Ok(sent),
+                        panicked: false,
+                    },
+                    at + 20_000 + sequence * 1000,
+                )
+                .unwrap();
+        }
+        assert!(store
+            .reserve_send("synthetic-destination", at + 30_000)
+            .unwrap()
+            .is_none());
+        let (state, reference): (String, Option<i64>) = store
+            .read()
+            .query_row(
+                "SELECT lifecycle,deduplication_ref FROM drafts WHERE id=2",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(state, "superseded");
+        assert_eq!(reference, Some(1));
+    }
+
+    #[test]
+    fn d28_storage_wait_cannot_outlive_the_delivery_deadline() {
+        let (_root, mut store, clock) = crate::telegram::review::medium_tests::ready_store();
+        let at = clock.now_utc().timestamp_millis();
+        store
+            .telegram_setup(
+                &Identity {
+                    bot_id: 99,
+                    destination: "synthetic-destination".into(),
+                },
+                at,
+            )
+            .unwrap();
+        let expires = at + 10;
+        store
+            .read()
+            .execute("UPDATE outbox_deliveries SET expires_at=?1", [expires])
+            .unwrap();
+        let blocker =
+            rusqlite::Connection::open(store.directory().join(crate::storage::sqlite::DATABASE))
+                .unwrap();
+        blocker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            blocker.execute_batch("COMMIT").unwrap();
+        });
+        let task = store.reserve_send("synthetic-destination", at).unwrap();
+        handle.join().unwrap();
+        assert!(task.is_none());
+        let attempts: i64 = store
+            .read()
+            .query_row(
+                "SELECT count(*) FROM attempts WHERE operation='send'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(attempts, 0);
+        let state: String = store
+            .read()
+            .query_row("SELECT state FROM outbox_deliveries WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(state, "expired");
+    }
+
+    #[test]
+    fn d28_sender_rechecks_expiry_after_worker_delay_without_http() {
+        let (_root, mut store, clock) = crate::telegram::review::medium_tests::ready_store();
+        let at = clock.now_utc().timestamp_millis();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let settings =
+            crate::config::Settings::parse(crate::config::DEFAULT_SETTINGS.as_bytes()).unwrap();
+        let secrets = crate::config::TelegramSecrets {
+            token: crate::config::SecretString::new("synthetic-token".into()).unwrap(),
+            chat: 12345,
+        };
+        let client = TelegramClient::loopback(
+            &settings,
+            secrets,
+            clock.clone(),
+            format!("http://{}", listener.local_addr().unwrap()),
+        );
+        store
+            .telegram_setup(
+                &Identity {
+                    bot_id: 99,
+                    destination: client.destination(),
+                },
+                at,
+            )
+            .unwrap();
+        store
+            .read()
+            .execute("UPDATE outbox_deliveries SET expires_at=?1", [at + 1000])
+            .unwrap();
+        let task = store
+            .reserve_send(&client.destination(), at)
+            .unwrap()
+            .unwrap();
+        clock.advance(Duration::from_secs(2));
+        let sender = Sender::start(client).unwrap();
+        sender.dispatch(task).unwrap();
+        let event = sender.events.recv_timeout(Duration::from_secs(3)).unwrap();
+        let error = event.result.as_ref().unwrap_err();
+        assert_eq!(error.code, "DELIVERY_EXPIRED");
+        assert_eq!(
+            error.failure.certainty,
+            crate::providers::DeliveryCertainty::NotDispatched
+        );
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        store.finish_send(&event, at + 2000).unwrap();
+        sender.join().unwrap();
+        let remaining: i64 = store
+            .read()
+            .query_row(
+                "SELECT count(*) FROM outbox_parts WHERE state IN('pending','sending')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+}

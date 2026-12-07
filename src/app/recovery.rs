@@ -1,0 +1,297 @@
+//! Startup preserves unknown external outcomes and resumes saved deterministic work.
+use crate::{
+    domain::evidence::EvidenceData,
+    providers::DeliveryCertainty,
+    retry::{self, Failure, FailureKind, Operation, RetryContext, RetryDecision},
+    storage::{
+        repository::{load_snapshot, utc},
+        sqlite::{counter, event, Store, StoreError},
+    },
+};
+use rusqlite::params;
+use serde_json::json;
+
+pub fn reconcile(store: &mut Store, now: i64) -> Result<(), StoreError> {
+    let pending: Vec<(i64, Option<i64>, String)> = store
+        .read()
+        .prepare("SELECT id,job_id,operation FROM attempts WHERE outcome='in_flight' ORDER BY id")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    for (attempt, job, operation) in pending {
+        let retry = if let Some(id) = job {
+            let job = store.job(id)?;
+            let op = if operation == "model" {
+                Operation::ModelPost
+            } else {
+                Operation::MarketGet
+            };
+            let key = format!("{}-{operation}", job.id);
+            let decision = retry::decide(
+                op,
+                Failure {
+                    kind: FailureKind::Transport,
+                    certainty: DeliveryCertainty::OutcomeUnknown,
+                    retry_after: None,
+                    reset_at: None,
+                },
+                &RetryContext {
+                    operation_id: &key,
+                    now: utc(now)?,
+                    expires_at: utc(job.expires)?,
+                    dispatched_attempts: if op == Operation::ModelPost {
+                        job.attempts
+                    } else {
+                        job.market_attempts
+                    },
+                    candidate_responses: job.candidates,
+                    repairs_used: job.repairs,
+                    request_spacing_until: None,
+                    breaker_until: None,
+                },
+            );
+            Some((job, decision))
+        } else {
+            None
+        };
+        store.write(now,"operation_unknown",job,json!({"attempt":attempt,"operation":operation,"budget_spent":operation=="model"}),|tx|{
+            tx.execute("UPDATE attempts SET outcome='outcome_unknown',certainty='outcome_unknown',finished_at=?1 WHERE id=?2",(now,attempt))?;
+            if let Some((job,decision))=&retry {
+                let (stage,due)=match decision {RetryDecision::RetryAt(due)=>("retry_wait",due.timestamp_millis()),RetryDecision::Expired=>("expired",now),_=>("input_failed",now)};
+                tx.execute("UPDATE jobs SET stage=?1,resume_stage=?2,not_before=?3,state_version=state_version+1,terminal_reason='recovered_unknown' WHERE id=?4 AND current_attempt=?5",params![stage,if operation=="model"{if job.repairs>0{"repair_queued"}else{"evidence_ready"}}else{"preparing"},due,job.id,attempt])?;
+            }
+            counter(tx,"sq_alpha_recovered_unknown_total","",1)?;Ok(())
+        })?;
+        if matches!(operation.as_str(), "model" | "market") {
+            store.service_outcome(
+                if operation == "model" {
+                    Operation::ModelPost
+                } else {
+                    Operation::MarketGet
+                },
+                Some(Failure {
+                    kind: FailureKind::Transport,
+                    certainty: DeliveryCertainty::OutcomeUnknown,
+                    retry_after: None,
+                    reset_at: None,
+                }),
+                now,
+            )?;
+        }
+    }
+    // A failed read may have been checkpointed immediately before its retry transition.
+    let reads:Vec<(i64,String)>=store.read().prepare("SELECT j.id,a.response_json FROM jobs j JOIN attempts a ON a.id=j.current_attempt WHERE j.stage='fetching' AND a.outcome='failed' AND a.response_json IS NOT NULL")?.query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<Result<_,_>>()?;
+    for (id, payload) in reads {
+        let value: serde_json::Value = serde_json::from_str(&payload)?;
+        let failure: Failure = serde_json::from_value(value["failure"].clone())?;
+        let job = store.job(id)?;
+        let key = format!("{id}-market");
+        let decision = retry::decide(
+            Operation::MarketGet,
+            failure,
+            &RetryContext {
+                operation_id: &key,
+                now: utc(now)?,
+                expires_at: utc(job.expires)?,
+                dispatched_attempts: job.market_attempts,
+                candidate_responses: 0,
+                repairs_used: 0,
+                request_spacing_until: None,
+                breaker_until: None,
+            },
+        );
+        let (stage, due) = match decision {
+            RetryDecision::RetryAt(at) => ("retry_wait", at.timestamp_millis()),
+            RetryDecision::Expired => ("expired", now),
+            RetryDecision::Blocked => ("blocked", now),
+            _ => ("input_failed", now),
+        };
+        store.write(now,"source_retry_reconciled",Some(id),json!({"decision":format!("{decision:?}")}),|tx|{tx.execute("UPDATE jobs SET stage=?1,resume_stage='preparing',not_before=?2,state_version=state_version+1 WHERE id=?3",params![stage,due,id])?;Ok(())})?;
+    }
+    store.write(now,"startup_reconciliation",None,json!({}),|tx|{
+        tx.execute("UPDATE jobs SET stage='candidate_saved' WHERE stage IN('generating','validating') AND current_attempt IN(SELECT id FROM attempts WHERE response_json IS NOT NULL AND outcome='received')",[])?;
+        tx.execute("UPDATE outbox_parts SET state='uncertain' WHERE state='sending'",[])?;
+        let unknown=tx.changes();
+        if unknown>0 {event(tx,now,"send_unknown",None,&json!({"parts":unknown}))?;counter(tx,"sq_alpha_send_unknown_total","",unknown as i64)?;}
+        tx.execute("UPDATE outbox_deliveries SET state='uncertain' WHERE id IN(SELECT delivery_id FROM outbox_parts WHERE state='uncertain')",[])?;
+        tx.execute("UPDATE drafts SET lifecycle='delivery_uncertain',state_version=state_version+1 WHERE EXISTS(SELECT 1 FROM outbox_deliveries d WHERE d.state='uncertain' AND d.draft_id=drafts.id AND d.revision=drafts.current_revision AND d.package_purpose='review') AND lifecycle IN('awaiting_delivery','delivery_uncertain')",[])?;
+        tx.execute("UPDATE service_state SET clock_blocked=CASE WHEN last_healthy_tick>?1+300000 THEN 1 ELSE clock_blocked END,stopping=0",[now])?;
+        // A half-open reservation whose process died must allow one new persisted probe.
+        let raw:String=tx.query_row("SELECT breakers_json FROM service_state",[],|r|r.get(0))?;
+        let mut value:serde_json::Value=serde_json::from_str(&raw)?;
+        for service in ["market","provider"] {if value[service]["breaker"]["state"]=="HalfOpen" {value[service]["breaker"]["state"]=json!({"Open":{"until":now}});}}
+        tx.execute("UPDATE service_state SET breakers_json=?1",[value.to_string()])?;
+        Ok(())
+    })?;
+    reevaluate(store, now)
+}
+pub fn reevaluate(store: &mut Store, now: i64) -> Result<(), StoreError> {
+    let clock_blocked: bool =
+        store
+            .read()
+            .query_row("SELECT clock_blocked FROM service_state", [], |r| r.get(0))?;
+    if clock_blocked {
+        return Ok(());
+    }
+    let expired:Vec<i64>=store.read().prepare("SELECT id FROM jobs WHERE expires_at<=?1 AND stage IN('queued','preparing','fetching','evidence_ready','generating','repair_queued','retry_wait','blocked')")?.query_map([now],|r|r.get(0))?.collect::<Result<_,_>>()?;
+    for id in expired {
+        let job = store.job(id)?;
+        store.transition(&job, "expired", "job_deadline", now, now)?;
+    }
+    let drafts:Vec<(i64,String,String,i64)>=store.read().prepare("SELECT d.id,d.format,d.lifecycle,j.snapshot_id FROM drafts d JOIN jobs j ON j.id=d.job_id WHERE d.lifecycle IN('awaiting_delivery','delivery_uncertain','awaiting_review','ready') AND j.snapshot_id IS NOT NULL")?.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<Result<_,_>>()?;
+    for (draft, format, state, snapshot) in drafts {
+        let snapshot = load_snapshot(store.read(), snapshot)?;
+        let valid = match snapshot.data() {
+            EvidenceData::Market(observations) => {
+                let age = if state == "ready" || state == "awaiting_review" {
+                    if format == "short" {
+                        7_200_000
+                    } else {
+                        86_400_000
+                    }
+                } else if format == "short" {
+                    1_800_000
+                } else {
+                    21_600_000
+                };
+                observations.iter().all(|o| {
+                    o.close_time().timestamp_millis() >= now - age
+                        && o.close_time().timestamp_millis() <= now + 300000
+                })
+            }
+            EvidenceData::Opportunity(o) => {
+                let version: Option<String> = store
+                    .read()
+                    .query_row(
+                        "SELECT version_hash FROM opportunities WHERE external_id=?1 AND active=1",
+                        [o.id()],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                o.current_errors(utc(now)?, version.as_deref()).is_empty()
+            }
+        };
+        if !valid {
+            store.write(now,"draft_expired",Some(draft),json!({"reason":"source_currentness"}),|tx|{
+            tx.execute("UPDATE drafts SET lifecycle='expired',state_version=state_version+1 WHERE id=?1",[draft])?;
+            tx.execute("UPDATE outbox_parts SET state='canceled' WHERE state='pending' AND delivery_id IN(SELECT id FROM outbox_deliveries WHERE draft_id=?1)",[draft])?;
+             tx.execute("UPDATE outbox_deliveries SET state='expired',state_version=state_version+1 WHERE draft_id=?1 AND package_purpose='review' AND state NOT IN('delivered','canceled','expired')",[draft])?;
+             let revision:u32=tx.query_row("SELECT current_revision FROM drafts WHERE id=?1",[draft],|r|r.get(0))?;
+             crate::telegram::review::status(tx,draft,revision,"Expired or revoked: this package is incomplete or no longer current. Do not approve the old copy.",now)?;Ok(())
+        })?;
+        }
+    }
+    Ok(())
+}
+use rusqlite::OptionalExtension;
+
+/// These are operator decisions, never startup recovery heuristics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreDecision {
+    ConfirmSent,
+    ConfirmUnsent,
+    Requeue,
+    Discard,
+}
+
+pub fn restore_items(c: &rusqlite::Connection) -> Result<Vec<serde_json::Value>, StoreError> {
+    Ok(c.prepare("SELECT id,restore_epoch,entity_type,entity_id,backup_state,incident_state,reason FROM restore_reconciliation WHERE resolved_at IS NULL ORDER BY CASE entity_type WHEN 'part' THEN 0 WHEN 'delivery' THEN 1 WHEN 'draft' THEN 2 ELSE 3 END,id")?
+        .query_map([], |r| Ok(json!({"id":r.get::<_,i64>(0)?,"restore_epoch":r.get::<_,i64>(1)?,"entity_type":r.get::<_,String>(2)?,"entity_id":r.get::<_,i64>(3)?,"backup_state":r.get::<_,Option<String>>(4)?,"incident_state":r.get::<_,Option<String>>(5)?,"reason":r.get::<_,String>(6)?})))?
+        .collect::<Result<_,_>>()?)
+}
+
+fn restore_remaining(c: &rusqlite::Connection) -> Result<i64, StoreError> {
+    Ok(c.query_row("SELECT (SELECT count(*) FROM restore_reconciliation WHERE resolved_at IS NULL)+(SELECT count(*) FROM drafts WHERE reconciliation_required=1)+(SELECT count(*) FROM outbox_deliveries WHERE reconciliation_required=1)", [], |r| r.get(0))?)
+}
+
+/// Store owns the offline controller lock; decision, audit and pause state commit together.
+pub fn resolve_restore(
+    store: &mut Store,
+    item: i64,
+    decision: RestoreDecision,
+    now: i64,
+) -> Result<serde_json::Value, StoreError> {
+    let (kind, entity, resolved, incident): (String, i64, Option<i64>, Option<String>) = store.read().query_row(
+        "SELECT entity_type,entity_id,resolved_at,incident_state FROM restore_reconciliation WHERE id=?1",
+        [item], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    ).optional()?.ok_or(StoreError::Input)?;
+    if resolved.is_some() {
+        return Ok(
+            json!({"item":item,"status":"already_resolved","remaining":restore_remaining(store.read())?}),
+        );
+    }
+    store.write(now, "restore_resolution", Some(item), json!({"actor":"cli","item":item,"entity_type":kind,"entity_id":entity,"decision":decision}), |tx| {
+        match kind.as_str() {
+            "part" => {
+                if !matches!(decision, RestoreDecision::ConfirmSent | RestoreDecision::ConfirmUnsent) { return Err(StoreError::Input); }
+                let state: Option<String> = tx.query_row("SELECT state FROM outbox_parts WHERE id=?1",[entity],|r|r.get(0)).optional()?;
+                if let Some(state) = state {
+                    if state == "sent" && decision == RestoreDecision::ConfirmUnsent { return Err(StoreError::Conflict); }
+                    tx.execute("UPDATE outbox_parts SET state=?1,acknowledgment_source='cli_restore' WHERE id=?2",params![if decision==RestoreDecision::ConfirmSent {"sent"}else{"canceled"},entity])?;
+                }
+            }
+            "command" => {
+                match decision {
+                    RestoreDecision::Requeue => {
+                        // The held payload is the original inbox row; re-admit it
+                        // under its original request ID so a re-issue has one effect.
+                        let held: serde_json::Value = serde_json::from_str(
+                            incident.as_deref().ok_or(StoreError::Input)?,
+                        )?;
+                        let request_id =
+                            held["request_id"].as_str().ok_or(StoreError::Input)?;
+                        let command_type =
+                            held["command_type"].as_str().ok_or(StoreError::Input)?;
+                        let payload = held["payload"].to_string();
+                        let expected = held["expected_revision"].as_i64();
+                        tx.execute("INSERT INTO command_inbox(request_id,schema_version,command_type,payload,submitted_at,expected_revision,actor_kind) VALUES(?1,1,?2,?3,?4,?5,'cli') ON CONFLICT(request_id) DO NOTHING", rusqlite::params![request_id, command_type, payload, now, expected])?;
+                    }
+                    RestoreDecision::Discard => {}
+                    _ => return Err(StoreError::Input),
+                }
+            }
+            "delivery" | "draft" => {
+                if decision == RestoreDecision::Discard { return Err(StoreError::Input); }
+                // A parent decision cannot silently decide the fate of its children.
+                let children: bool = if kind == "delivery" {
+                    tx.query_row("SELECT EXISTS(SELECT 1 FROM restore_reconciliation r JOIN outbox_parts p ON p.id=r.entity_id WHERE r.entity_type='part' AND r.resolved_at IS NULL AND p.delivery_id=?1)",[entity],|r|r.get(0))?
+                } else {
+                    tx.query_row("SELECT EXISTS(SELECT 1 FROM outbox_deliveries WHERE draft_id=?1 AND reconciliation_required=1) OR EXISTS(SELECT 1 FROM restore_reconciliation r JOIN outbox_deliveries d ON d.id=r.entity_id WHERE r.entity_type='delivery' AND r.resolved_at IS NULL AND d.draft_id=?1)",[entity],|r|r.get(0))?
+                };
+                if children { return Err(StoreError::Blocked); }
+                let table = if kind=="draft" {"drafts"}else{"outbox_deliveries"};
+                let exists: bool = tx.query_row(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id=?1)"),[entity],|r|r.get(0))?;
+                if exists {
+                    if kind=="delivery" {
+                        if decision==RestoreDecision::ConfirmSent {
+                            let incomplete: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM outbox_parts WHERE delivery_id=?1 AND state!='sent')",[entity],|r|r.get(0))?;
+                            if incomplete {return Err(StoreError::Blocked);}
+                        }
+                        tx.execute("UPDATE outbox_deliveries SET state=?1,reconciliation_required=0,state_version=state_version+1 WHERE id=?2",params![if decision==RestoreDecision::ConfirmSent{"delivered"}else{"canceled"},entity])?;
+                    } else {
+                        tx.execute("UPDATE drafts SET lifecycle=CASE WHEN lifecycle='shared_reported' THEN lifecycle ELSE ?1 END,reconciliation_required=0,state_version=state_version+1 WHERE id=?2",params![if decision==RestoreDecision::ConfirmSent{"awaiting_review"}else if decision==RestoreDecision::Requeue{"awaiting_delivery"}else{"rejected"},entity])?;
+                    }
+                    if decision==RestoreDecision::Requeue {
+                        let (draft, revision): (i64,u32) = if kind=="draft" {
+                            tx.query_row("SELECT id,current_revision FROM drafts WHERE id=?1",[entity],|r|Ok((r.get(0)?,r.get(1)?)))?
+                        } else {
+                            tx.query_row("SELECT draft_id,revision FROM outbox_deliveries WHERE id=?1",[entity],|r|Ok((r.get(0)?,r.get(1)?)))?
+                        };
+                        let sent:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM outbox_parts p JOIN outbox_deliveries d ON d.id=p.delivery_id WHERE d.draft_id=?1 AND d.revision=?2 AND p.state='sent')",params![draft,revision],|r|r.get(0))?;
+                        if sent {return Err(StoreError::Blocked);}
+                        let generation:i64=tx.query_row("SELECT coalesce(max(resend_generation),0)+1 FROM outbox_deliveries WHERE draft_id=?1 AND revision=?2",params![draft,revision],|r|r.get(0))?;
+                        crate::telegram::deliver::enqueue_new_package(tx,draft,revision,now,generation,Some("cli_restore"))?;
+                    }
+                } else if decision==RestoreDecision::Requeue { return Err(StoreError::Blocked); }
+            }
+            _ => return Err(StoreError::Input),
+        }
+        tx.execute("UPDATE restore_reconciliation SET resolved_at=?1 WHERE id=?2 AND resolved_at IS NULL",params![now,item])?;
+        let remaining=restore_remaining(tx)?;
+        if remaining==0 {
+            // Preserve an independently requested operator/storage pause and clock blockers.
+            tx.execute("UPDATE service_state SET generation_paused=0,pause_reason=NULL WHERE pause_reason='restore_reconciliation'",[])?;
+        }
+        Ok(json!({"item":item,"status":"resolved","decision":decision,"remaining":remaining}))
+    })
+}

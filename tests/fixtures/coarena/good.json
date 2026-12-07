@@ -1,0 +1,10 @@
+{
+  "id": "completion-fixture-1",
+  "object": "chat.completion",
+  "model": "gpt-6-luna",
+  "choices": [{"index": 0, "message": {"role": "assistant", "content": "{\"schema_version\":1,\"factual_frame_id\":\"frame-btc-price\",\"commentary\":[\"Gue lagi nyimak.\"],\"emoji\":null}"}, "finish_reason": "stop"}],
+  "usage": {"prompt_tokens": 140, "completion_tokens": 110, "total_tokens": 250, "completion_tokens_details": {"reasoning_tokens": 30}},
+  "cost_usd": "0.009",
+  "estimated_cost_usd": "0.01",
+  "unrelated_additive_field": true
+}

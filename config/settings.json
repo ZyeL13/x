@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "provider": {
+    "name": "coarena",
+    "model": "gpt-6-luna",
+    "metadata_cache_seconds": 900
+  },
+  "market": { "symbols": ["BTCUSDT", "ETHUSDT", "SOLUSDT"] },
+  "timezone": { "offset_minutes": 420, "label": "WIB" },
+  "schedule": {
+    "market_short": [{ "hour": 9, "minute": 0 }, { "hour": 17, "minute": 0 }],
+    "market_article": { "weekday": "saturday", "time": { "hour": 10, "minute": 0 } }
+  },
+  "generation": {
+    "model_spacing_seconds": 6,
+    "daily_attempt_cap": 8,
+    "short_output_tokens": 4096,
+    "article_output_tokens": 8192,
+    "input_max_bytes": 24576,
+    "undecided_draft_cap": 20,
+    "unstarted_job_cap": 100
+  },
+  "http": {
+    "connect_timeout_seconds": 5,
+    "metadata_timeout_seconds": 15,
+    "completion_timeout_seconds": 180,
+    "market_timeout_seconds": 15,
+    "telegram_send_timeout_seconds": 10,
+    "telegram_setup_timeout_seconds": 15,
+    "telegram_poll_timeout_seconds": 60,
+    "market_max_bytes": 1048576,
+    "completion_max_bytes": 2097152,
+    "telegram_updates_max_bytes": 2097152,
+    "model_content_max_bytes": 65536
+  },
+  "opportunities": { "file": "inputs/opportunities.json", "max_bytes": 131072, "max_entries": 100 },
+  "storage": { "directory": "state", "soft_max_bytes": 1073741824, "pause_percent": 80 },
+  "telegram": { "authorized_user_id": null }
+}

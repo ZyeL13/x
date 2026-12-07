@@ -1,0 +1,877 @@
+use crate::{
+    config::{ProjectPaths, Secrets, Settings, DEFAULT_SETTINGS},
+    domain::errors::{AppError, ErrorCode},
+    storage::{
+        self,
+        repository::{self, Command as StoredCommand},
+        sqlite::{self, Store, StoreError},
+    },
+};
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::{fs, io::Write, path::PathBuf};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "sq-alpha",
+    version,
+    about = "Prepare editorial drafts for private human review"
+)]
+pub struct Cli {
+    #[arg(long, global = true, default_value = ".")]
+    pub project_dir: PathBuf,
+    #[arg(long, global = true, default_value = "config/settings.json")]
+    pub settings: PathBuf,
+    #[arg(long, global = true)]
+    pub env_file: Option<PathBuf>,
+    #[arg(long, global = true)]
+    pub request_id: Option<String>,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Create private local state and non-secret settings.
+    Init,
+    /// Inspect settings and integration readiness without generating text.
+    Doctor,
+    /// Run the durable controller and bounded content worker.
+    Run {
+        #[arg(long)]
+        once: bool,
+    },
+    Draft {
+        #[arg(long, value_enum)]
+        format: Format,
+        #[arg(long, value_enum)]
+        lane: Lane,
+        #[arg(long, required_if_eq("lane", "opportunity"))]
+        opportunity: Option<String>,
+    },
+    Opportunities {
+        #[command(subcommand)]
+        command: OpportunityCommand,
+    },
+    Queue,
+    Show {
+        draft_id: i64,
+    },
+    Edit {
+        draft_id: i64,
+        #[arg(long)]
+        revision: Option<u32>,
+        #[arg(long, required_unless_present = "text", conflicts_with = "text")]
+        file: Option<PathBuf>,
+        #[arg(long, required_unless_present = "file", conflicts_with = "file")]
+        text: Option<String>,
+    },
+    Regenerate {
+        draft_id: i64,
+        #[arg(long)]
+        revision: Option<u32>,
+    },
+    Review(ReviewArgs),
+    Delivery {
+        part_id: i64,
+        #[arg(long, required = true)]
+        resend: bool,
+    },
+    Retry {
+        job_id: i64,
+    },
+    Metrics,
+    Audit {
+        #[command(subcommand)]
+        command: AuditCommand,
+    },
+    Export {
+        draft_id: i64,
+        #[arg(long)]
+        revision: Option<u32>,
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        editable: bool,
+        #[arg(long)]
+        provenance_file: Option<PathBuf>,
+    },
+    Backup,
+    Restore {
+        #[arg(long)]
+        file: PathBuf,
+    },
+    Generation {
+        #[command(subcommand)]
+        command: GenerationCommand,
+    },
+    Schedule {
+        #[command(subcommand)]
+        command: ScheduleCommand,
+    },
+}
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Format {
+    Short,
+    Article,
+}
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum Lane {
+    Market,
+    Opportunity,
+}
+#[derive(Debug, Subcommand)]
+pub enum OpportunityCommand {
+    Check {
+        #[arg(long)]
+        file: PathBuf,
+    },
+    Import {
+        #[arg(long)]
+        file: PathBuf,
+    },
+}
+#[derive(Debug, Args)]
+#[group(skip)]
+#[command(group(clap::ArgGroup::new("disposition").required(true).multiple(false).args(["ready", "reject", "shared", "edit", "regenerate"])))]
+pub struct ReviewArgs {
+    pub draft_id: i64,
+    #[arg(long)]
+    pub revision: u32,
+    #[arg(long)]
+    pub ready: bool,
+    #[arg(long)]
+    pub reject: bool,
+    #[arg(long)]
+    pub shared: bool,
+    #[arg(long)]
+    pub edit: Option<String>,
+    #[arg(long)]
+    pub regenerate: bool,
+    #[arg(long, requires = "reject")]
+    pub reason: Option<String>,
+    #[arg(long, requires = "shared")]
+    pub shared_at: Option<chrono::DateTime<chrono::FixedOffset>>,
+}
+#[derive(Debug, Subcommand)]
+pub enum AuditCommand {
+    Export {
+        #[arg(long)]
+        file: PathBuf,
+    },
+}
+#[derive(Debug, Subcommand)]
+pub enum GenerationCommand {
+    Pause,
+    Resume,
+    /// List restore items or explicitly resolve one (offline, under the controller lock).
+    Reconcile {
+        /// Reconciliation item ID whose message/package is confirmed delivered.
+        #[arg(long, conflicts_with_all = ["confirm_unsent", "requeue", "discard"])]
+        confirm_sent: Option<i64>,
+        /// Reconciliation item ID confirmed unsent; archive it without sending.
+        #[arg(long, conflicts_with_all = ["confirm_sent", "requeue", "discard"])]
+        confirm_unsent: Option<i64>,
+        /// Reconciliation item ID explicitly selected for a fresh review package or command.
+        #[arg(long, conflicts_with_all = ["confirm_sent", "confirm_unsent", "discard"])]
+        requeue: Option<i64>,
+        /// Acknowledged command item ID deliberately discarded by the operator.
+        #[arg(long, conflicts_with_all = ["confirm_sent", "confirm_unsent", "requeue"])]
+        discard: Option<i64>,
+    },
+}
+#[derive(Debug, Subcommand)]
+pub enum ScheduleCommand {
+    List,
+    Set {
+        id: String,
+        #[arg(long, value_enum)]
+        format: Format,
+        #[arg(long, value_enum)]
+        lane: Lane,
+        #[arg(long, required_if_eq("lane", "opportunity"))]
+        opportunity: Option<String>,
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=23))]
+        hour: u8,
+        #[arg(long, value_parser = clap::value_parser!(u8).range(0..=59))]
+        minute: u8,
+        #[arg(long, value_delimiter = ',', value_enum)]
+        weekdays: Vec<ScheduleWeekday>,
+        #[arg(long, default_value_t = 420, value_parser = clap::value_parser!(i32).range(420..=420))]
+        offset_minutes: i32,
+    },
+    Disable {
+        id: String,
+    },
+}
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ScheduleWeekday {
+    Monday,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday,
+    Saturday,
+    Sunday,
+}
+
+pub fn execute(cli: Cli) -> Result<(), AppError> {
+    if let Command::Draft {
+        lane: Lane::Market,
+        opportunity: Some(_),
+        ..
+    }
+    | Command::Schedule {
+        command:
+            ScheduleCommand::Set {
+                lane: Lane::Market,
+                opportunity: Some(_),
+                ..
+            },
+    } = &cli.command
+    {
+        return Err(AppError::new(
+            ErrorCode::ConfigInvalid,
+            "An opportunity ID requires the opportunity lane.",
+        ));
+    }
+    let paths = ProjectPaths::new(&cli.project_dir, &cli.settings, cli.env_file.as_deref())?;
+    let request_id = cli.request_id.unwrap_or(sqlite::random_hex(16)?);
+    match cli.command {
+        Command::Init => initialize(&paths),
+        Command::Doctor => doctor(&paths),
+        Command::Run { once } => run(&paths, once),
+        command => execute_stored(&paths, &request_id, command),
+    }
+}
+fn format_name(format: Format) -> String {
+    match format {
+        Format::Short => "short",
+        Format::Article => "article",
+    }
+    .into()
+}
+fn lane_name(lane: Lane) -> String {
+    match lane {
+        Lane::Market => "market",
+        Lane::Opportunity => "opportunity",
+    }
+    .into()
+}
+fn bounded_input(path: &std::path::Path, limit: usize) -> Result<Vec<u8>, AppError> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(limit as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|_| AppError::new(ErrorCode::IoFailed, "Cannot read the explicit input file."))?;
+    if bytes.len() > limit {
+        return Err(AppError::new(
+            ErrorCode::ConfigInvalid,
+            "The input exceeds its byte bound.",
+        ));
+    }
+    Ok(bytes)
+}
+fn execute_stored(
+    paths: &ProjectPaths,
+    request_id: &str,
+    command: Command,
+) -> Result<(), AppError> {
+    use serde_json::json;
+    let settings = Settings::load(&paths.settings)?;
+    let directory = paths.resolve(&settings.storage.directory);
+    let now = chrono::Utc::now().timestamp_millis();
+    let pending = match command {
+        Command::Draft {
+            format,
+            lane,
+            opportunity,
+        } => Some(StoredCommand::Draft {
+            format: format_name(format),
+            lane: lane_name(lane),
+            opportunity,
+        }),
+        Command::Review(args) => Some(review_command(
+            &directory,
+            args.draft_id,
+            Some(args.revision),
+            if args.ready {
+                crate::telegram::review::Action::Approve
+            } else if args.reject {
+                crate::telegram::review::Action::Reject {
+                    reason: args
+                        .reason
+                        .unwrap_or_else(|| "Rejected by human review.".into()),
+                }
+            } else if let Some(text) = args.edit {
+                crate::telegram::review::Action::Edit { text }
+            } else if args.regenerate {
+                crate::telegram::review::Action::Regenerate
+            } else {
+                crate::telegram::review::Action::Shared {
+                    at: args.shared_at.map(|at| at.timestamp_millis()),
+                }
+            },
+        )?),
+        Command::Edit {
+            draft_id,
+            revision,
+            file,
+            text,
+        } => {
+            let text = match (text, file) {
+                (Some(text), None) => text,
+                (None, Some(file)) => {
+                    String::from_utf8(bounded_input(&paths.resolve(&file), 65536)?)
+                        .map_err(|_| StoreError::Input)?
+                }
+                _ => return Err(StoreError::Input.into()),
+            };
+            Some(review_command(
+                &directory,
+                draft_id,
+                revision,
+                crate::telegram::review::Action::Edit { text },
+            )?)
+        }
+        Command::Regenerate { draft_id, revision } => Some(review_command(
+            &directory,
+            draft_id,
+            revision,
+            crate::telegram::review::Action::Regenerate,
+        )?),
+        Command::Delivery { part_id, .. } => {
+            println!("Explicit resend requested: a duplicate Telegram message may appear. Confirmed parts are preserved.");
+            Some(StoredCommand::Resend { part: part_id })
+        }
+        Command::Retry { job_id } => Some(StoredCommand::Retry { job: job_id }),
+        Command::Opportunities { command } => {
+            let (file, import) = match command {
+                OpportunityCommand::Check { file } => (file, false),
+                OpportunityCommand::Import { file } => (file, true),
+            };
+            let raw = bounded_input(&paths.resolve(&file), settings.opportunities.max_bytes)?;
+            let catalog=crate::sources::opportunities::parse_file(&raw,chrono::Utc::now()).map_err(|_|AppError::new(ErrorCode::ConfigInvalid,"The complete opportunity file is invalid; the active catalog was not changed."))?;
+            if catalog.entries().len() > settings.opportunities.max_entries {
+                return Err(AppError::new(
+                    ErrorCode::ConfigInvalid,
+                    "Opportunity entry count exceeds the configured bound.",
+                ));
+            }
+            if !import {
+                println!(
+                    "Valid opportunity catalog: {} entries, hash {}.",
+                    catalog.entries().len(),
+                    catalog.normalized_hash
+                );
+                return Ok(());
+            }
+            Some(StoredCommand::Import {
+                raw: String::from_utf8(raw).map_err(|_| StoreError::Input)?,
+            })
+        }
+        Command::Generation {
+            command:
+                GenerationCommand::Reconcile {
+                    confirm_sent,
+                    confirm_unsent,
+                    requeue,
+                    discard,
+                },
+        } => {
+            use super::recovery::RestoreDecision;
+            let decision = confirm_sent
+                .map(|id| (id, RestoreDecision::ConfirmSent))
+                .or_else(|| confirm_unsent.map(|id| (id, RestoreDecision::ConfirmUnsent)))
+                .or_else(|| requeue.map(|id| (id, RestoreDecision::Requeue)))
+                .or_else(|| discard.map(|id| (id, RestoreDecision::Discard)));
+            if let Some((id, decision)) = decision {
+                let mut store = Store::open(&directory, now)?;
+                let result = super::recovery::resolve_restore(&mut store, id, decision, now)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&result).map_err(StoreError::from)?
+                );
+            }
+            let c = sqlite::reader(&directory)?;
+            let items = super::recovery::restore_items(&c)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&items).map_err(StoreError::from)?
+            );
+            println!("Unresolved restore items: {}. Resolve parts before packages, and packages before drafts. Confirm-unsent archives without sending; requeue explicitly requests another delivery and may duplicate a message.", items.len());
+            None
+        }
+        Command::Generation { command } => Some(match command {
+            GenerationCommand::Pause => StoredCommand::Pause,
+            GenerationCommand::Resume => StoredCommand::Resume,
+            GenerationCommand::Reconcile { .. } => unreachable!(),
+        }),
+        Command::Schedule {
+            command:
+                ScheduleCommand::Set {
+                    id,
+                    format,
+                    lane,
+                    opportunity,
+                    hour,
+                    minute,
+                    weekdays,
+                    offset_minutes,
+                },
+        } => {
+            let weekdays = if weekdays.is_empty() {
+                127
+            } else {
+                weekdays.into_iter().fold(0, |mask, day| {
+                    mask | 1
+                        << match day {
+                            ScheduleWeekday::Monday => 0,
+                            ScheduleWeekday::Tuesday => 1,
+                            ScheduleWeekday::Wednesday => 2,
+                            ScheduleWeekday::Thursday => 3,
+                            ScheduleWeekday::Friday => 4,
+                            ScheduleWeekday::Saturday => 5,
+                            ScheduleWeekday::Sunday => 6,
+                        }
+                })
+            };
+            let definition = crate::scheduler::ScheduleDefinition {
+                id,
+                format: format_name(format),
+                lane: lane_name(lane),
+                opportunity,
+                hour,
+                minute,
+                weekdays,
+                offset_minutes,
+            };
+            definition.validate()?;
+            Some(StoredCommand::ScheduleSet { definition })
+        }
+        Command::Schedule {
+            command: ScheduleCommand::Disable { id },
+        } => Some(StoredCommand::ScheduleDisable { id }),
+        Command::Schedule {
+            command: ScheduleCommand::List,
+        } => {
+            let c = sqlite::reader(&directory)?;
+            let rows=c.prepare("SELECT external_id,enabled,version,activation_at,cursor,definition_json FROM schedules ORDER BY id").map_err(StoreError::from)?.query_map([],|r|Ok(json!({"id":r.get::<_,String>(0)?,"enabled":r.get::<_,bool>(1)?,"version":r.get::<_,i64>(2)?,"activation_at":r.get::<_,i64>(3)?,"cursor":r.get::<_,i64>(4)?,"definition":r.get::<_,String>(5)?}))).map_err(StoreError::from)?.collect::<Result<Vec<_>,_>>().map_err(StoreError::from)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&rows).map_err(StoreError::from)?
+            );
+            None
+        }
+        Command::Queue => {
+            print_queue(&directory)?;
+            None
+        }
+        Command::Show { draft_id } => {
+            let c = sqlite::reader(&directory)?;
+            let (revision, state): (Option<u32>, String) = c
+                .query_row(
+                    "SELECT current_revision,lifecycle FROM drafts WHERE id=?1",
+                    [draft_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(StoreError::from)?;
+            println!("Draft {draft_id}: {state}");
+            if let Some(revision) = revision {
+                let value = storage::export::draft(&directory, draft_id, revision)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&value).map_err(StoreError::from)?
+                );
+            }
+            None
+        }
+        Command::Metrics => {
+            print_metrics(&directory)?;
+            None
+        }
+        Command::Audit {
+            command: AuditCommand::Export { file },
+        } => {
+            storage::export::audit(&directory, &paths.resolve(&file))?;
+            println!("Private audit JSONL exported.");
+            None
+        }
+        Command::Export {
+            draft_id,
+            revision,
+            file,
+            editable,
+            provenance_file,
+        } => {
+            let revision = expected_revision(&directory, draft_id, revision)?;
+            let value = storage::export::draft(&directory, draft_id, revision)?;
+            let bytes = if editable {
+                storage::export::editable(&directory, draft_id, revision)?.into_bytes()
+            } else if file
+                .as_ref()
+                .and_then(|file| file.extension())
+                .is_some_and(|extension| extension == "json")
+            {
+                serde_json::to_vec_pretty(&value).map_err(StoreError::from)?
+            } else {
+                value["copy"]
+                    .as_str()
+                    .ok_or(StoreError::Input)?
+                    .as_bytes()
+                    .to_vec()
+            };
+            let written_to_file = file.is_some();
+            if let Some(file) = file {
+                storage::export::write(&directory, &paths.resolve(&file), &bytes)?;
+            } else {
+                println!(
+                    "{}",
+                    String::from_utf8(bytes).map_err(|_| StoreError::Input)?
+                );
+            }
+            if let Some(path) = provenance_file {
+                storage::export::write(
+                    &directory,
+                    &paths.resolve(&path),
+                    &serde_json::to_vec_pretty(&value).map_err(StoreError::from)?,
+                )?;
+            }
+            if written_to_file {
+                println!("Private validated draft exported.");
+            }
+            None
+        }
+        Command::Backup => match Store::open(&directory, now) {
+            Ok(mut store) => {
+                let receipt = store.backup(now)?;
+                println!(
+                    "Backup verified: {} (schema {}, SHA-256 {}).",
+                    receipt.file.display(),
+                    receipt.schema_version,
+                    receipt.checksum
+                );
+                None
+            }
+            Err(StoreError::AlreadyRunning) => Some(StoredCommand::Backup),
+            Err(error) => return Err(error.into()),
+        },
+        Command::Restore { file } => {
+            storage::backup::restore(&directory, &paths.resolve(&file), now)?;
+            println!("Restore completed. Generation is paused; review namespace rotated; post-backup outcomes require reconciliation.");
+            None
+        }
+        Command::Init | Command::Doctor | Command::Run { .. } => Err(AppError::new(
+            ErrorCode::NotImplemented,
+            "This command requires its dedicated entry point.",
+        ))?,
+    };
+    if let Some(command) = pending {
+        let id = repository::enqueue(&directory, request_id, &command, now)?;
+        let c = sqlite::reader(&directory)?;
+        let (status, result): (String, Option<String>) = c
+            .query_row(
+                "SELECT status,result FROM command_inbox WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(StoreError::from)?;
+        println!(
+            "Command {id}: {status}. Request ID: {request_id}. {}",
+            result
+                .as_deref()
+                .unwrap_or("Run the controller to process queued work.")
+        );
+        if status == "processed" {
+            println!("Already applied: this request has a durable result.");
+        }
+        if status == "rejected" {
+            return Err(if result.as_deref() == Some("QUEUE_FULL") {
+                StoreError::QueueFull
+            } else {
+                StoreError::Blocked
+            }
+            .into());
+        }
+        if status == "conflict" {
+            return Err(StoreError::Conflict.into());
+        }
+    }
+    Ok(())
+}
+fn run(paths: &ProjectPaths, once: bool) -> Result<(), AppError> {
+    let settings = Settings::load(&paths.settings)?;
+    let directory = paths.resolve(&settings.storage.directory);
+    let clock: std::sync::Arc<dyn crate::clock::Clock> =
+        std::sync::Arc::new(crate::clock::SystemClock::default());
+    let store = Store::open(&directory, clock.now_utc().timestamp_millis())?;
+    let provider: Option<Box<dyn crate::providers::ModelProvider>> =
+        match crate::config::load_provider_key(&paths.dotenv) {
+            Ok(key) => Some(Box::new(
+                crate::providers::coarena::Coarena::new(&settings, key, clock.clone()).map_err(
+                    |_| {
+                        AppError::new(
+                            ErrorCode::NotReady,
+                            "Cannot construct the configured provider.",
+                        )
+                    },
+                )?,
+            )),
+            Err(_) => {
+                println!("Provider blocked: integration credentials are unavailable. Queued commands and saved candidates remain processable.");
+                None
+            }
+        };
+    let market = crate::sources::binance::Binance::new(clock.clone()).map_err(|_| {
+        AppError::new(
+            ErrorCode::NotReady,
+            "Cannot construct the public market client.",
+        )
+    })?;
+    let shutdown = super::workers::install_shutdown_flag()?;
+    let mut controller = super::controller::Controller::new(
+        store,
+        settings.clone(),
+        clock.clone(),
+        Box::new(market),
+        provider,
+        shutdown,
+    )?;
+    match (crate::config::TelegramSecrets::load(&paths.dotenv),settings.telegram.authorized_user_id){
+        (Ok(secrets),Some(authorized)) if secrets.chat==authorized=>{
+            let client=crate::telegram::client::TelegramClient::new(&settings,secrets,clock).map_err(|_|AppError::new(ErrorCode::NotReady,"Cannot construct Telegram client; credentials redacted."))?;
+            controller=controller.with_telegram(client,authorized)?;
+        },
+        _=>println!("NOT_READY: Telegram requires a bot token, private chat ID, and matching authorized_user_id in settings. Stored drafts and queued commands remain processable."),
+    }
+    controller.run(once)?;
+    if once {
+        print_queue(&directory)?;
+        println!("No immediately executable work remains. Future backoff and blocked delivery work remain queued.");
+    }
+    Ok(())
+}
+fn print_queue(directory: &std::path::Path) -> Result<(), AppError> {
+    let c = sqlite::reader(directory)?;
+    let state: (bool, bool, Option<String>, String) = c
+        .query_row(
+            "SELECT generation_paused,clock_blocked,pause_reason,breakers_json FROM service_state",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .map_err(StoreError::from)?;
+    println!(
+        "Generation paused: {}; clock blocked: {}; reason: {}; services: {}",
+        state.0,
+        state.1,
+        state.2.unwrap_or_else(|| "none".into()),
+        state.3
+    );
+    let mut s=c.prepare("SELECT id,format,lane,stage,not_before,expires_at,terminal_reason FROM jobs ORDER BY id").map_err(StoreError::from)?;
+    let rows = s
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, Option<String>>(6)?,
+            ))
+        })
+        .map_err(StoreError::from)?;
+    for row in rows {
+        let (id, format, lane, stage, due, expires, reason) = row.map_err(StoreError::from)?;
+        println!(
+            "Job {id}: {format}/{lane} {stage}; due {due}; expires {expires}; {}",
+            reason.unwrap_or_default()
+        );
+    }
+    let pending: i64 = c
+        .query_row(
+            "SELECT count(*) FROM command_inbox WHERE status='pending'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from)?;
+    let deliveries: i64 = c
+        .query_row(
+            "SELECT count(*) FROM outbox_deliveries WHERE state!='delivered'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(StoreError::from)?;
+    println!("Pending commands: {pending}; unresolved delivery packages: {deliveries}.");
+    Ok(())
+}
+fn print_metrics(directory: &std::path::Path) -> Result<(), AppError> {
+    let c = sqlite::reader(directory)?;
+    let mut s = c
+        .prepare("SELECT name,labels,value FROM metric_totals ORDER BY name,labels")
+        .map_err(StoreError::from)?;
+    for row in s
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(StoreError::from)?
+    {
+        let (name, labels, value) = row.map_err(StoreError::from)?;
+        if labels.is_empty() {
+            println!("{name} {value}");
+        } else {
+            println!("{name}{{{labels}}} {value}");
+        }
+    }
+    for (name,query) in [("sq_alpha_pending_jobs","SELECT count(*) FROM jobs WHERE stage IN('queued','retry_wait','evidence_ready','candidate_saved','repair_queued')"),("sq_alpha_blocked_jobs","SELECT count(*) FROM jobs WHERE stage='blocked'"),("sq_alpha_undecided_drafts","SELECT count(*) FROM drafts WHERE lifecycle IN('awaiting_delivery','awaiting_review','ready','delivery_uncertain')"),("sq_alpha_uncertain_parts","SELECT count(*) FROM outbox_parts WHERE state='uncertain'"),("sq_alpha_pending_commands","SELECT count(*) FROM command_inbox WHERE status='pending'")] {let value:i64=c.query_row(query,[],|r|r.get(0)).map_err(StoreError::from)?;println!("{name} {value}");}
+    Ok(())
+}
+
+fn initialize(paths: &ProjectPaths) -> Result<(), AppError> {
+    if !paths.settings.exists() {
+        fs::create_dir_all(paths.settings.parent().ok_or_else(|| {
+            AppError::new(
+                ErrorCode::ConfigInvalid,
+                "Settings need a parent directory.",
+            )
+        })?)
+        .map_err(|_| AppError::new(ErrorCode::IoFailed, "Cannot create the settings directory."))?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&paths.settings)
+            .map_err(|_| {
+                AppError::new(
+                    ErrorCode::IoFailed,
+                    "Cannot create settings without replacing an existing file.",
+                )
+            })?;
+        file.write_all(DEFAULT_SETTINGS.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|_| AppError::new(ErrorCode::IoFailed, "Cannot persist settings."))?;
+    }
+    let settings = Settings::load(&paths.settings)?;
+    let now = chrono::Utc::now().timestamp_millis();
+    let mut store = Store::open(&paths.resolve(&settings.storage.directory), now)?;
+    store.initialize_schedules(&settings, now)?;
+    println!("Initialized non-secret settings, private state, verified SQLite schema, and default schedules.");
+    tracing::info!(
+        event = "storage_initialized",
+        binary_version = env!("CARGO_PKG_VERSION"),
+        config_version = settings.schema_version
+    );
+    Ok(())
+}
+
+fn doctor(paths: &ProjectPaths) -> Result<(), AppError> {
+    let settings = Settings::load(&paths.settings)?;
+    println!("Settings: valid (schema 1, Coarena gpt-6-luna, fixed WIB).");
+    let secrets = Secrets::load(&paths.dotenv);
+    match &secrets {
+        Ok(_) => println!("Integration credentials: configured; values redacted."),
+        Err(error) => println!("Integration credentials: {}.", error.code),
+    }
+    match sqlite::inspect(&paths.resolve(&settings.storage.directory)) {
+        Ok(()) => println!("Storage: domain schema, migration checksums, and integrity valid."),
+        Err(error) => println!(
+            "Storage: {} (run init or inspect local permissions).",
+            error.code
+        ),
+    }
+    let telegram = crate::config::TelegramSecrets::load(&paths.dotenv);
+    let presence =
+        crate::config::TelegramSecrets::presence(&paths.dotenv).unwrap_or((false, false));
+    println!("Telegram token present: {}; chat ID present: {}; authorized user configured: {}. Values redacted.",presence.0,presence.1,settings.telegram.authorized_user_id.is_some());
+    let mut telegram_ready = false;
+    let mut provider_ready = false;
+    if let Ok(c) = sqlite::reader(&paths.resolve(&settings.storage.directory)) {
+        let state = crate::telegram::deliver::state(&c)?;
+        let matching = telegram.as_ref().is_ok_and(|secrets| {
+            state
+                .identity
+                .as_ref()
+                .is_some_and(|identity| identity.destination == secrets.fingerprint())
+                && settings.telegram.authorized_user_id == Some(secrets.chat)
+        });
+        telegram_ready = matching
+            && !state.setup_blocked
+            && !state.poll_blocked
+            && !state.send_blocked
+            && (state.last_poll.as_deref() == Some("success")
+                || state.last_send.as_deref() == Some("confirmed"));
+        println!("Telegram private recipient setup: {}; live reachability: {}; last getUpdates result: {}; last send result: {}.",if matching{"verified"}else{"unverified"},if telegram_ready{"verified by a stored successful poll/send"}else{"unverified or blocked"},state.last_poll.as_deref().unwrap_or("unverified"),state.last_send.as_deref().unwrap_or("unverified"));
+        let raw: String = c
+            .query_row("SELECT metadata_json FROM service_state", [], |r| r.get(0))
+            .map_err(StoreError::from)?;
+        let value: serde_json::Value = serde_json::from_str(&raw).map_err(StoreError::from)?;
+        provider_ready =
+            serde_json::from_value::<super::controller::Metadata>(value["metadata"].clone())
+                .is_ok_and(|metadata| metadata.ready(chrono::Utc::now().timestamp_millis()));
+    }
+    if provider_ready {
+        println!("Provider: stored fresh model/free eligibility and quota checks passed.");
+    } else {
+        println!("Provider: live model/free eligibility and quota unverified. Generation: paused until live provider prerequisites pass.");
+    }
+    println!("Stored drafts are available through queue, show, and export.");
+    println!("Free allowance is account-dependent. Generation requires confirmed free eligibility without a funded credit balance; the client has no free-only charge guarantee for a paid account.");
+    if telegram_ready && provider_ready && secrets.is_ok() {
+        return Ok(());
+    }
+    Err(AppError::new(
+        ErrorCode::NotReady,
+        "Diagnostics found integration prerequisites that remain blocked or unverified.",
+    ))
+}
+
+fn expected_revision(
+    directory: &std::path::Path,
+    draft: i64,
+    revision: Option<u32>,
+) -> Result<u32, AppError> {
+    if let Some(revision) = revision {
+        if revision == 0 || revision > 2147483647 {
+            return Err(StoreError::Input.into());
+        }
+        return Ok(revision);
+    }
+    use rusqlite::OptionalExtension;
+    sqlite::reader(directory)?
+        .query_row(
+            "SELECT current_revision FROM drafts WHERE id=?1",
+            [draft],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(StoreError::from)?
+        .ok_or(StoreError::Input)
+        .map_err(Into::into)
+}
+fn review_command(
+    directory: &std::path::Path,
+    draft: i64,
+    revision: Option<u32>,
+    action: crate::telegram::review::Action,
+) -> Result<StoredCommand, AppError> {
+    if draft <= 0
+        || matches!(&action,crate::telegram::review::Action::Edit{text} if text.is_empty()||text.len()>65536)
+        || matches!(&action,crate::telegram::review::Action::Reject{reason} if reason.trim().is_empty()||reason.len()>2048)
+    {
+        return Err(StoreError::Input.into());
+    }
+    let revision = expected_revision(directory, draft, revision)?;
+    let namespace = sqlite::reader(directory)?
+        .query_row("SELECT review_namespace FROM service_state", [], |r| {
+            r.get(0)
+        })
+        .map_err(StoreError::from)?;
+    Ok(StoredCommand::Review {
+        namespace,
+        draft,
+        revision,
+        action,
+    })
+}

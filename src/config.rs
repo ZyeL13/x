@@ -1,0 +1,672 @@
+use std::{
+    collections::HashSet,
+    env,
+    ffi::OsString,
+    fmt, fs,
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+
+use crate::domain::errors::{AppError, ErrorCode};
+
+pub const SETTINGS_VERSION: u32 = 1;
+pub const DEFAULT_SETTINGS: &str = include_str!("../config/settings.json");
+const SETTINGS_MAX_BYTES: usize = 64 * 1024;
+pub const SECRET_NAMES: [&str; 3] = ["COARENA_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    pub schema_version: u32,
+    pub provider: ProviderSettings,
+    pub market: MarketSettings,
+    pub timezone: TimezoneSettings,
+    pub schedule: ScheduleSettings,
+    pub generation: GenerationSettings,
+    pub http: HttpSettings,
+    pub opportunities: OpportunitySettings,
+    pub storage: StorageSettings,
+    #[serde(default)]
+    pub telegram: TelegramSettings,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelegramSettings {
+    pub authorized_user_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderName {
+    Coarena,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderSettings {
+    pub name: ProviderName,
+    pub model: String,
+    pub metadata_cache_seconds: u64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarketSettings {
+    pub symbols: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimezoneSettings {
+    pub offset_minutes: i32,
+    pub label: String,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimeOfDay {
+    pub hour: u8,
+    pub minute: u8,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Weekday {
+    Monday,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday,
+    Saturday,
+    Sunday,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WeeklySlot {
+    pub weekday: Weekday,
+    pub time: TimeOfDay,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleSettings {
+    pub market_short: Vec<TimeOfDay>,
+    pub market_article: WeeklySlot,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GenerationSettings {
+    pub model_spacing_seconds: u64,
+    pub daily_attempt_cap: u32,
+    pub short_output_tokens: u32,
+    pub article_output_tokens: u32,
+    pub input_max_bytes: usize,
+    pub undecided_draft_cap: u32,
+    pub unstarted_job_cap: u32,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpSettings {
+    pub connect_timeout_seconds: u64,
+    pub metadata_timeout_seconds: u64,
+    pub completion_timeout_seconds: u64,
+    pub market_timeout_seconds: u64,
+    pub telegram_send_timeout_seconds: u64,
+    pub telegram_setup_timeout_seconds: u64,
+    pub telegram_poll_timeout_seconds: u64,
+    pub market_max_bytes: usize,
+    pub completion_max_bytes: usize,
+    pub telegram_updates_max_bytes: usize,
+    pub model_content_max_bytes: usize,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpportunitySettings {
+    pub file: PathBuf,
+    pub max_bytes: usize,
+    pub max_entries: usize,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StorageSettings {
+    pub directory: PathBuf,
+    pub soft_max_bytes: u64,
+    pub pause_percent: u8,
+}
+
+fn invalid(message: &'static str) -> AppError {
+    AppError::new(ErrorCode::ConfigInvalid, message)
+}
+
+impl Settings {
+    pub fn parse(bytes: &[u8]) -> Result<Self, AppError> {
+        if bytes.len() > SETTINGS_MAX_BYTES {
+            return Err(invalid("Settings exceed 64 KiB."));
+        }
+        let settings: Self = serde_json::from_slice(bytes).map_err(|_| invalid("Settings must be versioned UTF-8 JSON with known, unique fields and correct types."))?;
+        settings.validate()?;
+        Ok(settings)
+    }
+
+    pub fn load(path: &Path) -> Result<Self, AppError> {
+        use std::io::Read;
+        let file =
+            fs::File::open(path).map_err(|_| invalid("Cannot open the explicit settings file."))?;
+        let mut bytes = Vec::new();
+        file.take((SETTINGS_MAX_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|_| invalid("Cannot read settings."))?;
+        Self::parse(&bytes)
+    }
+
+    pub fn validate(&self) -> Result<(), AppError> {
+        if self.telegram.authorized_user_id.is_some_and(|id| id <= 0) {
+            return Err(invalid(
+                "Telegram authorized_user_id must be a positive signed 64-bit integer.",
+            ));
+        }
+        if self.schema_version != SETTINGS_VERSION {
+            return Err(invalid("Unsupported settings schema_version."));
+        }
+        if self.provider.model != "gpt-6-luna" || self.provider.metadata_cache_seconds != 900 {
+            return Err(invalid("Use gpt-6-luna and a 900-second metadata cache."));
+        }
+        let symbols = &self.market.symbols;
+        if symbols.is_empty()
+            || symbols.len() > 10
+            || symbols.iter().collect::<HashSet<_>>().len() != symbols.len()
+            || symbols.iter().any(|s| {
+                !(5..=24).contains(&s.len())
+                    || !s.ends_with("USDT")
+                    || !s
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            })
+        {
+            return Err(invalid(
+                "Configure 1 to 10 distinct uppercase USDT market symbols.",
+            ));
+        }
+        if self.timezone.offset_minutes != 420 || self.timezone.label != "WIB" {
+            return Err(invalid("V1 requires fixed UTC+07:00 labeled WIB."));
+        }
+        let slots = &self.schedule.market_short;
+        if slots.is_empty()
+            || slots.len() > 24
+            || slots.iter().collect::<HashSet<_>>().len() != slots.len()
+            || slots
+                .iter()
+                .chain(std::iter::once(&self.schedule.market_article.time))
+                .any(|t| t.hour > 23 || t.minute > 59)
+        {
+            return Err(invalid(
+                "Schedule times must be distinct valid hours/minutes.",
+            ));
+        }
+        let g = &self.generation;
+        if !(6..=3600).contains(&g.model_spacing_seconds)
+            || !(1..=8).contains(&g.daily_attempt_cap)
+            || !(1..=65536).contains(&g.short_output_tokens)
+            || !(1..=65536).contains(&g.article_output_tokens)
+            || !(1..=24576).contains(&g.input_max_bytes)
+            || !(1..=20).contains(&g.undecided_draft_cap)
+            || !(1..=100).contains(&g.unstarted_job_cap)
+        {
+            return Err(invalid(
+                "Generation bounds or token allowances are out of range.",
+            ));
+        }
+        let h = &self.http;
+        if !(1..=5).contains(&h.connect_timeout_seconds)
+            || [
+                (h.metadata_timeout_seconds, 15),
+                (h.completion_timeout_seconds, 180),
+                (h.market_timeout_seconds, 15),
+                (h.telegram_send_timeout_seconds, 10),
+                (h.telegram_setup_timeout_seconds, 15),
+                (h.telegram_poll_timeout_seconds, 60),
+            ]
+            .iter()
+            .any(|(t, max)| *t < h.connect_timeout_seconds || *t > *max)
+            || !(1..=1048576).contains(&h.market_max_bytes)
+            || !(1..=2097152).contains(&h.completion_max_bytes)
+            || !(1..=2097152).contains(&h.telegram_updates_max_bytes)
+            || !(1..=65536).contains(&h.model_content_max_bytes)
+            || h.model_content_max_bytes > h.completion_max_bytes
+        {
+            return Err(invalid(
+                "HTTP timeouts or response bounds are out of range.",
+            ));
+        }
+        let o = &self.opportunities;
+        if o.file.as_os_str().is_empty()
+            || !(1..=131072).contains(&o.max_bytes)
+            || !(1..=100).contains(&o.max_entries)
+        {
+            return Err(invalid("Opportunity file bounds are out of range."));
+        }
+        let s = &self.storage;
+        if s.directory.as_os_str().as_encoded_bytes().contains(&0) {
+            return Err(invalid("Storage directory must not contain a NUL byte."));
+        }
+        if s.directory.as_os_str().is_empty()
+            || !(1048576..=1073741824).contains(&s.soft_max_bytes)
+            || !(1..=80).contains(&s.pause_percent)
+        {
+            return Err(invalid("Storage settings are out of range."));
+        }
+        Ok(())
+    }
+}
+
+/// Telegram remains independent of provider credentials. Values are never serialized.
+#[derive(Clone)]
+pub struct TelegramSecrets {
+    pub token: SecretString,
+    pub(crate) chat: i64,
+}
+impl fmt::Debug for TelegramSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TelegramSecrets([REDACTED])")
+    }
+}
+impl TelegramSecrets {
+    pub fn load(path: &Path) -> Result<Self, AppError> {
+        Self::load_with(path, |name| env::var_os(name))
+    }
+    pub fn load_with(
+        path: &Path,
+        lookup: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<Self, AppError> {
+        let [token, chat] = Self::values_with(path, lookup)?;
+        let missing = || {
+            AppError::new(ErrorCode::NotReady, "Telegram delivery blocked: configure TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID; stored drafts remain processable.")
+        };
+        let token = SecretString::new(token.ok_or_else(missing)?)?;
+        if !token
+            .expose()
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
+        {
+            return Err(invalid("Telegram bot token has invalid path characters."));
+        }
+        let chat = chat
+            .ok_or_else(missing)?
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| invalid("TELEGRAM_CHAT_ID must be a positive signed 64-bit integer."))?;
+        Ok(Self { token, chat })
+    }
+    pub fn presence(path: &Path) -> Result<(bool, bool), AppError> {
+        let [token, chat] = Self::values_with(path, |name| env::var_os(name))?;
+        Ok((
+            token.is_some_and(|v| !v.trim().is_empty()),
+            chat.is_some_and(|v| !v.trim().is_empty()),
+        ))
+    }
+    fn values_with(
+        path: &Path,
+        lookup: impl Fn(&str) -> Option<OsString>,
+    ) -> Result<[Option<String>; 2], AppError> {
+        let mut values: [Option<String>; 2] = [None, None];
+        let names = ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"];
+        match dotenvy::from_path_iter(path) {
+            Ok(entries) => {
+                for entry in entries {
+                    let (name, value) =
+                        entry.map_err(|_| invalid("Invalid environment file syntax."))?;
+                    if let Some(index) = names.iter().position(|n| *n == name) {
+                        if values[index].replace(value).is_some() {
+                            return Err(invalid(
+                                "Duplicate required secret name in environment file.",
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(dotenvy::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(invalid("Cannot read the explicit environment file.")),
+        }
+        for (index, name) in names.iter().enumerate() {
+            if let Some(value) = lookup(name) {
+                values[index] = Some(
+                    value
+                        .into_string()
+                        .map_err(|_| invalid("Secret environment values must be UTF-8."))?,
+                );
+            }
+        }
+        Ok(values)
+    }
+    pub fn fingerprint(&self) -> String {
+        crate::domain::ids::ordered_hash([self.token.expose().to_owned(), self.chat.to_string()])
+    }
+}
+
+/// A secret cannot be formatted accidentally. It is never serialized.
+#[derive(Clone)]
+pub struct SecretString(String);
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+impl SecretString {
+    pub fn new(value: String) -> Result<Self, AppError> {
+        if value.trim().is_empty() || value.chars().any(char::is_control) {
+            return Err(AppError::new(
+                ErrorCode::SecretInvalid,
+                "Secret values must be nonempty and contain no control characters.",
+            ));
+        }
+        Ok(Self(value))
+    }
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Content generation can be configured before Telegram delivery is installed.
+pub fn load_provider_key(dotenv_path: &Path) -> Result<SecretString, AppError> {
+    let mut value = None;
+    match dotenvy::from_path_iter(dotenv_path) {
+        Ok(entries) => {
+            for entry in entries {
+                let (name, entry) =
+                    entry.map_err(|_| invalid("Invalid environment file syntax."))?;
+                if name == "COARENA_API_KEY" && value.replace(entry).is_some() {
+                    return Err(invalid(
+                        "Duplicate required secret name in environment file.",
+                    ));
+                }
+            }
+        }
+        Err(dotenvy::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(invalid("Cannot read the explicit environment file.")),
+    }
+    if let Some(environment) = env::var_os("COARENA_API_KEY") {
+        value = Some(environment.into_string().map_err(|_| {
+            AppError::new(
+                ErrorCode::SecretInvalid,
+                "Secret environment values must be UTF-8.",
+            )
+        })?);
+    }
+    SecretString::new(value.ok_or_else(|| {
+        AppError::new(
+            ErrorCode::SecretMissing,
+            "Configure COARENA_API_KEY for content generation.",
+        )
+    })?)
+}
+
+#[derive(Clone)]
+pub struct Secrets {
+    pub coarena_api_key: SecretString,
+    pub telegram_bot_token: SecretString,
+    telegram_chat_id: i64,
+}
+impl fmt::Debug for Secrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secrets([REDACTED])")
+    }
+}
+impl Secrets {
+    pub fn load(dotenv_path: &Path) -> Result<Self, AppError> {
+        Self::load_with(dotenv_path, |name| env::var_os(name))
+    }
+
+    /// Injected environment lookup avoids mutating global environment in tests.
+    pub fn load_with<F>(dotenv_path: &Path, lookup: F) -> Result<Self, AppError>
+    where
+        F: Fn(&str) -> Option<OsString>,
+    {
+        let mut values: [Option<String>; 3] = std::array::from_fn(|_| None);
+        let entries = match dotenvy::from_path_iter(dotenv_path) {
+            Ok(entries) => Some(entries),
+            Err(dotenvy::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err(invalid("Cannot read the explicit environment file.")),
+        };
+        if let Some(entries) = entries {
+            for entry in entries {
+                let (key, value) =
+                    entry.map_err(|_| invalid("Invalid environment file syntax."))?;
+                if let Some(i) = SECRET_NAMES.iter().position(|name| *name == key) {
+                    if values[i].is_some() {
+                        return Err(invalid(
+                            "Duplicate required secret name in environment file.",
+                        ));
+                    }
+                    values[i] = Some(value);
+                }
+            }
+        }
+        for (i, name) in SECRET_NAMES.iter().enumerate() {
+            if let Some(value) = lookup(name) {
+                values[i] = Some(value.into_string().map_err(|_| {
+                    AppError::new(
+                        ErrorCode::SecretInvalid,
+                        "Secret environment values must be UTF-8.",
+                    )
+                })?);
+            }
+        }
+        let [key, token, chat] = values.map(|v| v.ok_or_else(|| AppError::new(ErrorCode::SecretMissing, "Set COARENA_API_KEY, TELEGRAM_BOT_TOKEN, and TELEGRAM_CHAT_ID through the environment or explicit environment file.")));
+        let key = SecretString::new(key?)?;
+        let token = SecretString::new(token?)?;
+        let chat = SecretString::new(chat?)?;
+        let chat_id = chat
+            .expose()
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| {
+                AppError::new(
+                    ErrorCode::SecretInvalid,
+                    "TELEGRAM_CHAT_ID must be a positive signed 64-bit integer.",
+                )
+            })?;
+        Ok(Self {
+            coarena_api_key: key,
+            telegram_bot_token: token,
+            telegram_chat_id: chat_id,
+        })
+    }
+
+    pub fn destination_fingerprint(&self) -> String {
+        crate::observability::fingerprint(&self.telegram_chat_id.to_string())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectPaths {
+    pub project: PathBuf,
+    pub settings: PathBuf,
+    pub dotenv: PathBuf,
+}
+impl ProjectPaths {
+    pub fn new(project: &Path, settings: &Path, dotenv: Option<&Path>) -> Result<Self, AppError> {
+        let project = project
+            .canonicalize()
+            .map_err(|_| invalid("Project directory must exist."))?;
+        Ok(Self {
+            settings: resolve(&project, settings),
+            dotenv: resolve(&project, dotenv.unwrap_or_else(|| Path::new(".env"))),
+            project,
+        })
+    }
+    pub fn resolve(&self, path: &Path) -> PathBuf {
+        resolve(&self.project, path)
+    }
+}
+fn resolve(project: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        project.join(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_strict_settings() {
+        let defaults = Settings::parse(DEFAULT_SETTINGS.as_bytes()).unwrap();
+        assert_eq!(defaults.generation.daily_attempt_cap, 8);
+        let value: serde_json::Value = serde_json::from_str(DEFAULT_SETTINGS).unwrap();
+        for (pointer, replacement) in [
+            ("/schema_version", serde_json::json!(2)),
+            ("/provider/model", serde_json::json!("other")),
+            ("/generation/model_spacing_seconds", serde_json::json!(5)),
+            ("/generation/daily_attempt_cap", serde_json::json!(9)),
+            ("/generation/unstarted_job_cap", serde_json::json!(101)),
+            ("/timezone/offset_minutes", serde_json::json!(0)),
+            ("/http/completion_timeout_seconds", serde_json::json!(181)),
+            ("/opportunities/max_bytes", serde_json::json!(131073)),
+            ("/market/symbols", serde_json::json!(["BTCUSDT", "BTCUSDT"])),
+        ] {
+            let mut invalid = value.clone();
+            *invalid.pointer_mut(pointer).unwrap() = replacement;
+            assert!(
+                Settings::parse(&serde_json::to_vec(&invalid).unwrap()).is_err(),
+                "{pointer}"
+            );
+        }
+        let mut unknown = value;
+        unknown["http"]["surprise"] = serde_json::json!(true);
+        assert!(Settings::parse(&serde_json::to_vec(&unknown).unwrap()).is_err());
+        let duplicate = DEFAULT_SETTINGS.replacen(
+            "\"schema_version\": 1",
+            "\"schema_version\": 1, \"schema_version\": 1",
+            1,
+        );
+        assert!(Settings::parse(duplicate.as_bytes()).is_err());
+        assert!(Settings::parse(&[0xff]).is_err());
+    }
+
+    #[test]
+    fn environment_precedes_file_and_empty_override_is_invalid() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("synthetic.fixture");
+        fs::write(&file, "COARENA_API_KEY=file-sentinel\nTELEGRAM_BOT_TOKEN=bot-sentinel\nTELEGRAM_CHAT_ID=123\n").unwrap();
+        let secrets = Secrets::load_with(&file, |name| {
+            (name == "COARENA_API_KEY").then(|| OsString::from("environment-sentinel"))
+        })
+        .unwrap();
+        assert_eq!(secrets.coarena_api_key.expose(), "environment-sentinel");
+        let error = Secrets::load_with(&file, |name| {
+            (name == "COARENA_API_KEY").then(OsString::new)
+        })
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::SecretInvalid);
+        let debug = format!("{secrets:?} {error}");
+        for value in [
+            "file-sentinel",
+            "environment-sentinel",
+            "bot-sentinel",
+            "123",
+        ] {
+            assert!(!debug.contains(value));
+        }
+    }
+
+    #[test]
+    fn missing_file_is_allowed_with_complete_environment() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("absent.fixture");
+        let load = |chat: &str| {
+            Secrets::load_with(&file, |name| {
+                Some(OsString::from(if name == "TELEGRAM_CHAT_ID" {
+                    chat
+                } else {
+                    "synthetic-sentinel"
+                }))
+            })
+        };
+        assert!(load("1").is_ok());
+        for bad in ["", " ", "0", "-1", "9223372036854775808", "1.0"] {
+            assert!(load(bad).is_err());
+        }
+        assert_eq!(
+            Secrets::load_with(&file, |_| None).unwrap_err().code,
+            ErrorCode::SecretMissing
+        );
+    }
+
+    #[test]
+    fn relative_paths_use_project_directory() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = ProjectPaths::new(
+            directory.path(),
+            Path::new("config/custom.json"),
+            Some(Path::new("absent.fixture")),
+        )
+        .unwrap();
+        assert_eq!(paths.settings, directory.path().join("config/custom.json"));
+        assert_eq!(
+            paths.resolve(Path::new("state")),
+            directory.path().join("state")
+        );
+    }
+
+    #[test]
+    fn resource_schedule_and_type_errors_are_rejected_without_input_echo() {
+        let value: serde_json::Value = serde_json::from_str(DEFAULT_SETTINGS).unwrap();
+        for (pointer, replacement) in [
+            ("/provider/name", serde_json::json!("provider-sentinel")),
+            ("/market/symbols", serde_json::json!([])),
+            ("/market/symbols", serde_json::json!(["btcusdt"])),
+            ("/market/symbols", serde_json::json!(["BTCUSD"])),
+            ("/schedule/market_short/0/hour", serde_json::json!(24)),
+            (
+                "/schedule/market_article/time/minute",
+                serde_json::json!(60),
+            ),
+            ("/generation/input_max_bytes", serde_json::json!(24577)),
+            ("/generation/undecided_draft_cap", serde_json::json!(21)),
+            ("/http/model_content_max_bytes", serde_json::json!(65537)),
+            ("/http/completion_max_bytes", serde_json::json!(2097153)),
+            ("/http/connect_timeout_seconds", serde_json::json!(0)),
+            ("/storage/soft_max_bytes", serde_json::json!(1073741825_u64)),
+            ("/storage/pause_percent", serde_json::json!(81)),
+            ("/opportunities/max_entries", serde_json::json!(101)),
+            (
+                "/generation/daily_attempt_cap",
+                serde_json::json!("type-sentinel"),
+            ),
+        ] {
+            let mut invalid = value.clone();
+            *invalid.pointer_mut(pointer).unwrap() = replacement;
+            let error = Settings::parse(&serde_json::to_vec(&invalid).unwrap()).unwrap_err();
+            assert_eq!(error.code, ErrorCode::ConfigInvalid, "{pointer}");
+            assert!(!format!("{error:?} {error}").contains("sentinel"));
+        }
+        assert!(Settings::parse(&vec![b' '; SETTINGS_MAX_BYTES + 1]).is_err());
+        let mut missing = value;
+        missing.as_object_mut().unwrap().remove("generation");
+        assert!(Settings::parse(&serde_json::to_vec(&missing).unwrap()).is_err());
+    }
+
+    #[test]
+    fn duplicate_and_malformed_secret_inputs_have_safe_errors() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("synthetic.fixture");
+        for input in [
+            "COARENA_API_KEY=first-sentinel\nCOARENA_API_KEY=second-sentinel\nTELEGRAM_BOT_TOKEN=bot-sentinel\nTELEGRAM_CHAT_ID=987654321\n",
+            "COARENA_API_KEY='unterminated-sentinel\n",
+        ] {
+            fs::write(&file, input).unwrap();
+            let error = Secrets::load_with(&file, |_| None).unwrap_err();
+            let display = format!("{error:?} {error}");
+            assert_eq!(error.code, ErrorCode::ConfigInvalid);
+            assert!(!display.contains("sentinel"));
+            assert!(!display.contains("987654321"));
+        }
+        for value in ["", "   ", "line\nbreak", "control\u{0000}value"] {
+            assert_eq!(
+                SecretString::new(value.to_owned()).unwrap_err().code,
+                ErrorCode::SecretInvalid
+            );
+        }
+    }
+}

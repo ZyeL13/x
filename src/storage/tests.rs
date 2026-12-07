@@ -1,0 +1,749 @@
+use super::{
+    backup, migrations,
+    repository::{self, Command},
+    sqlite::{self, CommitFault, Store, StoreError},
+};
+use crate::editorial::fixtures;
+use rusqlite::Connection;
+use serde_json::json;
+
+fn setup() -> (tempfile::TempDir, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(
+        &dir.path().join("state"),
+        fixtures::now().timestamp_millis(),
+    )
+    .unwrap();
+    (dir, store)
+}
+#[test]
+fn disk_schema_settings_checksums_permissions_and_append_only() {
+    let (_dir, store) = setup();
+    sqlite::verify_settings(store.read()).unwrap();
+    assert_eq!(
+        migrations::verify(store.read()).unwrap(),
+        migrations::VERSION
+    );
+    assert_eq!(
+        store
+            .read()
+            .query_row("SELECT count(*) FROM schema_migrations", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        migrations::VERSION
+    );
+    assert!(store
+        .read()
+        .execute("DELETE FROM audit_events", [])
+        .is_err());
+    assert!(store
+        .read()
+        .execute("UPDATE audit_events SET actor='other'", [])
+        .is_err());
+    sqlite::check_mode(store.directory(), 0o700).unwrap();
+    sqlite::check_mode(&store.directory().join(sqlite::DATABASE), 0o600).unwrap();
+    store
+        .read()
+        .execute(
+            "UPDATE schema_migrations SET checksum='changed' WHERE version=1",
+            [],
+        )
+        .unwrap();
+    assert!(matches!(
+        migrations::verify(store.read()),
+        Err(StoreError::Schema)
+    ));
+}
+#[test]
+fn newer_schema_and_missing_migration_are_rejected() {
+    for mutation in [
+        "PRAGMA user_version=99",
+        "DELETE FROM schema_migrations WHERE version=1",
+    ] {
+        let (_dir, store) = setup();
+        store.read().execute_batch(mutation).unwrap();
+        assert!(matches!(
+            migrations::verify(store.read()),
+            Err(StoreError::Schema)
+        ));
+    }
+}
+#[test]
+fn aliases_hold_the_same_process_lock() {
+    let (_dir, store) = setup();
+    assert!(matches!(
+        Store::open(&store.directory().join("."), 0),
+        Err(StoreError::AlreadyRunning)
+    ));
+    #[cfg(unix)]
+    {
+        let alias = store.directory().parent().unwrap().join("alias");
+        std::os::unix::fs::symlink(store.directory(), &alias).unwrap();
+        assert!(matches!(
+            Store::open(&alias, 0),
+            Err(StoreError::AlreadyRunning)
+        ));
+    }
+}
+
+#[test]
+fn busy_writer_retries_three_local_transactions_before_stopping_dispatch() {
+    let (_dir, mut store) = setup();
+    let other = sqlite::writer(&store.directory().join(sqlite::DATABASE)).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    // The same busy/locked path is exercised without real five-second waits or backoff sleeps.
+    store
+        .connection
+        .busy_timeout(std::time::Duration::ZERO)
+        .unwrap();
+    let result = store.write(123, "test_busy", None, json!({}), |tx| {
+        tx.execute("UPDATE service_state SET generation_paused=1", [])?;
+        Ok(())
+    });
+    assert!(
+        matches!(result,Err(StoreError::Sql(rusqlite::Error::SqliteFailure(e,_))) if e.code==rusqlite::ErrorCode::DatabaseBusy)
+    );
+    assert_eq!(store.retry_waits, vec![100, 300]);
+    other.execute_batch("ROLLBACK").unwrap();
+    assert!(!store
+        .read()
+        .query_row("SELECT generation_paused FROM service_state", [], |r| r
+            .get::<_, bool>(0))
+        .unwrap());
+    assert_eq!(
+        store
+            .read()
+            .query_row(
+                "SELECT count(*) FROM audit_events WHERE event_type='test_busy'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn upgrading_the_scaffold_preserves_installation_and_creates_a_verified_pre_migration_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("state");
+    sqlite::private_directory(&path).unwrap();
+    let c = sqlite::writer(&path.join(sqlite::DATABASE)).unwrap();
+    c.execute_batch("CREATE TABLE scaffold_metadata(id INTEGER PRIMARY KEY,installation_id TEXT,review_namespace TEXT); INSERT INTO scaffold_metadata VALUES(1,'0123456789abcdef0123456789abcdef','0011223344556677');").unwrap();
+    drop(c);
+    let store = Store::open(&path, fixtures::now().timestamp_millis()).unwrap();
+    assert_eq!(
+        store
+            .read()
+            .query_row("SELECT installation_id FROM service_state", [], |r| r
+                .get::<_, String>(0))
+            .unwrap(),
+        "0123456789abcdef0123456789abcdef"
+    );
+    let file = std::fs::read_dir(path.join("backups"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|e| e == "sqlite3"))
+        .unwrap();
+    assert_eq!(backup::verify(&file).unwrap().schema_version, 0);
+}
+
+#[test]
+fn backup_retention_keeps_seven_daily_and_one_pre_migration_snapshot() {
+    let (_dir, store) = setup();
+    for index in 0..9 {
+        backup::create(store.directory(), "daily", 1000 + index).unwrap();
+    }
+    for index in 0..3 {
+        backup::create(store.directory(), "pre-migration", 2000 + index).unwrap();
+    }
+    let names: Vec<_> = std::fs::read_dir(store.directory().join("backups"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".sqlite3"))
+        .collect();
+    assert_eq!(names.iter().filter(|n| n.starts_with("daily-")).count(), 7);
+    assert_eq!(
+        names
+            .iter()
+            .filter(|n| n.starts_with("pre-migration-"))
+            .count(),
+        1
+    );
+}
+#[test]
+fn command_inbox_duplicate_ids_and_reprocessing_have_one_effect() {
+    let (_dir, mut store) = setup();
+    let now = fixtures::now().timestamp_millis();
+    let command = Command::Draft {
+        format: "short".into(),
+        lane: "market".into(),
+        opportunity: None,
+    };
+    for _ in 0..10 {
+        assert_eq!(
+            repository::enqueue(store.directory(), "same-request", &command, now).unwrap(),
+            1
+        );
+    }
+    assert_eq!(store.process_commands(now, 100, 20).unwrap(), 1);
+    assert_eq!(store.process_commands(now, 100, 20).unwrap(), 0);
+    assert_eq!(
+        store
+            .read()
+            .query_row("SELECT count(*) FROM jobs", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn concurrent_cli_writers_with_one_request_id_create_one_domain_effect() {
+    let (_dir, mut store) = setup();
+    let path = store.directory().to_path_buf();
+    std::thread::scope(|scope| {
+        let mut writers = Vec::new();
+        for _ in 0..20 {
+            let path = &path;
+            writers.push(scope.spawn(move || {
+                for _ in 0..5 {
+                    assert_eq!(
+                        repository::enqueue(
+                            path,
+                            "concurrent-request",
+                            &Command::Draft {
+                                format: "short".into(),
+                                lane: "market".into(),
+                                opportunity: None
+                            },
+                            fixtures::now().timestamp_millis()
+                        )
+                        .unwrap(),
+                        1
+                    );
+                }
+            }));
+        }
+        for writer in writers {
+            writer.join().unwrap();
+        }
+    });
+    store
+        .process_commands(fixtures::now().timestamp_millis(), 100, 20)
+        .unwrap();
+    assert_eq!(
+        store
+            .read()
+            .query_row("SELECT count(*) FROM jobs", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+#[test]
+fn state_audit_and_counters_are_all_or_none_across_commit_faults() {
+    for fault in [CommitFault::Before, CommitFault::After] {
+        let (_dir, mut store) = setup();
+        store.fault = fault;
+        let before: i64 = store
+            .read()
+            .query_row("SELECT count(*) FROM audit_events", [], |r| r.get(0))
+            .unwrap();
+        let result = store.write(123, "generation_paused", None, json!({}), |tx| {
+            tx.execute("UPDATE service_state SET generation_paused=1", [])?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        let committed = matches!(fault, CommitFault::After);
+        assert_eq!(
+            store
+                .read()
+                .query_row("SELECT generation_paused FROM service_state", [], |r| r
+                    .get::<_, bool>(0))
+                .unwrap(),
+            committed
+        );
+        assert_eq!(
+            store
+                .read()
+                .query_row("SELECT count(*) FROM audit_events", [], |r| r
+                    .get::<_, i64>(0))
+                .unwrap(),
+            before + i64::from(committed)
+        );
+    }
+}
+#[test]
+fn online_backup_and_independent_restore_preserve_history_and_rotate_namespace() {
+    let (_dir, mut store) = setup();
+    let directory = store.directory().to_path_buf();
+    let now = fixtures::now().timestamp_millis();
+    repository::enqueue(
+        &directory,
+        "before-backup",
+        &Command::Draft {
+            format: "article".into(),
+            lane: "market".into(),
+            opportunity: None,
+        },
+        now,
+    )
+    .unwrap();
+    let receipt = store.backup(now).unwrap();
+    backup::verify(&receipt.file).unwrap();
+    let namespace: String = store
+        .read()
+        .query_row("SELECT review_namespace FROM service_state", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    store.process_commands(now, 100, 20).unwrap();
+    drop(store);
+    backup::restore(&directory, &receipt.file, now + 1000).unwrap();
+    let restored = Store::open(&directory, now + 1000).unwrap();
+    let (rotated, paused, epoch): (String, bool, i64) = restored
+        .read()
+        .query_row(
+            "SELECT review_namespace,generation_paused,restore_epoch FROM service_state",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_ne!(namespace, rotated);
+    assert_eq!(rotated.len(), 16);
+    assert!(paused);
+    assert_eq!(epoch, 1);
+    assert_eq!(
+        restored
+            .read()
+            .query_row(
+                "SELECT count(*) FROM command_inbox WHERE status='pending'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
+    sqlite::integrity(restored.read()).unwrap();
+    let incident = std::fs::read_dir(directory.join("backups"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|e| e.file_type().unwrap().is_dir())
+        .unwrap();
+    let incident = Connection::open(incident.path().join(sqlite::DATABASE)).unwrap();
+    assert_eq!(
+        incident
+            .query_row("SELECT count(*) FROM jobs", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+// Minimal schema-valid state isolates restore decisions from provider and Telegram I/O.
+fn restore_fixture(store: &mut Store, now: i64) {
+    store.write(now,"restore_fixture",None,json!({}),|tx| {
+        let job=repository::admit(tx,now,"short","market",None,None,None)?;
+        let snapshot=repository::insert_snapshot(tx,&fixtures::opportunity())?;
+        tx.execute("INSERT INTO attempts(operation,job_id,expected_version,request_hash,request_json,started_at,outcome) VALUES('model',?1,1,'fixture','{}',?2,'received')",(job,now))?;
+        let attempt=tx.last_insert_rowid();
+        tx.execute("INSERT INTO drafts(format,lane,job_id,lifecycle,created_at,expires_at) VALUES('short','market',?1,'working',?2,?3)",(job,now,now+1_800_000))?;
+        let draft=tx.last_insert_rowid();
+        tx.execute("INSERT INTO short_revisions(draft_id,revision,attempt_id,snapshot_id,candidate,plan_json,copy,source_map,prompt_hash,renderer_version,validator_version,policy_hash,content_hash,author_kind,valid,created_at) VALUES(?1,1,?2,?3,'{}','{}','stored copy','{}','fixture','fixture','fixture','fixture','fixture','model',1,?4)",rusqlite::params![draft,attempt,snapshot,now])?;
+        tx.execute("INSERT INTO validation_reports(job_id,attempt_id,format,draft_id,revision,schema_version,policy_hash,passed,report_json,checked_at) VALUES(?1,?2,'short',?3,1,1,'fixture',1,'{}',?4)",rusqlite::params![job,attempt,draft,now])?;
+        tx.execute("UPDATE drafts SET current_revision=1,lifecycle='awaiting_delivery' WHERE id=?1",[draft])?;
+        tx.execute("INSERT INTO outbox_deliveries(draft_id,revision,package_purpose,package_hash,destination_fingerprint,state,expires_at) VALUES(?1,1,'review','fixture','unconfigured','pending',?2)",(draft,now+1_800_000))?;
+        let delivery=tx.last_insert_rowid();
+        tx.execute("INSERT INTO outbox_parts(delivery_id,sequence,purpose,payload,payload_hash,state,not_before) VALUES(?1,0,'copy','stored copy','fixture','pending',?2)",(delivery,now))?;
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn d10_restore_lists_explicit_decisions_and_unpauses_only_at_zero() {
+    use crate::app::recovery::{resolve_restore, restore_items, RestoreDecision};
+    let (_dir, mut store) = setup();
+    let now = fixtures::now().timestamp_millis();
+    restore_fixture(&mut store, now);
+    let directory = store.directory().to_path_buf();
+    let receipt = store.backup(now).unwrap();
+    drop(store);
+    backup::restore(&directory, &receipt.file, now + 1000).unwrap();
+    let mut store = Store::open(&directory, now + 1000).unwrap();
+    let items = restore_items(store.read()).unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(
+        items
+            .iter()
+            .map(|i| i["entity_type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec!["part", "delivery", "draft"]
+    );
+    repository::enqueue(
+        &directory,
+        "resume-unresolved",
+        &Command::Resume,
+        now + 1000,
+    )
+    .unwrap();
+    store.process_commands(now + 1000, 100, 20).unwrap();
+    assert_eq!(
+        store
+            .read()
+            .query_row(
+                "SELECT status FROM command_inbox WHERE request_id='resume-unresolved'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        "rejected"
+    );
+    for (index, item) in items.iter().enumerate() {
+        let id = item["id"].as_i64().unwrap();
+        assert_eq!(
+            resolve_restore(&mut store, id, RestoreDecision::ConfirmSent, now + 2000).unwrap()
+                ["status"],
+            "resolved"
+        );
+        assert_eq!(
+            store
+                .read()
+                .query_row("SELECT generation_paused FROM service_state", [], |r| r
+                    .get::<_, bool>(0))
+                .unwrap(),
+            index + 1 != items.len()
+        );
+        assert_eq!(
+            resolve_restore(&mut store, id, RestoreDecision::ConfirmSent, now + 2001).unwrap()
+                ["status"],
+            "already_resolved"
+        );
+    }
+    assert!(restore_items(store.read()).unwrap().is_empty());
+    assert_eq!(store.read().query_row("SELECT count(*) FROM audit_events WHERE event_type='restore_resolution' AND actor='cli' AND json_extract(details,'$.data.decision')='confirm_sent'",[],|r|r.get::<_,i64>(0)).unwrap(),3);
+    sqlite::integrity(store.read()).unwrap();
+}
+
+#[test]
+fn d09_post_backup_command_is_reconciled_not_lost() {
+    use crate::app::recovery::{resolve_restore, restore_items, RestoreDecision};
+    let (_dir, mut store) = setup();
+    let now = fixtures::now().timestamp_millis();
+    let directory = store.directory().to_path_buf();
+    let receipt = store.backup(now).unwrap();
+    let command = Command::Draft {
+        format: "short".into(),
+        lane: "market".into(),
+        opportunity: None,
+    };
+    repository::enqueue(&directory, "d09-draft", &command, now + 1000).unwrap();
+    repository::enqueue(&directory, "d09-pause", &Command::Pause, now + 1000).unwrap();
+    drop(store);
+    backup::restore(&directory, &receipt.file, now + 2000).unwrap();
+    let mut store = Store::open(&directory, now + 2000).unwrap();
+    let items = restore_items(store.read()).unwrap();
+    let commands: Vec<&serde_json::Value> = items
+        .iter()
+        .filter(|i| i["entity_type"] == "command")
+        .collect();
+    assert_eq!(commands.len(), 2);
+    let held = |item: &serde_json::Value| {
+        serde_json::from_str::<serde_json::Value>(item["incident_state"].as_str().unwrap()).unwrap()
+    };
+    assert!(commands
+        .iter()
+        .all(|i| i["reason"] == "post_backup_command" && held(i)["request_id"].as_str().is_some()));
+    assert_eq!(held(commands[0])["payload"]["command"]["type"], "draft");
+    // Nothing was silently applied: the inbox holds no copy until reconciliation.
+    assert_eq!(
+        store
+            .read()
+            .query_row("SELECT count(*) FROM command_inbox", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    // Resume stays refused while any reconciliation item is unresolved.
+    repository::enqueue(&directory, "d09-resume", &Command::Resume, now + 2000).unwrap();
+    store.process_commands(now + 2000, 100, 20).unwrap();
+    assert_eq!(
+        store
+            .read()
+            .query_row(
+                "SELECT status FROM command_inbox WHERE request_id='d09-resume'",
+                [],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+        "rejected"
+    );
+    // Requeue the draft command: it enters the inbox exactly once...
+    let draft_item = commands
+        .iter()
+        .find(|i| held(i)["request_id"] == "d09-draft")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        resolve_restore(&mut store, draft_item, RestoreDecision::Requeue, now + 3000).unwrap()
+            ["status"],
+        "resolved"
+    );
+    assert_eq!(
+        store
+            .read()
+            .query_row(
+                "SELECT count(*) FROM command_inbox WHERE request_id='d09-draft'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
+    // ...and re-issuing the same request produces no second effect.
+    assert_eq!(
+        repository::enqueue(&directory, "d09-draft", &command, now + 3000).unwrap(),
+        store
+            .read()
+            .query_row(
+                "SELECT id FROM command_inbox WHERE request_id='d09-draft'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap()
+    );
+    store.process_commands(now + 3000, 100, 20).unwrap();
+    assert_eq!(
+        store
+            .read()
+            .query_row("SELECT count(*) FROM jobs", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(store.process_commands(now + 3000, 100, 20).unwrap(), 0);
+    // Discard the pause command: it never enters the inbox.
+    let pause_item = commands
+        .iter()
+        .find(|i| held(i)["request_id"] == "d09-pause")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        resolve_restore(&mut store, pause_item, RestoreDecision::Discard, now + 3000).unwrap()
+            ["status"],
+        "resolved"
+    );
+    assert_eq!(
+        store
+            .read()
+            .query_row(
+                "SELECT count(*) FROM command_inbox WHERE request_id='d09-pause'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+    assert!(restore_items(store.read()).unwrap().is_empty());
+    assert!(!store
+        .read()
+        .query_row("SELECT generation_paused FROM service_state", [], |r| r
+            .get::<_, bool>(0))
+        .unwrap());
+    sqlite::integrity(store.read()).unwrap();
+}
+
+#[test]
+fn d08_restore_preserves_current_day_model_usage() {
+    use crate::retry::Operation;
+    let (_dir, mut store) = setup();
+    let now = fixtures::now().timestamp_millis();
+    let day = repository::utc(now).unwrap().format("%Y-%m-%d").to_string();
+    let directory = store.directory().to_path_buf();
+    let receipt = store.backup(now).unwrap();
+    // Spend 3 model POSTs after the backup, all on the current UTC day.
+    for _ in 0..3 {
+        store
+            .write(now + 100, "test_spend", None, json!({}), |tx| {
+                tx.execute("INSERT INTO attempts(operation,expected_version,request_hash,request_json,started_at,utc_day,outcome) VALUES('model',1,'test','{}',?1,?2,'complete')", rusqlite::params![now + 100, day])?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    drop(store);
+    backup::restore(&directory, &receipt.file, now + 1000).unwrap();
+    let mut store = Store::open(&directory, now + 1000).unwrap();
+    assert_eq!(
+        store
+            .read()
+            .query_row(
+                "SELECT count(*) FROM attempts WHERE operation='model' AND utc_day=?1",
+                [&day],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        3
+    );
+    assert_eq!(
+        store
+            .read()
+            .query_row(
+                "SELECT json_extract(details,'$.data.preserved_daily_model_attempts') FROM audit_events WHERE event_type='restore'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        3
+    );
+    // Resume, then spend the 5 remaining reservations of the 8-POST day; the
+    // 6th further attempt is refused by the daily cap, not by spacing.
+    repository::enqueue(&directory, "d08-resume", &Command::Resume, now + 1000).unwrap();
+    store.process_commands(now + 1000, 100, 20).unwrap();
+    for i in 0..5 {
+        let time = now + 10000 + i * 10000;
+        store
+            .reserve_operation(None, Operation::ModelPost, json!({}), time, 8, 6000)
+            .unwrap();
+        drop(store);
+        store = Store::open(&directory, time).unwrap();
+        crate::app::recovery::reconcile(&mut store, time).unwrap();
+        store
+            .service_outcome(Operation::ModelPost, None, time)
+            .unwrap();
+    }
+    assert_eq!(
+        store
+            .read()
+            .query_row(
+                "SELECT count(*) FROM attempts WHERE operation='model' AND utc_day=?1",
+                [&day],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        8
+    );
+    assert!(matches!(
+        store.reserve_operation(None, Operation::ModelPost, json!({}), now + 70000, 8, 6000),
+        Err(StoreError::Blocked)
+    ));
+    sqlite::integrity(store.read()).unwrap();
+}
+
+#[test]
+fn d08_previous_day_backup_starts_at_zero() {
+    let (_dir, mut store) = setup();
+    let now = fixtures::now().timestamp_millis();
+    let day = repository::utc(now).unwrap().format("%Y-%m-%d").to_string();
+    let directory = store.directory().to_path_buf();
+    let receipt = store.backup(now).unwrap();
+    // Two model POSTs spent on the backup's day, after the backup.
+    for _ in 0..2 {
+        store
+            .write(now + 100, "test_spend", None, json!({}), |tx| {
+                tx.execute("INSERT INTO attempts(operation,expected_version,request_hash,request_json,started_at,utc_day,outcome) VALUES('model',1,'test','{}',?1,?2,'complete')", rusqlite::params![now + 100, day])?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    drop(store);
+    let tomorrow = "2026-12-08T10:00:00Z"
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap()
+        .timestamp_millis();
+    backup::restore(&directory, &receipt.file, tomorrow).unwrap();
+    let store = Store::open(&directory, tomorrow).unwrap();
+    assert_eq!(
+        store
+            .read()
+            .query_row(
+                "SELECT count(*) FROM attempts WHERE operation='model'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+    sqlite::integrity(store.read()).unwrap();
+}
+
+#[test]
+fn d07_export_refuses_protected_destinations() {
+    use crate::domain::errors::AppError;
+    let (_dir, store) = setup();
+    let directory = store.directory().to_path_buf();
+    let db = directory.join(sqlite::DATABASE);
+    drop(store);
+    let before = std::fs::read(&db).unwrap();
+    let inside = directory.join("evil.txt");
+    let outside = _dir.path().join("export.json");
+    // Live database path: refused with the typed error (exit code 2).
+    let error = super::export::write(&directory, &db, b"truncate").unwrap_err();
+    assert!(matches!(error, StoreError::Input));
+    assert_eq!(AppError::from(error).exit_code(), 2);
+    // A new file inside the state directory: refused before creation.
+    assert!(matches!(
+        super::export::write(&directory, &inside, b"truncate"),
+        Err(StoreError::Input)
+    ));
+    assert!(!inside.exists());
+    // Audit export to the live database: refused before truncation too.
+    assert!(matches!(
+        super::export::audit(&directory, &db),
+        Err(StoreError::Input)
+    ));
+    #[cfg(unix)]
+    {
+        // Symlink alias pointing at the database.
+        let link = _dir.path().join("link-to-db");
+        std::os::unix::fs::symlink(&db, &link).unwrap();
+        assert!(matches!(
+            super::export::write(&directory, &link, b"truncate"),
+            Err(StoreError::Input)
+        ));
+        // Hard-link alias outside the state directory.
+        let hard = _dir.path().join("hard-to-db");
+        std::fs::hard_link(&db, &hard).unwrap();
+        assert!(matches!(
+            super::export::write(&directory, &hard, b"truncate"),
+            Err(StoreError::Input)
+        ));
+    }
+    // A legitimate destination outside the state dir still works.
+    super::export::write(&directory, &outside, b"{\"ok\":true}").unwrap();
+    assert_eq!(std::fs::read(&outside).unwrap(), b"{\"ok\":true}");
+    assert_eq!(std::fs::read(&db).unwrap(), before);
+}
+
+#[test]
+fn d10_resolution_and_audit_roll_back_together() {
+    use crate::app::recovery::{resolve_restore, RestoreDecision};
+    let (_dir, mut store) = setup();
+    store.write(1000,"test_item",None,json!({}),|tx| {
+        tx.execute("INSERT INTO restore_reconciliation(restore_epoch,entity_type,entity_id,reason) VALUES(1,'part',999,'post_backup_entity')",[])?;
+        Ok(())
+    }).unwrap();
+    store.fault = CommitFault::Before;
+    assert!(resolve_restore(&mut store, 1, RestoreDecision::ConfirmUnsent, 2000).is_err());
+    assert_eq!(
+        store
+            .read()
+            .query_row(
+                "SELECT resolved_at FROM restore_reconciliation WHERE id=1",
+                [],
+                |r| r.get::<_, Option<i64>>(0)
+            )
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        store
+            .read()
+            .query_row(
+                "SELECT count(*) FROM audit_events WHERE event_type='restore_resolution'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+}

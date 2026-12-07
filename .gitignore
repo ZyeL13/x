@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+/state/
+/target/
+/logs/
+/exports/
+/backups/
+*.log
+/inputs/opportunities.json
+/inputs/private/

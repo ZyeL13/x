@@ -1,0 +1,1 @@
+{"model":"gpt-6-luna","choices":[{"index":0,"message":{"role":"assistant","content":"{\"schema_version\":1,\"commentary\":[\"Gue","reasoning":"Private unfinished reasoning."},"finish_reason":"length"}],"usage":{"completion_tokens":4096,"completion_tokens_details":{"reasoning_tokens":4000}}}

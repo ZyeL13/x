@@ -1,0 +1,1 @@
+{"model":"different-model","choices":[{"index":0,"message":{"role":"assistant","content":"Received candidate from a different model."},"finish_reason":"stop"}]}
