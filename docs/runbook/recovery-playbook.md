@@ -1,4 +1,4 @@
-# SQ-Alpha 2.0: recovery playbook
+# x-alpha: recovery playbook
 
 ## R01 — Dalam keadaan darurat: lima command pertama
 
@@ -31,7 +31,7 @@ Dokumen ini memiliki 18 prosedur, R01–R18. [Operator runbook](operator-runbook
 Untuk terminal baru, definisikan shortcut yang sama dengan README:
 
 ```sh
-sq() { /home/hatch/workspace/x-build/target-c/debug/sq-alpha --project-dir /home/hatch/workspace/x "$@"; }
+sq() { /home/hatch/workspace/x-build/target-c/debug/x-alpha --project-dir /home/hatch/workspace/x "$@"; }
 ```
 
 Command mutasi masuk inbox. Exit 0 tidak membuktikan perubahan sudah diterapkan. Setelah controller memproses, periksa `queue`, `show`, dan audit; submit ulang command CLI yang sama dengan `--request-id` sama mengembalikan durable result. Jangan memakai request ID lama untuk keputusan berbeda.
@@ -106,7 +106,7 @@ Rujukan: [recovery.rs](../../src/app/recovery.rs) `reconcile`/`reevaluate`; [ret
 
 ## R03 — Proses mati saat Telegram send
 
-**Kenali:** audit terakhir punya `send_started` tanpa hasil yang terkonfirmasi. Startup mengubah part `sending` menjadi `uncertain`, delivery menjadi `uncertain`, dan current review draft menjadi `delivery_uncertain` bila sesuai lifecycle. Event `send_unknown` dan counter `sq_alpha_send_unknown_total` merekam perubahan itu.
+**Kenali:** audit terakhir punya `send_started` tanpa hasil yang terkonfirmasi. Startup mengubah part `sending` menjadi `uncertain`, delivery menjadi `uncertain`, dan current review draft menjadi `delivery_uncertain` bila sesuai lifecycle. Event `send_unknown` dan counter `x_alpha_send_unknown_total` merekam perubahan itu.
 
 Pesan bisa sudah tiba di Telegram walau acknowledgment belum commit. Part yang sudah `sent` mempertahankan message ID. Part pending berikutnya menunggu predecessor uncertain selesai; aplikasi tidak otomatis mengirim ulang part ambiguous.
 
@@ -197,7 +197,7 @@ Command diagnostik Linux, bila `fuser` tersedia:
 
 ```sh
 fuser -v /home/hatch/workspace/x/state/run.lock
-ps -C sq-alpha -o pid,ppid,stat,etime,args
+ps -C x-alpha -o pid,ppid,stat,etime,args
 sq queue
 ```
 
@@ -229,7 +229,7 @@ Doctor/metrics memberi ringkasan, tetapi CLI saat ini tidak memberi label penyeb
 | Local daily cap | Reservasi model hari UTC sudah 8 pada settings default; belum tentu ada provider blocker/error | Jangan menyimpulkan provider down; hitung usage hari itu; R07. |
 | Auth/ineligible/model contract | E19–E24; blocker seperti `Authentication`, `UnavailableModel`, `UnsupportedCapability`, `ModelSubstituted` | Harus memperbaiki prasyarat; cooldown transient saja tidak menghapusnya; R08. |
 
-`sq_alpha_blocked_jobs` positif menandai stage blocked, tetapi zero tidak menyingkirkan service-wide blocker: job bisa tetap queued/evidence_ready. Doctor bisa masih menampilkan metadata fresh dari sukses sebelumnya setelah completion gagal; queue/audit hasil terbaru tetap perlu dibaca. Nilai `sq_alpha_model_reservations_total` adalah kumulatif, bukan usage hari ini.
+`x_alpha_blocked_jobs` positif menandai stage blocked, tetapi zero tidak menyingkirkan service-wide blocker: job bisa tetap queued/evidence_ready. Doctor bisa masih menampilkan metadata fresh dari sukses sebelumnya setelah completion gagal; queue/audit hasil terbaru tetap perlu dibaca. Nilai `x_alpha_model_reservations_total` adalah kumulatif, bukan usage hari ini.
 
 Rujukan: [doctor/metrics output](../../src/app/commands.rs), [ProviderCode](../../src/providers/mod.rs), [Coarena classify_response](../../src/providers/coarena.rs), [persistent Services](../../src/retry.rs).
 
@@ -287,7 +287,7 @@ sq audit export --file state/recovery-quota.jsonl
 Bila perlu dan CLI SQLite tersedia, periksa pemakaian harian lokal tanpa membaca credential:
 
 ```sh
-sqlite3 -readonly /home/hatch/workspace/x/state/sq-alpha.sqlite3 "SELECT utc_day, count(*) AS model_reservations FROM attempts WHERE operation='model' AND utc_day=strftime('%Y-%m-%d','now') GROUP BY utc_day;"
+sqlite3 -readonly /home/hatch/workspace/x/state/x-alpha.sqlite3 "SELECT utc_day, count(*) AS model_reservations FROM attempts WHERE operation='model' AND utc_day=strftime('%Y-%m-%d','now') GROUP BY utc_day;"
 ```
 
 Semua reservasi model dihitung, termasuk failed, repair, in-flight, dan unknown. Default cap 8 bisa diturunkan lewat settings. Metadata bukan completion POST dan dihitung terpisah. Angka kumulatif metrics bisa lebih dari 8 karena mencakup hari sebelumnya.
@@ -370,7 +370,7 @@ sq audit export --file state/recovery-telegram-config.jsonl
 Bila doctor hanya menampilkan `REJECTED`, integrator dapat membedakan rejection dengan query baca-saja berikut:
 
 ```sh
-sqlite3 -readonly -header -column /home/hatch/workspace/x/state/sq-alpha.sqlite3 "SELECT id,part_id,http_status,json_extract(response_json,'$.code') AS code,json_extract(response_json,'$.failure.kind') AS failure_kind,retry_classification FROM attempts WHERE operation='send' ORDER BY id DESC LIMIT 20;"
+sqlite3 -readonly -header -column /home/hatch/workspace/x/state/x-alpha.sqlite3 "SELECT id,part_id,http_status,json_extract(response_json,'$.code') AS code,json_extract(response_json,'$.failure.kind') AS failure_kind,retry_classification FROM attempts WHERE operation='send' ORDER BY id DESC LIMIT 20;"
 ```
 
 `http_status` adalah status HTTP sebenarnya; parsed Telegram `error_code` dipetakan ke `failure.kind`, misalnya `Http(403)` secara konsep atau object JSON `{"Http":403}` pada query. Flood-control 429 dipetakan ke `FloodControl`, sehingga `REJECTED` saja tidak membedakan forbidden dari rate limit.
@@ -435,7 +435,7 @@ Rujukan: [client.poll](../../src/telegram/client.rs), [durable batches/cursor/re
 
 ## R11 — Resolve uncertain delivery atau minta resend satu kali
 
-**Kenali:** `delivery_uncertain`, `sq_alpha_uncertain_parts` positif, atau last send `uncertain`. Producer bisa mengembalikan `TIMEOUT`, `TRANSPORT`, `SERVICE_UNAVAILABLE`, `MALFORMED_RESPONSE`, atau `UNCONFIRMED_MESSAGE` (E25–E29). Crash setelah dispatch juga cukup untuk uncertainty. HTTP 200 tanpa full matching `ok=true` result belum confirmation.
+**Kenali:** `delivery_uncertain`, `x_alpha_uncertain_parts` positif, atau last send `uncertain`. Producer bisa mengembalikan `TIMEOUT`, `TRANSPORT`, `SERVICE_UNAVAILABLE`, `MALFORMED_RESPONSE`, atau `UNCONFIRMED_MESSAGE` (E25–E29). Crash setelah dispatch juga cukup untuk uncertainty. HTTP 200 tanpa full matching `ok=true` result belum confirmation.
 
 **Aman:** cocokkan exact visible bot message, gunakan `/found` bila ada, atau buat satu keputusan explicit resend dengan stable request ID. **Jangan:** meminta remote exactly-once sebagai jaminan aplikasi, resend confirmed parts untuk memperbaiki part lain, atau mengirim kedua jalur resend karena respons belum muncul. Bot API tidak punya idempotency key sendMessage maupun general getMessage/history untuk membuktikan absence.
 
@@ -451,7 +451,7 @@ sq audit export --file state/recovery-uncertain.jsonl
 Ambil part ID dari review card. Jika card tidak tersedia, integrator bisa membaca pemetaan tanpa mengubah state:
 
 ```sh
-sqlite3 -readonly -header -column /home/hatch/workspace/x/state/sq-alpha.sqlite3 "SELECT p.id AS part_id, d.id AS delivery_id, d.draft_id, d.revision, p.sequence, p.purpose, p.state, p.attempts, p.telegram_message_id, d.reconciliation_required FROM outbox_parts p JOIN outbox_deliveries d ON d.id=p.delivery_id WHERE d.draft_id=1 ORDER BY d.id,p.sequence;"
+sqlite3 -readonly -header -column /home/hatch/workspace/x/state/x-alpha.sqlite3 "SELECT p.id AS part_id, d.id AS delivery_id, d.draft_id, d.revision, p.sequence, p.purpose, p.state, p.attempts, p.telegram_message_id, d.reconciliation_required FROM outbox_parts p JOIN outbox_deliveries d ON d.id=p.delivery_id WHERE d.draft_id=1 ORDER BY d.id,p.sequence;"
 ```
 
 Jika `reconciliation_required=1` berasal dari restore, gunakan R18. Untuk uncertainty biasa, pilih **satu** cabang berikut.
@@ -529,7 +529,7 @@ Jangan menjalankan `cp` itu saat controller masih menulis. `cp -a` di sini adala
 Jika SQLite CLI tersedia, lakukan query diagnostik baca-saja:
 
 ```sh
-sqlite3 -readonly /home/hatch/workspace/x/state/sq-alpha.sqlite3 'PRAGMA quick_check; PRAGMA foreign_key_check; PRAGMA user_version;'
+sqlite3 -readonly /home/hatch/workspace/x/state/x-alpha.sqlite3 'PRAGMA quick_check; PRAGMA foreign_key_check; PRAGMA user_version;'
 ```
 
 Healthy quick_check menghasilkan `ok`; foreign_key_check tidak menghasilkan row; binary saat ini mengenal schema 3. Error membuka/query atau hasil lain perlu integrator. Jangan mengubah user_version/checksum untuk menghindari penolakan.
@@ -557,7 +557,7 @@ ls -l /home/hatch/workspace/x/state/backups/
 Jika SQLite CLI tersedia:
 
 ```sh
-sqlite3 -readonly -header -column /home/hatch/workspace/x/state/sq-alpha.sqlite3 'PRAGMA user_version; SELECT version,checksum,applied_at FROM schema_migrations ORDER BY version;'
+sqlite3 -readonly -header -column /home/hatch/workspace/x/state/x-alpha.sqlite3 'PRAGMA user_version; SELECT version,checksum,applied_at FROM schema_migrations ORDER BY version;'
 ```
 
 Jika `schema_migrations` belum ada pada state awal, query SELECT akan gagal; catat hasilnya. Jangan membuat rows manual. Integrator mencocokkan release binary dan migration SQL checksums yang seharusnya. Setelah storage/prasyarat binary beres, pilih satu `run` untuk meneruskan open/migration/recovery:
@@ -624,7 +624,7 @@ sq doctor
 df -h /home/hatch/workspace/x/state
 df -i /home/hatch/workspace/x/state
 du -sh /home/hatch/workspace/x/state
-stat -c '%a %U %n' /home/hatch/workspace/x/state /home/hatch/workspace/x/state/sq-alpha.sqlite3 /home/hatch/workspace/x/state/run.lock
+stat -c '%a %U %n' /home/hatch/workspace/x/state /home/hatch/workspace/x/state/x-alpha.sqlite3 /home/hatch/workspace/x/state/run.lock
 ```
 
 Jika backup directory sudah ada, periksa juga mode directory 0700 dan snapshot/receipt 0600 sesuai R14. `du` mengukur seluruh state termasuk backups, sedangkan admission pressure membandingkan main DB+WAL. Manual backups dapat menumpuk di luar retention daily; jangan menghapus satu-satunya pasangan backup valid demi membuat angka disk terlihat turun.
@@ -735,7 +735,7 @@ date -u '+%Y-%m-%dT%H:%M:%SZ'
 sq audit export --file state/recovery-clock.jsonl
 ```
 
-Cocokkan waktu dengan sumber waktu yang dipercaya lewat admin host. Tidak ada command SQ-Alpha untuk mengatur NTP/jam sistem. Selama blocked: scheduler admission dan model/market/metadata reservation tertahan; draft/import inbox ditunda; saved-candidate evaluation, expiry assertions, dan new Telegram sends juga tidak berjalan normal. Receiver dan pencatatan historical/reject disposition dapat tetap berjalan selama storage sehat.
+Cocokkan waktu dengan sumber waktu yang dipercaya lewat admin host. Tidak ada command x-alpha untuk mengatur NTP/jam sistem. Selama blocked: scheduler admission dan model/market/metadata reservation tertahan; draft/import inbox ditunda; saved-candidate evaluation, expiry assertions, dan new Telegram sends juga tidak berjalan normal. Receiver dan pencatatan historical/reject disposition dapat tetap berjalan selama storage sehat.
 
 Setelah jam host sudah benar dan controller masih hidup, antrekan:
 
@@ -795,7 +795,7 @@ sq show 1
 Read-only inventory untuk integrator, bila `sqlite3` tersedia:
 
 ```sh
-sqlite3 -readonly -header -column /home/hatch/workspace/x/state/sq-alpha.sqlite3 'SELECT restore_epoch,entity_type,entity_id,backup_state,incident_state,reason,resolved_at FROM restore_reconciliation ORDER BY restore_epoch,entity_type,entity_id; SELECT id,current_revision,lifecycle,reconciliation_required FROM drafts WHERE reconciliation_required=1 ORDER BY id; SELECT id,draft_id,revision,state,reconciliation_required FROM outbox_deliveries WHERE reconciliation_required=1 ORDER BY id;'
+sqlite3 -readonly -header -column /home/hatch/workspace/x/state/x-alpha.sqlite3 'SELECT restore_epoch,entity_type,entity_id,backup_state,incident_state,reason,resolved_at FROM restore_reconciliation ORDER BY restore_epoch,entity_type,entity_id; SELECT id,current_revision,lifecycle,reconciliation_required FROM drafts WHERE reconciliation_required=1 ORDER BY id; SELECT id,draft_id,revision,state,reconciliation_required FROM outbox_deliveries WHERE reconciliation_required=1 ORDER BY id;'
 ```
 
 Yang harus diselesaikan sebelum resume dinilai layak:

@@ -1,4 +1,4 @@
-# SQ-Alpha 2.0 — glossary
+# x-alpha — glossary
 
 Istilah berikut menjelaskan hal yang terlihat saat lo memakai CLI, membaca kartu Telegram, atau memeriksa berkas state. Job, draft, delivery, dan review adalah alur yang terkait, tetapi statusnya tidak saling menggantikan.
 
@@ -11,7 +11,7 @@ Adapter menghubungkan aplikasi ke layanan luar dan menerjemahkan detail protokol
 Allowance adalah batas token keluaran yang diminta dari provider untuk satu completion, bukan jumlah request harian atau janji jumlah kata. Nilai efektif dapat lebih rendah karena batas akun/model dan dicatat pada attempt. **Muncul di:** `config/settings.json`, `sq doctor`, dan metadata provider yang dibaca `sq queue`/audit.
 
 ### Attempt
-Attempt adalah satu operasi eksternal yang niatnya disimpan sebelum dispatch, misalnya market GET, model POST, metadata request, atau Telegram send. Hasilnya dapat sukses, gagal, atau tetap tidak diketahui setelah crash; attempt model yang sudah direservasi tidak dihapus dari hitungan cap hanya karena hasilnya tidak ada. **Muncul di:** `attempts` di `state/sq-alpha.sqlite3` dan event audit.
+Attempt adalah satu operasi eksternal yang niatnya disimpan sebelum dispatch, misalnya market GET, model POST, metadata request, atau Telegram send. Hasilnya dapat sukses, gagal, atau tetap tidak diketahui setelah crash; attempt model yang sudah direservasi tidak dihapus dari hitungan cap hanya karena hasilnya tidak ada. **Muncul di:** `attempts` di `state/x-alpha.sqlite3` dan event audit.
 
 ### Audit event
 Audit event adalah catatan berurutan tentang perubahan penting, seperti validation, send, review, retry, backup, dan restore. Audit menyimpan kaitan antar-ID serta alasan; export JSONL bersifat privat dan bukan input untuk membangun ulang database. **Muncul di:** `sq audit export --file <path>` dan `audit_events` di state database.
@@ -33,7 +33,7 @@ Breaker menghentikan sementara dispatch ke layanan setelah kegagalan transient b
 ## C
 
 ### Candidate
-Candidate adalah respons mentah yang diterima dari model dan disimpan sebelum parsing serta validation. Candidate gagal tetap menjadi history; hanya hasil yang lolos validator dapat menjadi revision yang dikirim untuk review. **Muncul di:** attempt dan audit pada `state/sq-alpha.sqlite3`, serta tahap `candidate_saved` di `sq queue`.
+Candidate adalah respons mentah yang diterima dari model dan disimpan sebelum parsing serta validation. Candidate gagal tetap menjadi history; hanya hasil yang lolos validator dapat menjadi revision yang dikirim untuk review. **Muncul di:** attempt dan audit pada `state/x-alpha.sqlite3`, serta tahap `candidate_saved` di `sq queue`.
 
 ### Catch-up
 Catch-up adalah admission satu slot jadwal terbaru yang terlewat, jika keterlambatannya masih dalam cutoff 30 menit. Scheduler tidak membanjiri antrean dengan semua slot lama dan tidak mengisi waktu sebelum schedule diaktifkan. **Muncul di:** `schedule_slots` dan event slot pada audit.
@@ -80,7 +80,7 @@ Fact ledger berisi fakta bertipe yang dibangun dari satu evidence snapshot, term
 ## G
 
 ### Gauge
-Gauge adalah angka kondisi saat ini yang dihitung dari state, misalnya uncertain parts yang masih terbuka. Gauge bisa turun setelah pekerjaan selesai, berbeda dari counter yang merekam kejadian kumulatif. **Muncul di:** lima baris `sq_alpha_*` pada output `sq metrics`.
+Gauge adalah angka kondisi saat ini yang dihitung dari state, misalnya uncertain parts yang masih terbuka. Gauge bisa turun setelah pekerjaan selesai, berbeda dari counter yang merekam kejadian kumulatif. **Muncul di:** lima baris `x_alpha_*` pada output `sq metrics`.
 
 ## I
 
@@ -149,7 +149,7 @@ Repair adalah satu completion tambahan yang boleh diminta untuk masalah schema, 
 Request ID adalah identitas unik untuk command yang dikirim ke CLI inbox. Gunakan ID sama hanya untuk mengulang payload/keputusan yang sama setelah output terputus; permintaan baru harus punya ID baru. **Muncul di:** flag global `--request-id` dan output `Command ... Request ID: ...`.
 
 ### Reservation
-Reservation adalah pencatatan budget dan intent operasi sebelum dispatch eksternal dimulai. Reservasi model dihitung walau request gagal atau hasilnya unknown; tidak ada refund dengan restart. **Muncul di:** metrik `sq_alpha_model_reservations_total`, tabel `attempts`, dan `src/retry.rs`.
+Reservation adalah pencatatan budget dan intent operasi sebelum dispatch eksternal dimulai. Reservasi model dihitung walau request gagal atau hasilnya unknown; tidak ada refund dengan restart. **Muncul di:** metrik `x_alpha_model_reservations_total`, tabel `attempts`, dan `src/retry.rs`.
 
 ### Restore
 Restore adalah penggantian state database secara offline dari pasangan backup terverifikasi. Restore mempertahankan database lama sebagai incident files, mengganti namespace review, menaikkan restore epoch, dan menjeda generation sampai reconciliation selesai. **Muncul di:** `sq restore --file <backup.sqlite3>` dan `state/backups/`.
@@ -190,7 +190,7 @@ Snapshot berarti rekaman tetap pada satu waktu; istilah ini bisa menunjuk eviden
 Stage adalah tahap pekerjaan job, seperti `queued`, `fetching`, `generating`, `candidate_saved`, `validating`, `repair_queued`, atau `retry_wait`. Stage bukan lifecycle draft dan bukan state delivery; cek entitas yang benar sebelum memilih command. **Muncul di:** `sq queue` dan kolom `jobs.stage`.
 
 ### State dir
-State dir adalah direktori privat tempat database, lock, backups, dan recovery files aplikasi berada. Default-nya `state/` di project; permission yang diharapkan adalah 0700 untuk directory dan 0600 untuk file privat. **Muncul di:** `config/settings.json` pada storage directory dan path `state/sq-alpha.sqlite3`.
+State dir adalah direktori privat tempat database, lock, backups, dan recovery files aplikasi berada. Default-nya `state/` di project; permission yang diharapkan adalah 0700 untuk directory dan 0600 untuk file privat. **Muncul di:** `config/settings.json` pada storage directory dan path `state/x-alpha.sqlite3`.
 
 ## U
 
@@ -205,4 +205,4 @@ Validator memeriksa plan dan rendered copy terhadap aturan format, karakter/panj
 ## W
 
 ### WAL
-WAL (write-ahead log) adalah berkas SQLite yang mencatat perubahan database saat mode WAL aktif. Simpan bersama database saat menangani insiden; jangan menghapus atau menyalinnya sebagai pengganti backup aplikasi ketika controller masih berjalan. **Muncul di:** `state/sq-alpha.sqlite3-wal` dan konfigurasi SQLite pada `src/storage/sqlite.rs`.
+WAL (write-ahead log) adalah berkas SQLite yang mencatat perubahan database saat mode WAL aktif. Simpan bersama database saat menangani insiden; jangan menghapus atau menyalinnya sebagai pengganti backup aplikasi ketika controller masih berjalan. **Muncul di:** `state/x-alpha.sqlite3-wal` dan konfigurasi SQLite pada `src/storage/sqlite.rs`.

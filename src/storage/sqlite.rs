@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-pub const DATABASE: &str = "sq-alpha.sqlite3";
+pub const DATABASE: &str = "x-alpha.sqlite3";
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("Storage operation failed; external dispatch must stop.")]
@@ -89,8 +89,8 @@ impl StateLock {
         check_mode(&directory, 0o700)?;
         for name in [
             DATABASE,
-            "sq-alpha.sqlite3-wal",
-            "sq-alpha.sqlite3-shm",
+            "x-alpha.sqlite3-wal",
+            "x-alpha.sqlite3-shm",
             "run.lock",
         ] {
             reject_file_alias(&directory.join(name))?;
@@ -212,7 +212,7 @@ pub(crate) fn event(
             details.get("before").map(Value::to_string),details.get("after").map(Value::to_string),details["reason"].as_str(),details["snapshot"].as_i64(),details["draft"].as_i64(),details["attempt"].as_i64(),details["delivery"].as_i64(),details["content_hash"].as_str(),details["prompt_hash"].as_str(),details["policy_hash"].as_str(),details["actor"].as_str().unwrap_or("controller"),details["revision"].as_i64()
         ],
     )?;
-    counter(tx, "sq_alpha_events_total", &format!("event=\"{kind}\""), 1)?;
+    counter(tx, "x_alpha_events_total", &format!("event=\"{kind}\""), 1)?;
     Ok(())
 }
 pub(crate) fn counter(
@@ -336,18 +336,18 @@ impl Store {
                 }
                 if let Some(response) = response {
                     for (label,value) in [("input",response.usage.input_tokens),("output",response.usage.output_tokens),("reasoning",response.usage.reasoning_tokens)] {
-                        if let Some(value) = value { counter(tx,"sq_alpha_provider_tokens_total",&format!("kind=\"{label}\""),value.min(i64::MAX as u64) as i64)?; }
+                        if let Some(value) = value { counter(tx,"x_alpha_provider_tokens_total",&format!("kind=\"{label}\""),value.min(i64::MAX as u64) as i64)?; }
                     }
-                    if response.reported_cost_usd.is_none() { counter(tx,"sq_alpha_provider_unknown_cost_total","",1)?; }
+                    if response.reported_cost_usd.is_none() { counter(tx,"x_alpha_provider_unknown_cost_total","",1)?; }
                     for bound in [1000_u128,5000,15000,60000,180000] {
-                        if response.elapsed.as_millis() <= bound { counter(tx,"sq_alpha_provider_duration_milliseconds_bucket",&format!("le=\"{bound}\""),1)?; }
+                        if response.elapsed.as_millis() <= bound { counter(tx,"x_alpha_provider_duration_milliseconds_bucket",&format!("le=\"{bound}\""),1)?; }
                     }
-                    counter(tx,"sq_alpha_provider_duration_milliseconds_bucket","le=\"+Inf\"",1)?;
+                    counter(tx,"x_alpha_provider_duration_milliseconds_bucket","le=\"+Inf\"",1)?;
                 }
             }
             let active = updated && current == expected && job.version == expected && job.expires > now && job.stage == "generating";
             if active { tx.execute("UPDATE jobs SET stage='candidate_saved',candidates_used=candidates_used+?1 WHERE id=?2", params![counted,job.id])?; }
-            counter(tx,"sq_alpha_model_results_total",if active {"outcome=\"received\""} else {"outcome=\"late\""},1)?;
+            counter(tx,"x_alpha_model_results_total",if active {"outcome=\"received\""} else {"outcome=\"late\""},1)?;
             Ok(active)
         })
     }

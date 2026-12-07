@@ -476,7 +476,7 @@ impl Store {
                             tx.execute("UPDATE drafts SET lifecycle='awaiting_review',state_version=state_version+1 WHERE id=?1 AND current_revision=?2 AND lifecycle='awaiting_delivery'",params![draft,revision])?;
                         }
                     }
-                    counter(tx,"sq_alpha_telegram_send_total","outcome=\"confirmed\"",1)?;
+                    counter(tx,"x_alpha_telegram_send_total","outcome=\"confirmed\"",1)?;
                 }
                 Err(error)=>{
                     if matches!(error.failure.kind,crate::retry::FailureKind::Http(401|403)|crate::retry::FailureKind::Authentication){tg.send_blocked=true;}
@@ -506,7 +506,7 @@ impl Store {
                         tx.execute("UPDATE outbox_parts SET edit_message_id=NULL,state='pending',not_before=?1 WHERE id=?2",params![tg.send_due.max(now+1000),task.part])?;
                         tx.execute("UPDATE outbox_deliveries SET state='pending' WHERE id=?1 AND state_version=?2",params![task.delivery,task.version])?;
                     }
-                    counter(tx,"sq_alpha_telegram_send_total",if delivery_state=="uncertain"{"outcome=\"uncertain\""}else{"outcome=\"failed\""},1)?;
+                    counter(tx,"x_alpha_telegram_send_total",if delivery_state=="uncertain"{"outcome=\"uncertain\""}else{"outcome=\"failed\""},1)?;
                     event(tx,now,"send_retry_decision",Some(task.part),&json!({"attempt":task.attempt,"delivery":task.delivery,"decision":format!("{decision:?}")}))?;
                 }
             }

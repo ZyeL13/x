@@ -5,7 +5,7 @@ mod telegram_cli;
 use std::process::Command;
 
 fn binary() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_sq-alpha"))
+    Command::new(env!("CARGO_BIN_EXE_x-alpha"))
 }
 
 #[test]
@@ -33,7 +33,7 @@ fn init_is_idempotent_and_once_processes_without_recurring_slots() {
         .unwrap();
     assert_eq!(output.status.code(), Some(0));
     let connection =
-        rusqlite::Connection::open(directory.path().join("state/sq-alpha.sqlite3")).unwrap();
+        rusqlite::Connection::open(directory.path().join("state/x-alpha.sqlite3")).unwrap();
     let ids: (String, String, i64) = connection
         .query_row(
             "SELECT installation_id, review_namespace, schema_version FROM service_state",
@@ -104,7 +104,7 @@ fn all_commands_expose_help_and_review_is_durably_admitted() {
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("pending"));
     let connection =
-        rusqlite::Connection::open(directory.path().join("state/sq-alpha.sqlite3")).unwrap();
+        rusqlite::Connection::open(directory.path().join("state/x-alpha.sqlite3")).unwrap();
     assert_eq!(connection.query_row("SELECT count(*) FROM command_inbox WHERE command_type='review' AND status='pending'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
 }
 
@@ -156,7 +156,7 @@ fn state_lock_prevents_a_second_initializer() {
         .unwrap();
     assert!(initialized.status.success());
     let _lock =
-        sq_alpha::storage::sqlite::StateLock::acquire(&directory.path().join("state")).unwrap();
+        x_alpha::storage::sqlite::StateLock::acquire(&directory.path().join("state")).unwrap();
     let output = binary()
         .arg("--project-dir")
         .arg(directory.path())
@@ -220,13 +220,13 @@ fn queued_cli_work_schedule_pause_backup_metrics_and_audit_use_the_real_store() 
     assert!(invoke(&["run", "--once"]).contains("No immediately executable work"));
     assert!(invoke(&["queue"]).contains("Job 1: short/market queued"));
     assert!(invoke(&["schedule", "list"]).contains("manual-schedule"));
-    assert!(invoke(&["metrics"]).contains("sq_alpha_pending_jobs 1"));
+    assert!(invoke(&["metrics"]).contains("x_alpha_pending_jobs 1"));
     invoke(&["schedule", "disable", "manual-schedule"]);
     invoke(&["run", "--once"]);
     assert!(invoke(&["backup"]).contains("Backup verified"));
     invoke(&["audit", "export", "--file", "audit.jsonl"]);
     let connection =
-        rusqlite::Connection::open(directory.path().join("state/sq-alpha.sqlite3")).unwrap();
+        rusqlite::Connection::open(directory.path().join("state/x-alpha.sqlite3")).unwrap();
     assert_eq!(
         connection
             .query_row("SELECT count(*) FROM jobs", [], |r| r.get::<_, i64>(0))

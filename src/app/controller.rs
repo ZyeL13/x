@@ -352,8 +352,8 @@ impl Controller {
         Ok(())
     }
     fn maintenance(&mut self, now: i64, recurring: bool) -> Result<(), StoreError> {
-        let main = std::fs::metadata(self.store.directory().join("sq-alpha.sqlite3"))?.len();
-        let wal = std::fs::metadata(self.store.directory().join("sq-alpha.sqlite3-wal"))
+        let main = std::fs::metadata(self.store.directory().join("x-alpha.sqlite3"))?.len();
+        let wal = std::fs::metadata(self.store.directory().join("x-alpha.sqlite3-wal"))
             .map_or(0, |m| m.len());
         let pressure = main.saturating_add(wal)
             >= self.settings.storage.soft_max_bytes
@@ -934,7 +934,7 @@ impl Controller {
                             let snapshot=insert_snapshot(tx,&reply.snapshot)?;
                             tx.execute("UPDATE attempts SET outcome='complete',certainty='response_received',finished_at=?1,raw=?2 WHERE id=?3",params![now,reply.snapshot.raw().as_bytes(),event.attempt])?;
                             if job.version==event.expected_version {tx.execute("UPDATE jobs SET snapshot_id=?1,stage='evidence_ready',state_version=state_version+1 WHERE id=?2 AND state_version=?3",params![snapshot,job.id,event.expected_version])?;crate::storage::sqlite::event(tx,now,"evidence_bound",Some(job.id),&json!({"snapshot":snapshot}))?;}
-                            counter(tx,"sq_alpha_market_fetch_total",if reply.cache_hit{"outcome=\"cache\""}else{"outcome=\"success\""},1)?;Ok(())
+                            counter(tx,"x_alpha_market_fetch_total",if reply.cache_hit{"outcome=\"cache\""}else{"outcome=\"success\""},1)?;Ok(())
                         })?;
                         self.store
                             .service_outcome(Operation::MarketGet, None, now)?;

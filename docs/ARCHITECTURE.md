@@ -1,12 +1,12 @@
-# SQ-Alpha 2.0 Architecture
+# x-alpha Architecture
 
 Status: design specification; no application has been implemented or tested by this document.
 
-Design date: 2026-12-07. This document was prepared from the supplied requirements and external documentation obtained through web search. It does not depend on an earlier SQ-Alpha implementation. All paths in the proposed module tree are future project paths, not files created during this design phase.
+Design date: 2026-12-07. This document was prepared from the supplied requirements and external documentation obtained through web search. It does not depend on the original sq-alpha implementation. All paths in the proposed module tree are future project paths, not files created during this design phase.
 
 ## 1. Purpose and binding boundaries
 
-SQ-Alpha 2.0 prepares editorial drafts for one person. It obtains public crypto market observations or reads a file of opportunities that the person has verified, generates either a Short Post or an Article, validates the result, and delivers a review package to a private Telegram chat. The person reviews and adjusts the draft, then manually copies it into X.
+x-alpha prepares editorial drafts for one person. It obtains public crypto market observations or reads a file of opportunities that the person has verified, generates either a Short Post or an Article, validates the result, and delivers a review package to a private Telegram chat. The person reviews and adjusts the draft, then manually copies it into X.
 
 There is no X client, X authentication, posting endpoint, browser automation, compose-intent link, publication worker, or scheduled publication action. A human approval changes an internal review state only. An optional “shared” action records the person's report of something they did themselves; the system cannot verify what appeared on X or edits made outside this application.
 
@@ -218,26 +218,26 @@ CLI behavior to implement:
 
 | Command contract | Effect |
 | --- | --- |
-| `sq-alpha init` | Create project-local state, database schema, installation/review namespace, and non-secret configuration skeleton. Never populate secrets. |
-| `sq-alpha doctor` | Read local settings and inspect enabled integrations; report readiness, model availability/limits, storage health, and webhook conflicts with redacted diagnostics. It does not generate a completion. |
-| `sq-alpha run` | Reconcile durable state, start workers, process human commands, and admit scheduled generation. |
-| `sq-alpha run --once` | Process already queued commands and due jobs/outbox work until no immediately executable work remains; do not materialize recurring schedule slots or wait through future backoff. Report blocked/pending work. |
-| `sq-alpha draft --format short\|article --lane market` | Enqueue one explicitly requested market draft with a unique command ID. |
-| `sq-alpha opportunities check --file <path>` | Validate the complete file without changing the active catalog or contacting its URLs. |
-| `sq-alpha opportunities import --file <path>` | Enqueue an authoritative, atomic replacement of the verified opportunity catalog. |
-| `sq-alpha draft --format short\|article --lane opportunity --opportunity <id>` | Enqueue for that active opportunity only. |
-| `sq-alpha queue` / `sq-alpha show <draft-id>` | Show current state, due times, copy text, sources, revision, and blockers in plain language. |
-| `sq-alpha edit <draft-id> --revision <n> --file <path>` | Submit a human replacement revision with an expected-version check; run its own format validator before delivery. |
-| `sq-alpha regenerate <draft-id> --revision <n>` | Create a linked new generation job; keep previous candidates and provenance. This consumes the same model budget as any request. |
-| `sq-alpha review <draft-id> --revision <n> --ready\|--reject\|--shared` | Record a human review action. Ready includes the displayed editorial checklist assertion; ordinary shared reporting requires ready. Historical reporting uses explicit `--shared-at <RFC3339>` as defined in section 10. It never contacts X. |
-| `sq-alpha delivery <part-id> --resend` | Explicitly requeue an uncertain part after showing the possibility of a duplicate. Preserve the original attempt. |
-| `sq-alpha retry <job-id>` | Create a linked replacement job for a terminal failure after its cause is fixed, rechecking evidence freshness and quotas. Retain the original job/attempt counters and daily usage; never regenerate a successfully delivered draft through this command. |
-| `sq-alpha metrics` | Read and print basic metrics in Prometheus text format; no metrics server is required. |
-| `sq-alpha audit export --file <path>` | Export ordered audit JSONL from a consistent snapshot. |
-| `sq-alpha export <draft-id> --revision <n> --file <path>` | Export exact copy text and optionally a separate provenance JSON file; `--editable` emits the Article edit-file envelope from section 9. |
-| `sq-alpha backup` / `sq-alpha restore --file <path>` | Create a consistent backup / perform offline, explicit restore and recovery reconciliation. |
-| `sq-alpha generation pause` / `sq-alpha generation resume` | Persist a generation-only pause/resume request. Resume reevaluates clock, source, quota, storage, and restore blockers; it cannot override a failed prerequisite. |
-| `sq-alpha schedule list` / `sq-alpha schedule set <id> ...` / `sq-alpha schedule disable <id>` | Inspect or version schedules using the format/lane/time/weekday/offset fields defined above. No arbitrary cron expression is accepted. |
+| `x-alpha init` | Create project-local state, database schema, installation/review namespace, and non-secret configuration skeleton. Never populate secrets. |
+| `x-alpha doctor` | Read local settings and inspect enabled integrations; report readiness, model availability/limits, storage health, and webhook conflicts with redacted diagnostics. It does not generate a completion. |
+| `x-alpha run` | Reconcile durable state, start workers, process human commands, and admit scheduled generation. |
+| `x-alpha run --once` | Process already queued commands and due jobs/outbox work until no immediately executable work remains; do not materialize recurring schedule slots or wait through future backoff. Report blocked/pending work. |
+| `x-alpha draft --format short\|article --lane market` | Enqueue one explicitly requested market draft with a unique command ID. |
+| `x-alpha opportunities check --file <path>` | Validate the complete file without changing the active catalog or contacting its URLs. |
+| `x-alpha opportunities import --file <path>` | Enqueue an authoritative, atomic replacement of the verified opportunity catalog. |
+| `x-alpha draft --format short\|article --lane opportunity --opportunity <id>` | Enqueue for that active opportunity only. |
+| `x-alpha queue` / `x-alpha show <draft-id>` | Show current state, due times, copy text, sources, revision, and blockers in plain language. |
+| `x-alpha edit <draft-id> --revision <n> --file <path>` | Submit a human replacement revision with an expected-version check; run its own format validator before delivery. |
+| `x-alpha regenerate <draft-id> --revision <n>` | Create a linked new generation job; keep previous candidates and provenance. This consumes the same model budget as any request. |
+| `x-alpha review <draft-id> --revision <n> --ready\|--reject\|--shared` | Record a human review action. Ready includes the displayed editorial checklist assertion; ordinary shared reporting requires ready. Historical reporting uses explicit `--shared-at <RFC3339>` as defined in section 10. It never contacts X. |
+| `x-alpha delivery <part-id> --resend` | Explicitly requeue an uncertain part after showing the possibility of a duplicate. Preserve the original attempt. |
+| `x-alpha retry <job-id>` | Create a linked replacement job for a terminal failure after its cause is fixed, rechecking evidence freshness and quotas. Retain the original job/attempt counters and daily usage; never regenerate a successfully delivered draft through this command. |
+| `x-alpha metrics` | Read and print basic metrics in Prometheus text format; no metrics server is required. |
+| `x-alpha audit export --file <path>` | Export ordered audit JSONL from a consistent snapshot. |
+| `x-alpha export <draft-id> --revision <n> --file <path>` | Export exact copy text and optionally a separate provenance JSON file; `--editable` emits the Article edit-file envelope from section 9. |
+| `x-alpha backup` / `x-alpha restore --file <path>` | Create a consistent backup / perform offline, explicit restore and recovery reconciliation. |
+| `x-alpha generation pause` / `x-alpha generation resume` | Persist a generation-only pause/resume request. Resume reevaluates clock, source, quota, storage, and restore blockers; it cannot override a failed prerequisite. |
+| `x-alpha schedule list` / `x-alpha schedule set <id> ...` / `x-alpha schedule disable <id>` | Inspect or version schedules using the format/lane/time/weekday/offset fields defined above. No arbitrary cron expression is accepted. |
 
 Mutating commands return the durable command ID immediately, then may poll its result for up to 5 seconds. A timeout means “queued,” not “failed.” Reusing the same supplied `--request-id` returns the existing command result. A stopped daemon can still receive queued commands; `run` or `run --once` processes them later. CLI exit codes: 0 success/admitted, 2 invalid input/configuration, 3 operationally blocked/failed, 4 version conflict. `queue` distinguishes admission from completion.
 
@@ -468,7 +468,7 @@ For an editable Article export, use a deliberately small line-based input format
 
 ### 10.1 Database and transaction rules
 
-Use `state/sq-alpha.sqlite3` on a durable local disk, with `journal_mode=WAL`, `synchronous=FULL`, `foreign_keys=ON`, and a 5-second busy timeout on each writer connection. Verify that the requested settings took effect. SQLite's WAL mode and FULL synchronization provide the required commit behavior when the local storage honors synchronization [S9]. Do not place the live database on NFS, a synchronized cloud folder, a temporary filesystem, or a multi-host shared volume.
+Use `state/x-alpha.sqlite3` on a durable local disk, with `journal_mode=WAL`, `synchronous=FULL`, `foreign_keys=ON`, and a 5-second busy timeout on each writer connection. Verify that the requested settings took effect. SQLite's WAL mode and FULL synchronization provide the required commit behavior when the local storage honors synchronization [S9]. Do not place the live database on NFS, a synchronized cloud folder, a temporary filesystem, or a multi-host shared volume.
 
 On Linux create the state/backup directory with mode 0700 and secret/state/backup/export files with mode 0600; report incompatible permissions without printing contents. Public source code/settings can remain readable normally. A canonical private audit export may contain draft text and actor/chat data and must be labeled private; a diagnostic export is separately redacted. Reading user-supplied content for a command happens before inbox insertion, and the bounded bytes are stored in that command: the controller never later reopens a path whose contents could have changed.
 
@@ -665,7 +665,7 @@ The database audit is authoritative when a log line is lost during a crash. A lo
 
 ### 14.2 Basic metrics without another service
 
-Durable counters and fixed latency buckets are updated with related state transactions; gauges are database queries. `sq-alpha metrics` prints Prometheus text. No web server, exporter crate, distributed trace backend, or telemetry account is required.
+Durable counters and fixed latency buckets are updated with related state transactions; gauges are database queries. `x-alpha metrics` prints Prometheus text. No web server, exporter crate, distributed trace backend, or telemetry account is required.
 
 | Metric family | Required examples |
 | --- | --- |

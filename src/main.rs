@@ -1,5 +1,5 @@
 use clap::Parser;
-use sq_alpha::{
+use x_alpha::{
     app::commands::{self, Cli},
     observability,
 };

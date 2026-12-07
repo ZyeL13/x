@@ -1,6 +1,6 @@
-# SQ-Alpha 2.0 — panduan operator
+# x-alpha — panduan operator
 
-SQ-Alpha 2.0 bantu lo memantau data market dan peluang airdrop/free mint, lalu bikin draft X berupa Short Post atau Article yang lebih panjang.
+x-alpha bantu lo memantau data market dan peluang airdrop/free mint, lalu bikin draft X berupa Short Post atau Article yang lebih panjang.
 Data market diambil saat ada pekerjaan draft; peluang berasal dari file yang lo verifikasi sendiri.
 Draft yang lolos pengecekan dikirim ke Telegram pribadi buat review, lalu lo sendiri yang copy ke X; aplikasi tidak pernah posting ke X.
 
@@ -45,13 +45,13 @@ export CARGO_HOME=/home/hatch/workspace/x-build/cargo
 export CARGO_TARGET_DIR=/home/hatch/workspace/x-build/target-c
 export TMPDIR=/home/hatch/workspace/x-build/tmp-c
 mkdir -p "$CARGO_TARGET_DIR" "$TMPDIR"
-$HOME/.cargo/bin/cargo build --locked --bin sq-alpha
+$HOME/.cargo/bin/cargo build --locked --bin x-alpha
 ```
 
 Di semua contoh berikut, `sq` adalah shortcut shell ke binary dengan direktori project tetap. Definisikan lagi di setiap terminal baru:
 
 ```sh
-sq() { /home/hatch/workspace/x-build/target-c/debug/sq-alpha --project-dir /home/hatch/workspace/x "$@"; }
+sq() { /home/hatch/workspace/x-build/target-c/debug/x-alpha --project-dir /home/hatch/workspace/x "$@"; }
 sq --help
 sq init
 sq doctor

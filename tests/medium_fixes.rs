@@ -1,5 +1,5 @@
 use chrono::DateTime;
-use sq_alpha::{
+use x_alpha::{
     scheduler::ScheduleDefinition,
     storage::{
         repository::{self, Command},
@@ -196,7 +196,14 @@ fn d26_retry_atomically_cancels_the_blocked_original() {
 // ---- D14 controller-level coverage (mirrors tests/failure_sim.rs patterns) ----
 use chrono::Utc;
 use rust_decimal::Decimal;
-use sq_alpha::{
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+use x_alpha::{
     app::controller::Controller,
     clock::{Clock, TestClock},
     config::{Settings, DEFAULT_SETTINGS},
@@ -206,13 +213,6 @@ use sq_alpha::{
         QuotaStatus, Support,
     },
     sources::market::{MarketError, MarketReply, MarketSource, Pair},
-};
-use std::{
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc, Arc, Mutex,
-    },
-    time::{Duration, Instant},
 };
 
 struct UnusedMarket;

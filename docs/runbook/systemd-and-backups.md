@@ -14,13 +14,13 @@ Buat jalanin itu 24 jam, bungkus pakai systemd.
 
 ### Unit file — lengkap, ada komentar per baris
 
-Simpan sebagai `/etc/systemd/system/sq-alpha.service` (butuh `sudo`). **Sesuaikan
+Simpan sebagai `/etc/systemd/system/x-alpha.service` (butuh `sudo`). **Sesuaikan
 bagian yang ditandai ADAPT** — path dan username di bawah ini contoh dari VM ini.
 
 ```ini
-# sq-alpha — SQ-Alpha 2.0, X post engine (Rust). Draf ke Telegram, review manual.
+# x-alpha — x-alpha, X post engine (Rust). Draf ke Telegram, review manual.
 [Unit]
-Description=SQ-Alpha 2.0 X post engine
+Description=x-alpha X post engine
 After=network-online.target
 Wants=network-online.target
 
@@ -33,10 +33,10 @@ Group=hatch
 # ADAPT: folder repo lo. --project-dir ngasih tahu binary di mana settings,
 # .env, dan state/ tinggal.
 WorkingDirectory=/home/hatch/workspace/x
-ExecStart=/home/hatch/workspace/x/target/debug/sq-alpha --project-dir /home/hatch/workspace/x run
+ExecStart=/home/hatch/workspace/x/target/debug/x-alpha --project-dir /home/hatch/workspace/x run
 
-# ADAPT: binary di atas itu hasil `cargo build --locked --bin sq-alpha` (debug).
-# Kalau lo build release, ganti ke target/release/sq-alpha.
+# ADAPT: binary di atas itu hasil `cargo build --locked --bin x-alpha` (debug).
+# Kalau lo build release, ganti ke target/release/x-alpha.
 # `run` tanpa --once = loop panjang. JANGAN pakai --once di service — --once
 # cuma sekali jalan terus berhenti (buat tes, lihat installation.md).
 
@@ -67,11 +67,11 @@ Perintah service:
 
 ```sh
 sudo systemctl daemon-reload
-sudo systemctl enable sq-alpha        # nyala otomatis habis reboot
-sudo systemctl start sq-alpha
-sudo systemctl status sq-alpha        # cek jalan atau nggak
-sudo systemctl stop sq-alpha          # berhentiin (buat maintenance/backup manual)
-sudo systemctl restart sq-alpha       # habis ganti settings/.env
+sudo systemctl enable x-alpha        # nyala otomatis habis reboot
+sudo systemctl start x-alpha
+sudo systemctl status x-alpha        # cek jalan atau nggak
+sudo systemctl stop x-alpha          # berhentiin (buat maintenance/backup manual)
+sudo systemctl restart x-alpha       # habis ganti settings/.env
 ```
 
 - **Habis ganti `settings.json` atau `.env`, restart service.** Aplikasi baca config
@@ -123,18 +123,18 @@ Bentuk tiap baris (ilustrasi bentuk — bukan baris yang disalin dari log asli):
 
 ```sh
 # Ikutin log service secara live
-sudo journalctl -u sq-alpha -f
+sudo journalctl -u x-alpha -f
 
 # Log 1 jam terakhir
-sudo journalctl -u sq-alpha --since "1 hour ago"
+sudo journalctl -u x-alpha --since "1 hour ago"
 
 # Cuma error
-sudo journalctl -u sq-alpha -p err --since "1 day ago"
+sudo journalctl -u x-alpha -p err --since "1 day ago"
 ```
 
 - Rotasi log diurus journald (praktik systemd standar) — bukan oleh aplikasi.
   Kalau jalanin manual tanpa systemd dan mau simpan log ke file:
-  `sq run 2>> /path/ke/sq-alpha.log` (stderr di-append), terus atur `logrotate`
+  `sq run 2>> /path/ke/x-alpha.log` (stderr di-append), terus atur `logrotate`
   buat file itu — juga praktik standar, bukan fitur aplikasi.
 - Yang dicari pas ada masalah: baris `level: ERROR` terakhir, terus `job_id` /
   `draft_id` di baris itu — pakai ID itu buat `sq show <id>` dan
@@ -159,7 +159,7 @@ Controller bikin backup harian sendiri. Waktunya **terverifikasi di kode**
 
 ### Isi backup + retensi (terverifikasi)
 
-- Satu backup = **salinan file database** `state/sq-alpha.sqlite3` ke
+- Satu backup = **salinan file database** `state/x-alpha.sqlite3` ke
   `state/backups/{kind}-{waktu}-{hex4}.sqlite3`, plus receipt `.json` di sebelahnya
   (isi: `schema_version`, checksum SHA-256, waktu mulai/selesai) —
   `src/storage/backup.rs`, fungsi `create()`.
@@ -178,9 +178,9 @@ Controller bikin backup harian sendiri. Waktunya **terverifikasi di kode**
 
 ```sh
 # Service HARUS berhenti dulu (atau controller tidak jalan)
-sudo systemctl stop sq-alpha
+sudo systemctl stop x-alpha
 sq backup
-sudo systemctl start sq-alpha
+sudo systemctl start x-alpha
 ```
 
 - `sq backup` nggak pakai argumen. Output sukses persis:
@@ -198,7 +198,7 @@ sudo systemctl start sq-alpha
 
 ```sh
 # 1. Berhentiin service (wajib — restore nulis database)
-sudo systemctl stop sq-alpha
+sudo systemctl stop x-alpha
 
 # 2. Restore dari file backup (path lengkap ke file .sqlite3-nya)
 sq restore --file state/backups/daily-1765123456789-ab12.sqlite3
@@ -213,7 +213,7 @@ sq generation resume
 
 # 5. Cek + nyalain lagi
 sq doctor
-sudo systemctl start sq-alpha
+sudo systemctl start x-alpha
 ```
 
 Konsekuensi restore — ini penting, jangan di-skip (`src/storage/backup.rs`, `restore()`):
@@ -250,9 +250,9 @@ direktori temp — jangan pernah restore ke state live.**
 
 ```sh
 # 1. Backup manual dari state live (service stop dulu)
-sudo systemctl stop sq-alpha
+sudo systemctl stop x-alpha
 sq backup
-sudo systemctl start sq-alpha
+sudo systemctl start x-alpha
 
 # 2. Salin project ke temp (tanpa state live — pakai backup-nya aja)
 rm -rf /tmp/sq-drill

@@ -1,4 +1,4 @@
-# SPEC.md — SQ-Alpha 2.0 implementation contract
+# SPEC.md — x-alpha implementation contract
 
 > **DRAFT — pending zyel's review.** This document is a draft. Nothing in it is approved until zyel says so.
 
@@ -160,7 +160,7 @@ Dev dependency:
 Notes:
 
 - `getrandom` also appears transitively as 0.2.17 and 0.4.4 in `Cargo.lock` (other crates' dependencies, not direct). Those are not approved direct dependencies.
-- Package: `sq-alpha` 0.1.0, edition 2021, `rust-version = "1.100.1"`, `publish = false`. Toolchain Rust 1.100.1; cargo is at `$HOME/.cargo/bin/cargo` (not on default PATH). Always use `--locked`.
+- Package: `x-alpha` 0.1.0, edition 2021, `rust-version = "1.100.1"`, `publish = false`. Toolchain Rust 1.100.1; cargo is at `$HOME/.cargo/bin/cargo` (not on default PATH). Always use `--locked`.
 - Recorded deviations: `chrono` and `rust_decimal` gained their `serde` features in Phase 5; no new crate was added. See [ARCH §15].
 
 ## 3. Interfaces

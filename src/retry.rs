@@ -525,7 +525,7 @@ impl crate::storage::sqlite::Store {
                 let count:i64=tx.query_row("SELECT count(*) FROM attempts WHERE operation='model' AND utc_day=?1",[&day],|r|r.get(0))?;
                 let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM attempts WHERE operation='model' AND outcome='in_flight')",[],|r|r.get(0))?;
                 if count>=i64::from(daily_cap.min(8))||active {return Err(StoreError::Blocked);}
-                counter(tx,"sq_alpha_model_reservations_total","",1)?;
+                counter(tx,"x_alpha_model_reservations_total","",1)?;
             }
             let expected=job.map_or(1,|j|j.version+1);
             tx.execute("INSERT INTO attempts(operation,job_id,expected_version,request_hash,request_json,started_at,utc_day) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![kind,job.map(|j|j.id),expected,hash,request_json,now,day])?;let attempt=tx.last_insert_rowid();

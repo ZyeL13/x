@@ -12,7 +12,7 @@ here is established by the cited source, not by treating that status as current
 
 ## Context
 
-SQ-Alpha must remember more than the latest generated text. A job has evidence,
+x-alpha must remember more than the latest generated text. A job has evidence,
 attempts, received candidates, validation reports, a current revision, pending
 delivery parts, and later human actions. Queue progress must agree with the
 audit record after a crash. A draft that becomes current without its passing

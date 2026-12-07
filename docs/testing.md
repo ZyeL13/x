@@ -1,4 +1,4 @@
-# Testing guide for SQ-Alpha 2.0
+# Testing guide for x-alpha
 
 This guide describes how this repository tests itself: where tests live,
 what fakes exist and when to use each, how the store and the clock work
@@ -22,7 +22,7 @@ commands, phase discipline, hard rules). The design document is
 | Location | What lives there | Why there |
 | --- | --- | --- |
 | Inline `#[cfg(test)]` modules inside `src/` | Unit tests for the module they sit in: pure formatting/provenance, strict parsing, text/number/phrase rules, validators, source schema checks, state-transition permissions, retry classification/due times, fixed-offset slot math. | The test is next to the code it pins; it can use the module's private helpers. |
-| `src/app/phase5_tests.rs` (18 `#[test]` markers) | Controller/storage/scheduler tests: four content paths committing revision + report + outbox, commit-fault atomicity, preflight, daily reservations, schedule catch-up, clock blocking, backoff/breakers, channel backpressure, transport retries, auth blockers, catalog revocation, restore, daily backup, late results, and **real child-process kill tests**. | These need the real `Controller` and `Store`; they are library tests so they can drive `Controller::run` and the `#[cfg(test)]` fault hooks (`Store::pause`, `SQ_ALPHA_TEST_*` env vars). |
+| `src/app/phase5_tests.rs` (18 `#[test]` markers) | Controller/storage/scheduler tests: four content paths committing revision + report + outbox, commit-fault atomicity, preflight, daily reservations, schedule catch-up, clock blocking, backoff/breakers, channel backpressure, transport retries, auth blockers, catalog revocation, restore, daily backup, late results, and **real child-process kill tests**. | These need the real `Controller` and `Store`; they are library tests so they can drive `Controller::run` and the `#[cfg(test)]` fault hooks (`Store::pause`, `X_ALPHA_TEST_*` env vars). |
 | `src/telegram/tests.rs` (26 markers) | Telegram sender/receiver/review tests against scripted loopback Bot API servers, plus real process kills around send/inbox/review commit boundaries. | Same reason: needs the real client, controller, and store, plus the test-only `TelegramClient::loopback` constructor. |
 | `src/editorial/short/tests.rs` (24 markers) | Every `SP-*` rule family, strict `ShortPlan` envelope, length/URL/charset/emoji/sentence/voice/number/link/fact/currentness/duplicate boundaries, renderer golden frames, repair behavior. | Validator tests belong with the validator. |
 | `src/editorial/article/tests.rs` (25 markers) | Every `AR-*` rule family, strict `ArticlePlan` envelope, structure/word boundaries, coverage/provenance/references/repetition, edit round-trips. | Same. |
@@ -36,7 +36,7 @@ commands, phase discipline, hard rules). The design document is
 | Other inline `#[cfg(test)]` modules | `config.rs` (6), `retry.rs` (10), `observability.rs` (9), `clock.rs` (3), `primitives/policy.rs` (2), `primitives/text.rs` (5), `sources/facts.rs` (1), `providers/coarena.rs` (1), `storage/sqlite.rs` (2), `telegram/package.rs` (2). | Small contract tests live with the code they pin. |
 | `tests/phase8.rs` (22 `#[test]` markers) | Phase 8 integration proofs: four content paths end-to-end with both providers (approved bytes == validated bytes == persisted evidence), provider outage recovery across restart, malformed Binance/opportunity inputs across restart, one bounded repair across restart, Telegram 503 / lost acknowledgment / truncated response / explicit rejection across restart, poll outages, and a process kill around the `/found` commit. | Integration target: on-disk stores, loopback HTTP, fake clock, real controller — the closest thing to production without live services. |
 | `tests/failure_sim.rs` (42 markers + included modules = 49 tests, 1 ignored) | Seeded property tests, malformed-input fuzz, clock-movement tests, database-truncation/migration-fault tests, and 4 process-kill chaos tests. | The failure-simulation target: everything that must survive bad input, bad clocks, corrupt storage, and `SIGKILL`. |
-| `tests/integration/mod.rs` (5 tests) + `tests/integration/telegram_cli.rs` (1 test) | CLI binary tests: `init` idempotence, every command exposes `--help`, offline `doctor` redacts credentials, state lock prevents a second initializer, queued CLI work (draft/pause/schedule/metrics/backup/audit) against the real store. The binary under test is reached via `env!("CARGO_BIN_EXE_sq-alpha")`. | These are the only tests that execute the compiled binary as a subprocess. |
+| `tests/integration/mod.rs` (5 tests) + `tests/integration/telegram_cli.rs` (1 test) | CLI binary tests: `init` idempotence, every command exposes `--help`, offline `doctor` redacts credentials, state lock prevents a second initializer, queued CLI work (draft/pause/schedule/metrics/backup/audit) against the real store. The binary under test is reached via `env!("CARGO_BIN_EXE_x-alpha")`. | These are the only tests that execute the compiled binary as a subprocess. |
 
 Counts were taken from the tree at the time of writing by counting
 `#[test]` markers: 209 in `src/`, 22 in `tests/phase8.rs`, 42 in
@@ -214,8 +214,8 @@ Kill tests use **real child processes** via
 1. The parent test spawns the **test binary itself**
    (`std::env::current_exe()`) with `--exact <checkpoint-test-name>
    --nocapture` and environment variables selecting the case
-   (Phase 5: `SQ_ALPHA_TEST_CRASH_CASE` / `SQ_ALPHA_TEST_STATE`;
-   failure-sim: `SQ_ALPHA_LANE_F_CHILD` / `SQ_ALPHA_LANE_F_STATE`).
+   (Phase 5: `X_ALPHA_TEST_CRASH_CASE` / `X_ALPHA_TEST_STATE`;
+   failure-sim: `X_ALPHA_LANE_F_CHILD` / `X_ALPHA_LANE_F_STATE`).
 2. The child runs a checkpoint test function that drives the real
    controller/store to the exact commit boundary under test — for
    example `Store::pause` set to `("candidate_saved", false)`,

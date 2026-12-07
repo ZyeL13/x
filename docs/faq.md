@@ -1,4 +1,4 @@
-# SQ-Alpha 2.0 — FAQ buat zyel
+# x-alpha — FAQ buat zyel
 
 FAQ ini buat lo yang mengoperasikan aplikasi tanpa perlu ngerti Rust. Perilaku di sini mengikuti README, runbook, handoff, dan kode yang tersedia pada 7 Desember 2026. Istilah teknis ada di [glossary](glossary.md); langkah insiden lengkap ada di [recovery playbook](runbook/recovery-playbook.md).
 
@@ -10,7 +10,7 @@ Catatan sumber: `ARCHITECTURE.md` adalah desain, sedangkan handoff mencatat taha
 
 ### Q001. Sebenarnya aplikasi ini ngapain?
 
-SQ-Alpha mengambil observasi market publik atau membaca peluang yang sudah lo verifikasi, lalu menyiapkan draft X. Draft yang lolos validator dikirim ke Telegram pribadi untuk lo baca, ubah, dan putuskan. Sesudah approve, lo sendiri yang copy dan publikasi di X.
+x-alpha mengambil observasi market publik atau membaca peluang yang sudah lo verifikasi, lalu menyiapkan draft X. Draft yang lolos validator dikirim ke Telegram pribadi untuk lo baca, ubah, dan putuskan. Sesudah approve, lo sendiri yang copy dan publikasi di X.
 
 Data market diambil ketika pekerjaan draft memerlukannya. Peluang airdrop/free mint berasal dari file input manusia; aplikasi tidak mencari peluang sendiri.
 
@@ -18,7 +18,7 @@ Data market diambil ketika pekerjaan draft memerlukannya. Peluang airdrop/free m
 
 ### Q002. Gue harus belajar Rust buat pemakaian harian?
 
-Operasi harian memakai binary `sq-alpha` melalui shortcut `sq`. Rust dan C compiler diperlukan untuk build awal; lo tidak perlu mengedit source untuk meminta draft, review, export, atau backup. README menyebut Rust 1.100.1 sebagai toolchain build.
+Operasi harian memakai binary `x-alpha` melalui shortcut `sq`. Rust dan C compiler diperlukan untuk build awal; lo tidak perlu mengedit source untuk meminta draft, review, export, atau backup. README menyebut Rust 1.100.1 sebagai toolchain build.
 
 Kalau terminal baru belum mengenali `sq`, definisikan shortcut persis seperti README §2 atau O01. Shortcut itu fungsi shell per terminal, bukan command global yang otomatis terpasang.
 
@@ -674,7 +674,7 @@ Ikuti R17: admin membetulkan sinkronisasi host, lalu antrekan `sq generation res
 
 ### Q083. Database disimpan di mana?
 
-Default di `state/sq-alpha.sqlite3`, relatif terhadap project directory. Dengan setup README, itu berada di `/home/hatch/workspace/x/state/sq-alpha.sqlite3`. `config/settings.json` memuat storage directory; kalau instalasi memakai path lain, diagnostik filesystem harus disesuaikan.
+Default di `state/x-alpha.sqlite3`, relatif terhadap project directory. Dengan setup README, itu berada di `/home/hatch/workspace/x/state/x-alpha.sqlite3`. `config/settings.json` memuat storage directory; kalau instalasi memakai path lain, diagnostik filesystem harus disesuaikan.
 
 State memerlukan direktori privat 0700 dan file 0600, serta disk lokal durable. Jangan menaruh live DB di temporary filesystem, shared multi-host volume, NFS, atau folder cloud-sync yang dianggap pengganti backup aplikasi.
 

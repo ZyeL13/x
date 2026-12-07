@@ -1,4 +1,4 @@
-# SQ-Alpha 2.0: operator runbook
+# x-alpha: operator runbook
 
 Panduan harian buat zyel. Mulai dari status, baca sumber dan draft, putuskan review, lalu salin sendiri ke X. Semua command di sini memakai CLI yang sama dengan [README](../../README.md). Kalau ada gangguan, pakai [recovery playbook](recovery-playbook.md).
 
@@ -9,7 +9,7 @@ Dokumen ini berisi 19 prosedur, O01–O19. Contoh ID `1` berarti contoh saja: dr
 Binary mengikuti path pada README. Build dan pemasangan akses dilakukan di setup awal; operasi harian cukup memakai binary yang sudah tersedia. Definisikan shortcut ini lagi pada setiap terminal baru:
 
 ```sh
-sq() { /home/hatch/workspace/x-build/target-c/debug/sq-alpha --project-dir /home/hatch/workspace/x "$@"; }
+sq() { /home/hatch/workspace/x-build/target-c/debug/x-alpha --project-dir /home/hatch/workspace/x "$@"; }
 sq --help
 ```
 
@@ -358,15 +358,15 @@ sq audit export --file state/audit.jsonl
 
 | Angka/status | Cara membacanya | Batas atau kondisi normal yang bersumber |
 | --- | --- | --- |
-| `sq_alpha_pending_jobs` | Subset tahap queued/retry/evidence/candidate/repair yang dicetak CLI | Pada idle setelah pekerjaan selesai bisa 0; bukan penghitung seluruh job yang menghabiskan capacity. |
-| `sq_alpha_blocked_jobs` | Job pada stage blocked | Idle sehat tanpa blocker bisa 0; nilai positif perlu alasan di queue/audit. |
-| `sq_alpha_undecided_drafts` | Awaiting delivery, uncertain delivery, awaiting review, dan ready | Default cap 20; dekat cap berarti review backlog, bukan izin menambah queue. |
-| `sq_alpha_uncertain_parts` | Part yang tidak punya acknowledgment pasti | Setelah semua delivery direkonsiliasi harus 0; setiap nilai positif memerlukan pemeriksaan. |
-| `sq_alpha_pending_commands` | Command belum diproses | Bisa sesaat positif; pada idle setelah controller memproses harus 0. |
-| `sq_alpha_model_reservations_total` jika sudah ada | Reservasi sepanjang riwayat instalasi | Counter kumulatif, **bukan** penggunaan hari ini. Batas model adalah 8 per UTC day. |
-| `sq_alpha_telegram_send_total{outcome="confirmed"}` | Send terkonfirmasi | Delivery bukan approval; baca juga human review audit. |
-| `sq_alpha_telegram_send_total{outcome="uncertain"}` | Riwayat ambiguity | Tidak turun setelah reconciliation; gauge uncertain parts yang menunjukkan sisa saat ini. |
-| `sq_alpha_provider_unknown_cost_total` | Respons tanpa cost yang dilaporkan | Nilai ini berarti cost tidak diketahui; jangan membaca cost absent sebagai nol. |
+| `x_alpha_pending_jobs` | Subset tahap queued/retry/evidence/candidate/repair yang dicetak CLI | Pada idle setelah pekerjaan selesai bisa 0; bukan penghitung seluruh job yang menghabiskan capacity. |
+| `x_alpha_blocked_jobs` | Job pada stage blocked | Idle sehat tanpa blocker bisa 0; nilai positif perlu alasan di queue/audit. |
+| `x_alpha_undecided_drafts` | Awaiting delivery, uncertain delivery, awaiting review, dan ready | Default cap 20; dekat cap berarti review backlog, bukan izin menambah queue. |
+| `x_alpha_uncertain_parts` | Part yang tidak punya acknowledgment pasti | Setelah semua delivery direkonsiliasi harus 0; setiap nilai positif memerlukan pemeriksaan. |
+| `x_alpha_pending_commands` | Command belum diproses | Bisa sesaat positif; pada idle setelah controller memproses harus 0. |
+| `x_alpha_model_reservations_total` jika sudah ada | Reservasi sepanjang riwayat instalasi | Counter kumulatif, **bukan** penggunaan hari ini. Batas model adalah 8 per UTC day. |
+| `x_alpha_telegram_send_total{outcome="confirmed"}` | Send terkonfirmasi | Delivery bukan approval; baca juga human review audit. |
+| `x_alpha_telegram_send_total{outcome="uncertain"}` | Riwayat ambiguity | Tidak turun setelah reconciliation; gauge uncertain parts yang menunjukkan sisa saat ini. |
+| `x_alpha_provider_unknown_cost_total` | Respons tanpa cost yang dilaporkan | Nilai ini berarti cost tidak diketahui; jangan membaca cost absent sebagai nol. |
 | Heartbeat `database_bytes` + `wal_bytes` | Ukuran storage pada audit | Default soft bound 1 GiB, generation pause pada 80%; disk filesystem masih perlu ruang nyata. |
 
 Cap job konfigurasi default 100. Pemeriksaan admission menghitung stage `queued`, `preparing`, `fetching`, `evidence_ready`, `generating`, `candidate_saved`, `validating`, `repair_queued`, `retry_wait`, dan `blocked`. README menyebutnya “100 job belum mulai”; secara implementasi pekerjaan yang sedang jalan/tertahan juga ikut menghabiskan kapasitas. Jangan memakai gauge pending CLI sebagai angka seluruh capacity.
@@ -374,7 +374,7 @@ Cap job konfigurasi default 100. Pemeriksaan admission menghitung stage `queued`
 Kalau perlu menghitung penggunaan harian persis dan command `sqlite3` tersedia, jalankan query baca-saja ini. SQLite yang dibundel aplikasi tidak otomatis menyediakan CLI `sqlite3` di shell:
 
 ```sh
-sqlite3 -readonly /home/hatch/workspace/x/state/sq-alpha.sqlite3 "SELECT utc_day, count(*) AS reserved_model_attempts FROM attempts WHERE operation='model' AND utc_day=strftime('%Y-%m-%d','now') GROUP BY utc_day;"
+sqlite3 -readonly /home/hatch/workspace/x/state/x-alpha.sqlite3 "SELECT utc_day, count(*) AS reserved_model_attempts FROM attempts WHERE operation='model' AND utc_day=strftime('%Y-%m-%d','now') GROUP BY utc_day;"
 ```
 
 Tidak ada row berarti belum ada reservasi hari UTC ini. Maksimal 8 pada settings default; settings boleh menurunkan cap. Reservasi gagal, repair, in-flight, dan outcome unknown tetap dihitung. Hari UTC berganti pukul 07:00 WIB; fallback reset provider yang tidak diketahui adalah UTC berikutnya 00:05, yaitu 07:05 WIB.
@@ -439,7 +439,7 @@ Saat `run` hidup/restart, tiap schedule menilai slot setelah activation/cursor. 
 Untuk inspeksi slot lengkap, bila `sqlite3` tersedia:
 
 ```sh
-sqlite3 -readonly -header -column /home/hatch/workspace/x/state/sq-alpha.sqlite3 "SELECT s.external_id, datetime(t.scheduled_at_utc/1000,'unixepoch') AS scheduled_utc, t.disposition, t.reason, t.job_id FROM schedule_slots t JOIN schedules s ON s.id=t.schedule_id ORDER BY t.scheduled_at_utc DESC, t.id DESC LIMIT 30;"
+sqlite3 -readonly -header -column /home/hatch/workspace/x/state/x-alpha.sqlite3 "SELECT s.external_id, datetime(t.scheduled_at_utc/1000,'unixepoch') AS scheduled_utc, t.disposition, t.reason, t.job_id FROM schedule_slots t JOIN schedules s ON s.id=t.schedule_id ORDER BY t.scheduled_at_utc DESC, t.id DESC LIMIT 30;"
 ```
 
 Job yang sudah admitted juga punya lifetime: market short 30 menit; market Article 6 jam; opportunity paling lambat 6 jam, verification expiry, atau known deadline, mana yang lebih cepat. Restart besok tidak menghidupkan market commentary yang sudah expired.
@@ -577,7 +577,7 @@ Baris `show` hanya untuk draft yang memang sudah ada. Jika admission opportunity
 Untuk melihat entry **aktif di database**, bukan sekadar file yang mungkin belum diimport, integrator/operator dengan `sqlite3` bisa memakai query baca-saja ini. Ganti slug contoh di query:
 
 ```sh
-sqlite3 -readonly -header -column /home/hatch/workspace/x/state/sq-alpha.sqlite3 "SELECT o.external_id, o.active, o.version_hash, json_extract(e.value,'$.verified_at') AS verified_at, json_extract(e.value,'$.deadline') AS deadline, json_extract(e.value,'$.supply') AS announced_total_supply FROM opportunities o JOIN source_snapshots s ON s.id=o.snapshot_id JOIN json_each(CAST(s.raw AS TEXT),'$.opportunities') e ON json_extract(e.value,'$.id')=o.external_id WHERE o.external_id='contoh-peluang';"
+sqlite3 -readonly -header -column /home/hatch/workspace/x/state/x-alpha.sqlite3 "SELECT o.external_id, o.active, o.version_hash, json_extract(e.value,'$.verified_at') AS verified_at, json_extract(e.value,'$.deadline') AS deadline, json_extract(e.value,'$.supply') AS announced_total_supply FROM opportunities o JOIN source_snapshots s ON s.id=o.snapshot_id JOIN json_each(CAST(s.raw AS TEXT),'$.opportunities') e ON json_extract(e.value,'$.id')=o.external_id WHERE o.external_id='contoh-peluang';"
 ```
 
 No row berarti ID belum ada pada history database tersebut. `active=0` berarti revoked. `active=1` masih perlu pemeriksaan waktu/supply/version berikut:
@@ -623,11 +623,11 @@ Rujukan: [Pause/Resume/capacity](../../src/storage/repository.rs), [maintenance]
 Berikut lima gauge yang benar-benar dicetak CLI, dengan kondisi semua pekerjaan selesai dan tidak ada review/delivery tertahan:
 
 ```text
-sq_alpha_pending_jobs 0
-sq_alpha_blocked_jobs 0
-sq_alpha_undecided_drafts 0
-sq_alpha_uncertain_parts 0
-sq_alpha_pending_commands 0
+x_alpha_pending_jobs 0
+x_alpha_blocked_jobs 0
+x_alpha_undecided_drafts 0
+x_alpha_uncertain_parts 0
+x_alpha_pending_commands 0
 ```
 
 Ini contoh state kosong/selesai, bukan target konstan saat bekerja. Cumulative counters boleh lebih dari nol dan tidak reset saat restart. Metrics tidak sendiri membuktikan provider/Telegram siap; pakai doctor dan queue bersama. Normal bounds tetap yang di O13, bukan angka throughput atau success rate buatan.

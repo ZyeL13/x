@@ -2,7 +2,7 @@
 
 Research and implementation review date: 2026-12-07.
 
-This note supports a later editorial tuning pass for SQ-Alpha 2.0. It records
+This note supports a later editorial tuning pass for x-alpha. It records
 external evidence, the current implementation, and proposed editorial settings
 separately. Proposed settings below are local choices for evaluation, not claims
 about an X recommendation system or measured engagement gains.
@@ -191,7 +191,7 @@ the phrasing should preserve the strengths and limitations despite limited space
 The guidance is dated 2018 and currently marked as under review; it is useful
 communication guidance rather than an X performance study.[^R5]
 
-For SQ-Alpha, a market observation is a named pair on Binance with an exact USDT
+For x-alpha, a market observation is a named pair on Binance with an exact USDT
 quote and an observation time. The official market-data-only documentation
 confirms that the selected host serves public market data without authentication;
 it does not turn a venue-specific observation into a global benchmark.[^R6]

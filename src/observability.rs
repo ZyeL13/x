@@ -1648,7 +1648,7 @@ mod tests {
         assert_eq!(
             next.totals
                 .iter()
-                .find(|total| total.name == "sq_alpha_model_reservations_total")
+                .find(|total| total.name == "x_alpha_model_reservations_total")
                 .unwrap()
                 .value,
             8

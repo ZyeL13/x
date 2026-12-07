@@ -11,7 +11,7 @@ receiver added in Phase 6 (`NOTES.md:51`, `NOTES.md:59`).
 ## Context
 
 A sequential scheduled command is initially simple, but a slow model request
-would delay everything else in that command. SQ-Alpha also has a resident review
+would delay everything else in that command. x-alpha also has a resident review
 loop, delivery attempts, due jobs, retry timers, and recovery. A person should
 be able to review existing copy while generation waits for a provider
 (`docs/ARCHITECTURE.md:39`, `docs/ARCHITECTURE.md:81`).

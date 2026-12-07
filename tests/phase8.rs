@@ -5,7 +5,19 @@
 //! evidence, and follows failures through restart instead of repeating those kills.
 
 use serde_json::{json, Value};
-use sq_alpha::{
+use std::{
+    collections::BTreeMap,
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use x_alpha::{
     app::{controller::Controller, recovery},
     clock::{Clock, TestClock},
     config::{Settings, DEFAULT_SETTINGS},
@@ -23,27 +35,15 @@ use sq_alpha::{
     },
     telegram::{client as telegram_client, deliver::SendEvent, package},
 };
-use std::{
-    collections::BTreeMap,
-    io::{BufRead, BufReader, Read, Write},
-    net::TcpListener,
-    path::Path,
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex,
-    },
-    thread::{self, JoinHandle},
-    time::{Duration, Instant},
-};
 
 // These private helpers are included only in this test target. Their original
 // contract tests remain discoverable; no production visibility changes are needed.
-use sq_alpha::{clock, domain, providers, retry, sources};
+use x_alpha::{clock, domain, providers, retry, sources};
 // The HTTP client also needs its crate-private token carrier. Substitute only
 // that carrier with fixed synthetic values; retain the real client implementation
 // and obtain its destination fingerprint from the public configuration contract.
 mod config {
-    pub use sq_alpha::config::Settings;
+    pub use x_alpha::config::Settings;
 
     #[derive(Clone)]
     pub struct TestToken;
@@ -61,7 +61,7 @@ mod config {
     }
     impl TelegramSecrets {
         pub fn synthetic() -> Self {
-            let secrets = sq_alpha::config::TelegramSecrets::load_with(
+            let secrets = x_alpha::config::TelegramSecrets::load_with(
                 std::path::Path::new("/home/hatch/workspace/x-build/tmp-b/absent-phase8.fixture"),
                 |name| {
                     Some(if name == "TELEGRAM_CHAT_ID" {
@@ -1411,7 +1411,7 @@ fn telegram_poll_outage(reply: Reply) {
     store
         .telegram_read_failed(&error, false, clock.now_utc().timestamp_millis())
         .unwrap();
-    let due = sq_alpha::telegram::deliver::state(store.read())
+    let due = x_alpha::telegram::deliver::state(store.read())
         .unwrap()
         .poll_due;
     let at = clock.now_utc().timestamp_millis();
@@ -1420,7 +1420,7 @@ fn telegram_poll_outage(reply: Reply) {
     let mut store = restart(store, at);
     assert_eq!(store.telegram_cursor(at).unwrap(), Some(41));
     assert_eq!(
-        sq_alpha::telegram::deliver::state(store.read())
+        x_alpha::telegram::deliver::state(store.read())
             .unwrap()
             .poll_due,
         due

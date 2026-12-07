@@ -1,4 +1,4 @@
-# SQ-Alpha 2.0 — operator quick-reference
+# x-alpha — operator quick-reference
 
 Keep open di sebelah terminal. Baca sumber dan seluruh copy sebelum ambil keputusan; publikasi ke X tetap lo lakukan sendiri.
 Panduan lengkap: [README](../../README.md), [operator runbook](operator-runbook.md), [recovery playbook](recovery-playbook.md).
@@ -9,7 +9,7 @@ Placeholder `<...>` wajib diganti; ID contoh `1` di panduan lain bukan ID univer
 Pakai binary operasional yang sama dengan README; definisikan di setiap terminal baru:
 
 ```sh
-sq() { /home/hatch/workspace/x-build/target-c/debug/sq-alpha --project-dir /home/hatch/workspace/x "$@"; }
+sq() { /home/hatch/workspace/x-build/target-c/debug/x-alpha --project-dir /home/hatch/workspace/x "$@"; }
 ```
 
 Global flags: `--project-dir <DIR>` (default `.`), `--settings <FILE>` (default `config/settings.json`), `--env-file <FILE>`, `--request-id <ID>`; `--help` dan `--version` tersedia. Path relatif mengikuti project directory. [CLI]
@@ -116,7 +116,7 @@ Settings bisa menurunkan beberapa cap; angka berikut mengikuti defaults repo, ha
 | L25 Storage/clock | DB+WAL soft bound default **1 GiB**, generation pause pada **80%**; directory **0700**, file **0600**. Clock drift **>5 menit** memblokir currentness/admission hingga resume. | `src/app/controller.rs`; [Store]; [Scheduler]; [Recovery] |
 | L26 Backup | Daily **00:15 UTC/07:15 WIB**; satu catch-up, maksimal **2 maintenance attempts**, **5 menit/backup**; retain **7 daily + 1 pre-migration**, manual terpisah. Simpan snapshot dan receipt. | `src/app/controller.rs`, `src/storage/backup.rs` |
 
-`sq_alpha_model_reservations_total` kumulatif, bukan usage hari ini. `sq_alpha_pending_jobs` hanya subset stages; pakai daftar L02 untuk memahami capacity, bukan gauge itu sendirian. [CLI] [Retry]
+`x_alpha_model_reservations_total` kumulatif, bukan usage hari ini. `x_alpha_pending_jobs` hanya subset stages; pakai daftar L02 untuk memahami capacity, bukan gauge itu sendirian. [CLI] [Retry]
 
 ## Error lookup — 20 pesan/reason terverifikasi
 

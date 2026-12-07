@@ -13,7 +13,7 @@ facts established by this source review.
 
 ## Context
 
-SQ-Alpha needs a model to produce structured editorial plans, while evidence,
+x-alpha needs a model to produce structured editorial plans, while evidence,
 numeric rendering, validation, storage, retries, and human review remain local
 responsibilities. Coarena exposes an OpenAI-shaped HTTP interface, but its model
 identity, quota metadata, substitution headers, error envelopes, and usage fields

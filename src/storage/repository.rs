@@ -463,16 +463,16 @@ impl Store {
                 tx.execute("UPDATE attempts SET http_status=?1,retry_classification=?2 WHERE id=?3",params![error.http_status,format!("{:?}",crate::retry::classify(crate::retry::Operation::ModelPost,crate::retry::Failure::from(error))),attempt])?;
             }}
             if updated {if let Some(response)=response {
-                for (label,value) in [("input",response.usage.input_tokens),("output",response.usage.output_tokens),("reasoning",response.usage.reasoning_tokens)] {if let Some(value)=value {counter(tx,"sq_alpha_provider_tokens_total",&format!("kind=\"{label}\""),value.min(i64::MAX as u64) as i64)?;}}
-                if response.reported_cost_usd.is_none(){counter(tx,"sq_alpha_provider_unknown_cost_total","",1)?;}
-                let elapsed=response.elapsed.as_millis();for bound in [1000_u128,5000,15000,60000,180000] {if elapsed<=bound {counter(tx,"sq_alpha_provider_duration_milliseconds_bucket",&format!("le=\"{bound}\""),1)?;}}
-                counter(tx,"sq_alpha_provider_duration_milliseconds_bucket","le=\"+Inf\"",1)?;
+                for (label,value) in [("input",response.usage.input_tokens),("output",response.usage.output_tokens),("reasoning",response.usage.reasoning_tokens)] {if let Some(value)=value {counter(tx,"x_alpha_provider_tokens_total",&format!("kind=\"{label}\""),value.min(i64::MAX as u64) as i64)?;}}
+                if response.reported_cost_usd.is_none(){counter(tx,"x_alpha_provider_unknown_cost_total","",1)?;}
+                let elapsed=response.elapsed.as_millis();for bound in [1000_u128,5000,15000,60000,180000] {if elapsed<=bound {counter(tx,"x_alpha_provider_duration_milliseconds_bucket",&format!("le=\"{bound}\""),1)?;}}
+                counter(tx,"x_alpha_provider_duration_milliseconds_bucket","le=\"+Inf\"",1)?;
             }}
             let active=updated&&current==expected&&job.version==expected&&job.expires>now&&job.stage=="generating";
             if active {
                 tx.execute("UPDATE jobs SET stage='candidate_saved',candidates_used=candidates_used+?1 WHERE id=?2",params![counted,job.id])?;
             }
-            counter(tx,"sq_alpha_model_results_total",if active{"outcome=\"received\""}else{"outcome=\"late\""},1)?;Ok(active)
+            counter(tx,"x_alpha_model_results_total",if active{"outcome=\"received\""}else{"outcome=\"late\""},1)?;Ok(active)
         })
     }
     pub fn save_failed_report(
@@ -542,7 +542,7 @@ impl Store {
             }
             event(tx,now,"validation_passed",Some(job.id),&json!({"draft":draft,"attempt":attempt}))?;
             tx.execute("UPDATE jobs SET stage='complete',state_version=state_version+1 WHERE id=?1",[job.id])?;
-            counter(tx,"sq_alpha_jobs_completed_total","",1)?;Ok(draft)
+            counter(tx,"x_alpha_jobs_completed_total","",1)?;Ok(draft)
         })
     }
 }

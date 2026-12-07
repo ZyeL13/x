@@ -59,7 +59,7 @@ pub fn reconcile(store: &mut Store, now: i64) -> Result<(), StoreError> {
                 let (stage,due)=match decision {RetryDecision::RetryAt(due)=>("retry_wait",due.timestamp_millis()),RetryDecision::Expired=>("expired",now),_=>("input_failed",now)};
                 tx.execute("UPDATE jobs SET stage=?1,resume_stage=?2,not_before=?3,state_version=state_version+1,terminal_reason='recovered_unknown' WHERE id=?4 AND current_attempt=?5",params![stage,if operation=="model"{if job.repairs>0{"repair_queued"}else{"evidence_ready"}}else{"preparing"},due,job.id,attempt])?;
             }
-            counter(tx,"sq_alpha_recovered_unknown_total","",1)?;Ok(())
+            counter(tx,"x_alpha_recovered_unknown_total","",1)?;Ok(())
         })?;
         if matches!(operation.as_str(), "model" | "market") {
             store.service_outcome(
@@ -111,7 +111,7 @@ pub fn reconcile(store: &mut Store, now: i64) -> Result<(), StoreError> {
         tx.execute("UPDATE jobs SET stage='candidate_saved' WHERE stage IN('generating','validating') AND current_attempt IN(SELECT id FROM attempts WHERE response_json IS NOT NULL AND outcome='received')",[])?;
         tx.execute("UPDATE outbox_parts SET state='uncertain' WHERE state='sending'",[])?;
         let unknown=tx.changes();
-        if unknown>0 {event(tx,now,"send_unknown",None,&json!({"parts":unknown}))?;counter(tx,"sq_alpha_send_unknown_total","",unknown as i64)?;}
+        if unknown>0 {event(tx,now,"send_unknown",None,&json!({"parts":unknown}))?;counter(tx,"x_alpha_send_unknown_total","",unknown as i64)?;}
         tx.execute("UPDATE outbox_deliveries SET state='uncertain' WHERE id IN(SELECT delivery_id FROM outbox_parts WHERE state='uncertain')",[])?;
         tx.execute("UPDATE drafts SET lifecycle='delivery_uncertain',state_version=state_version+1 WHERE EXISTS(SELECT 1 FROM outbox_deliveries d WHERE d.state='uncertain' AND d.draft_id=drafts.id AND d.revision=drafts.current_revision AND d.package_purpose='review') AND lifecycle IN('awaiting_delivery','delivery_uncertain')",[])?;
         tx.execute("UPDATE service_state SET clock_blocked=CASE WHEN last_healthy_tick>?1+300000 THEN 1 ELSE clock_blocked END,stopping=0",[now])?;

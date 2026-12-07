@@ -1,4 +1,4 @@
-# Contributing to SQ-Alpha 2.0
+# Contributing to x-alpha
 
 This guide is for a future agent or developer picking up this repository.
 It assumes the reader knows Rust. It does not teach Rust; it documents
@@ -29,7 +29,7 @@ Top-level layout (verified against the actual tree):
 
 | Path | Contents |
 | --- | --- |
-| `Cargo.toml` / `Cargo.lock` | Package `sq-alpha` 0.1.0, edition 2021, `rust-version = "1.100.1"`, `publish = false`. The lockfile is committed; verification commands use `--locked`. |
+| `Cargo.toml` / `Cargo.lock` | Package `x-alpha` 0.1.0, edition 2021, `rust-version = "1.100.1"`, `publish = false`. The lockfile is committed; verification commands use `--locked`. |
 | `src/` | The application: one library crate (`src/lib.rs`) plus one thin binary (`src/main.rs`). |
 | `tests/` | Integration targets: `phase8.rs`, `failure_sim.rs`, `integration/mod.rs` (+ `integration/telegram_cli.rs`), `fixtures/coarena/`. |
 | `examples/` | `dry_run.rs` and `dry-run/` — the opt-in live acceptance sample outputs (20 Short Posts, 10 Articles). |
@@ -92,7 +92,7 @@ Top-level layout (verified against the actual tree):
 | `src/telegram/edit.rs` | Reconstructing human edits into new plans/revisions. |
 | `src/telegram/runtime.rs` | Controller-owned Telegram worker coordination. |
 | `src/telegram/tests.rs` | Telegram tests against scripted loopback Bot API servers, including real process kills. |
-| `src/observability.rs` | Structured JSON logging setup and the metrics snapshot (`sq-alpha metrics`). |
+| `src/observability.rs` | Structured JSON logging setup and the metrics snapshot (`x-alpha metrics`). |
 | `src/retry.rs` | See above. |
 | `src/scheduler.rs` | See above. |
 
@@ -194,10 +194,10 @@ from that audit, not estimates:
 | `cargo check --locked --all-targets` | First check-mode pass after builds | **120.156 s** (~2.0 min) |
 | `cargo test --locked --all-targets` | Full suite | **several minutes** on this VM; the `failure_sim` target alone took 54.27 s in its final recorded run (48 passed, 1 ignored) and 92.54 s in the all-targets log run. Do not quote a single number as "the" test time. |
 | Stripped release binary size | After `strip --strip-all` | 11,096,392 bytes (~10.6 MiB), down from 13,656,824 bytes |
-| `sq-alpha --help` | Median of 10 samples | 3.108 ms |
-| `sq-alpha doctor` (fresh project, no state) | Median of 10 samples | 3.023 ms, exit 3 (`NOT_READY`) |
-| `sq-alpha init` (fresh project) | Median of 10 samples | 165.647 ms |
-| `sq-alpha doctor` (immediately after fresh `init`) | Median of 10 samples | 8.335 ms, exit 3 (`NOT_READY`) |
+| `x-alpha --help` | Median of 10 samples | 3.108 ms |
+| `x-alpha doctor` (fresh project, no state) | Median of 10 samples | 3.023 ms, exit 3 (`NOT_READY`) |
+| `x-alpha init` (fresh project) | Median of 10 samples | 165.647 ms |
+| `x-alpha doctor` (immediately after fresh `init`) | Median of 10 samples | 8.335 ms, exit 3 (`NOT_READY`) |
 
 Why the cold builds are slow: the two native build-script runs
 (AWS-LC TLS crypto, 735.91 s in release; bundled SQLite, 127.60 s)
@@ -212,38 +212,38 @@ deliberate design choices (design §15).
 Global flags (defined in `src/app/commands.rs`, struct `Cli`):
 
 ```sh
-sq-alpha --project-dir <path>     # default: "." (the project directory)
-sq-alpha --settings <path>        # default: "config/settings.json"
-sq-alpha --env-file <path>        # explicit .env path; default <project>/.env
-sq-alpha --request-id <id>        # idempotency key for mutating commands
+x-alpha --project-dir <path>     # default: "." (the project directory)
+x-alpha --settings <path>        # default: "config/settings.json"
+x-alpha --env-file <path>        # explicit .env path; default <project>/.env
+x-alpha --request-id <id>        # idempotency key for mutating commands
 ```
 
 Subcommands (all verified against `src/app/commands.rs` — do not invent
 flags; if a flag is not in that file, it does not exist):
 
 ```sh
-sq-alpha init
-sq-alpha doctor
-sq-alpha run [--once]
-sq-alpha draft --format short|article --lane market|opportunity [--opportunity <id>]
-sq-alpha opportunities check --file <path>
-sq-alpha opportunities import --file <path>
-sq-alpha queue
-sq-alpha show <draft-id>
-sq-alpha edit <draft-id> [--revision <n>] (--file <path> | --text <text>)
-sq-alpha regenerate <draft-id> [--revision <n>]
-sq-alpha review <draft-id> --revision <n> (--ready | --reject [--reason <text>] | --shared [--shared-at <RFC3339>] | --edit <text> | --regenerate)
-sq-alpha delivery <part-id> --resend
-sq-alpha retry <job-id>
-sq-alpha metrics
-sq-alpha audit export --file <path>
-sq-alpha export <draft-id> [--revision <n>] [--file <path>] [--editable] [--provenance-file <path>]
-sq-alpha backup
-sq-alpha restore --file <path>
-sq-alpha generation pause | resume
-sq-alpha schedule list
-sq-alpha schedule set <id> --format short|article --lane market|opportunity [--opportunity <id>] --hour <0-23> --minute <0-59> --weekdays monday,tuesday,... [--offset-minutes 420]
-sq-alpha schedule disable <id>
+x-alpha init
+x-alpha doctor
+x-alpha run [--once]
+x-alpha draft --format short|article --lane market|opportunity [--opportunity <id>]
+x-alpha opportunities check --file <path>
+x-alpha opportunities import --file <path>
+x-alpha queue
+x-alpha show <draft-id>
+x-alpha edit <draft-id> [--revision <n>] (--file <path> | --text <text>)
+x-alpha regenerate <draft-id> [--revision <n>]
+x-alpha review <draft-id> --revision <n> (--ready | --reject [--reason <text>] | --shared [--shared-at <RFC3339>] | --edit <text> | --regenerate)
+x-alpha delivery <part-id> --resend
+x-alpha retry <job-id>
+x-alpha metrics
+x-alpha audit export --file <path>
+x-alpha export <draft-id> [--revision <n>] [--file <path>] [--editable] [--provenance-file <path>]
+x-alpha backup
+x-alpha restore --file <path>
+x-alpha generation pause | resume
+x-alpha schedule list
+x-alpha schedule set <id> --format short|article --lane market|opportunity [--opportunity <id>] --hour <0-23> --minute <0-59> --weekdays monday,tuesday,... [--offset-minutes 420]
+x-alpha schedule disable <id>
 ```
 
 Exit codes (`src/domain/errors.rs`, `AppError::exit_code`): **0**
@@ -348,9 +348,9 @@ not a pass. See `docs/testing.md` for the test-integrity rules.
 
 These are not style preferences. Each has a recorded failure behind it.
 
-1. **From zero — no earlier SQ-Alpha code.** The design document
-   (§1, header) states the design does not depend on an earlier
-   SQ-Alpha implementation. Do not import, copy, or "reuse" code
+1. **From zero — no earlier sq-alpha code.** The design document
+   (§1, header) states the design does not depend on the original
+   sq-alpha implementation. Do not import, copy, or "reuse" code
    from any earlier implementation of this system. Rebuilding from
    the design document is the point; carrying old code forward
    carries its unexamined assumptions too.
@@ -541,7 +541,7 @@ and must not move format-specific acceptance logic into shared code.
 | Editing an applied migration's SQL | Stored checksums no longer match; every existing database fails startup verification. Add a new migration. |
 | Deleting `state/run.lock` to override a held lock | It is an OS lock, not a stale PID file; it releases on process death. A second controller must fail with "already running". If the lock is genuinely held by a dead process, the OS has already released it. |
 | Manually removing WAL/SHM files | SQLite manages WAL checkpointing (auto-checkpoint at 1,000 pages, passive checkpoint after the daily backup). Removing the files by hand corrupts recovery. |
-| Copying the live database file instead of using the backup API | Backups must use SQLite's online backup API (`sq-alpha backup`), not a file copy of the live main file — a copy alone is not a consistent snapshot (design §10.6). |
+| Copying the live database file instead of using the backup API | Backups must use SQLite's online backup API (`x-alpha backup`), not a file copy of the live main file — a copy alone is not a consistent snapshot (design §10.6). |
 | Claiming an outcome from a log line | A logged "request sent" is never evidence of model completion, delivery acknowledgment, or human approval. Only committed database state counts (design §14.1). |
 | Treating a send event / verification JSON as proof of acceptance | Only the durable job log showing completion, or the jobs list showing completed with output matching the draft, counts. A reply that lands after a job failed is not acceptance. |
 | Silently changing evidence, rounding a number, or truncating copy to fit | Numeric facts come from stored evidence and deterministic rendering. If required facts do not fit, return the explicit error (`SHORT_REQUIRED_FACTS_TOO_LONG`, `INSUFFICIENT_ARTICLE_EVIDENCE`); never omit a gas cost, alter a deadline, or round a value. |

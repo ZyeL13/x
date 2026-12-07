@@ -319,7 +319,7 @@ pub(crate) fn apply(
     )?;
     counter(
         tx,
-        "sq_alpha_review_actions_total",
+        "x_alpha_review_actions_total",
         &format!("action=\"{}\"", action.name()),
         1,
     )?;
@@ -497,7 +497,7 @@ impl Store {
                 } else {
                     tx.execute("UPDATE telegram_inbox SET raw=?1,actor_id=NULL WHERE id=?2",params![serde_json::to_vec(&json!({"update_id":update["update_id"],"ignored":true}))?,inbox])?;
                     super::receive::trim_ignored(tx)?;
-                    counter(tx,"sq_alpha_telegram_ignored_total","",1)?;
+                    counter(tx,"x_alpha_telegram_ignored_total","",1)?;
                 }
                 if let (Some(draft),Some(revision))=(draft,revision){
                     let current:u32=tx.query_row("SELECT current_revision FROM drafts WHERE id=?1",[draft],|r|r.get(0))?;

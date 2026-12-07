@@ -1,6 +1,6 @@
 # Changelog
 
-This file records the implementation and release notes for SQ-Alpha 2.0.
+This file records the implementation and release notes for x-alpha.
 It follows Keep a Changelog categories within the build-phase history:
 Added, Changed, Fixed, and Known limitations.
 The package version is taken from [Cargo.toml](../Cargo.toml).
@@ -10,14 +10,14 @@ Phase completion and verification results are taken from [NOTES.md](../NOTES.md)
 
 Release date: not recorded in the available phase handoffs.
 
-SQ-Alpha prepares Short Post and Article drafts from public market observations
+x-alpha prepares Short Post and Article drafts from public market observations
 or a manually verified opportunity catalog, validates them, and packages them
 for private human review in Telegram. The operator copies approved text into X.
 The application records review and self-reported sharing as local state.
 
 ### How to read the version
 
-`SQ-Alpha 2.0` is the project name used in the architecture and operator guide.
+`x-alpha` is the project name used in the architecture and operator guide.
 `0.1.0` is the Rust package version declared by the implementation.
 For this project it identifies the pre-1.0 implementation checkpoint documented here.
 The manifest declares a non-published package with `publish = false`.
@@ -760,7 +760,7 @@ They are not a claim about exact resolved patch versions.
 The handoffs identify `Cargo.lock` as the resolved dependency record.
 
 Package metadata declares Rust edition **2021**, minimum Rust **1.100.1**,
-package name `sq-alpha`, and package version **0.1.0**.
+package name `x-alpha`, and package version **0.1.0**.
 Bundled SQLite still requires the native build tools described by the README.
 
 | Direct runtime dependency | Version in Cargo.toml | Declared feature choices | Purpose |

@@ -1,4 +1,4 @@
-# Instalasi sq-alpha (SQ-Alpha 2.0)
+# Instalasi x-alpha
 
 > Panduan buat zyel — nol Rust, bahasa santai, istilah teknis tetap Inggris.
 > Dokumen ini cuma soal **pasang dan jalanin** aplikasi. Cara pakai harian ada di
@@ -6,7 +6,7 @@
 > `../ARCHITECTURE.md`. Kalau ada yang beda antara dokumen ini dan README, README yang
 > menang buat pemakaian harian; kalau beda sama kode, kode yang menang — laporin biar dibetulin.
 
-Aplikasi ini namanya `sq-alpha` (binary-nya `sq-alpha`, perintah singkatnya `sq`).
+Aplikasi ini namanya `x-alpha` (binary-nya `x-alpha`, perintah singkatnya `sq`).
 Kerjanya: ambil data pasar dari Binance, minta model nulis draf post X, kirim draf itu ke
 Telegram buat lo review manual. **Tidak ada auto-post ke X.** Semua draf nunggu lo setujui
 dulu di Telegram.
@@ -63,12 +63,12 @@ Selalu build dari dalam folder repo (`~/workspace/x` di VM ini, atau di mana pun
 ### Debug — buat operasional sehari-hari
 
 ```sh
-cargo build --locked --bin sq-alpha
+cargo build --locked --bin x-alpha
 ```
 
 - `--locked` artinya: pakai versi dependency persis seperti di `Cargo.lock`. Jangan
   di-skip — tanpa itu, versi dependency bisa geser dan hasilnya beda dari yang dites.
-- Binary-nya jadi di `target/debug/sq-alpha`.
+- Binary-nya jadi di `target/debug/x-alpha`.
 - Build pertama dari nol di VM ini terukur **305,831 detik** (~5 menit) dengan
   `CARGO_BUILD_JOBS=1` di VM ~1,5 CPU (laporan perf-dep-audit). Build ulang setelah
   sentuh satu file: ~11 detik. `cargo check` pertama: ~120 detik.
@@ -76,13 +76,13 @@ cargo build --locked --bin sq-alpha
 ### Release — cuma kalau butuh binary kecil/cepat
 
 ```sh
-cargo build --locked --release --bin sq-alpha
+cargo build --locked --release --bin x-alpha
 ```
 
-- Binary-nya jadi di `target/release/sq-alpha`.
+- Binary-nya jadi di `target/release/x-alpha`.
 - Build release dari nol terukur **2.252,287 detik** (~37,5 menit) di VM yang sama —
   jauh lebih lama karena optimasi + compile native TLS. Jangan kaget.
-- Opsional, buat ngecilin lagi: `strip target/release/sq-alpha` — hasilnya
+- Opsional, buat ngecilin lagi: `strip target/release/x-alpha` — hasilnya
   11.096.392 byte (~10,6 MB), turun ~18,75% dari sebelum strip.
 - Buat operasional biasa, **debug sudah cukup**. Release cuma buat mesin yang
   beneran butuh binary kecil atau startup lebih kencang.
@@ -94,7 +94,7 @@ direktori project tetap. Definisikan ulang di setiap terminal baru (atau taruh d
 `~/.bashrc`):
 
 ```sh
-sq() { /home/hatch/workspace/x/target/debug/sq-alpha --project-dir /home/hatch/workspace/x "$@"; }
+sq() { /home/hatch/workspace/x/target/debug/x-alpha --project-dir /home/hatch/workspace/x "$@"; }
 sq --help
 ```
 
@@ -111,9 +111,9 @@ Setelah `init`, aplikasi bikin folder `state/` di dalam project:
 
 ```
 state/
-  sq-alpha.sqlite3        # database utama (SQLite, WAL aktif)
-  sq-alpha.sqlite3-wal    # write-ahead log — jangan dihapus manual
-  sq-alpha.sqlite3-shm    # shared memory — jangan dihapus manual
+  x-alpha.sqlite3        # database utama (SQLite, WAL aktif)
+  x-alpha.sqlite3-wal    # write-ahead log — jangan dihapus manual
+  x-alpha.sqlite3-shm    # shared memory — jangan dihapus manual
   backups/                # backup database (lihat systemd-and-backups.md)
 ```
 
@@ -288,7 +288,7 @@ nggak pakai cap harian 8 — tiap draf pakai budget test sendiri.
 
 ```sh
 git pull
-cargo build --locked --bin sq-alpha
+cargo build --locked --bin x-alpha
 sq doctor
 ```
 
@@ -314,8 +314,8 @@ sq doctor
    ke tempat aman kalau mau pasang lagi nanti.
 3. Hapus folder repo (`x/`) — itu sekaligus hapus `state/`, `target/`, dan `.env`.
    Kalau cuma mau reset data tapi simpan kode: hapus `state/` saja, lalu `sq init` lagi.
-4. Yang **jangan** dihapus selagi controller jalan: `state/sq-alpha.sqlite3`,
-   `state/sq-alpha.sqlite3-wal`, `state/sq-alpha.sqlite3-shm`, `state/backups/`.
+4. Yang **jangan** dihapus selagi controller jalan: `state/x-alpha.sqlite3`,
+   `state/x-alpha.sqlite3-wal`, `state/x-alpha.sqlite3-shm`, `state/backups/`.
 5. Registry cargo (`~/.cargo`) dan toolchain Rust itu punya sistem, bukan punya
    aplikasi ini — biarin aja kecuali lo memang mau uninstall Rust sekalian.
 

@@ -156,8 +156,8 @@ impl Store {
                 let ignored=configured && !authorized_update(update,policy.authorized_user,policy.authorized_chat);
                 let raw=if ignored { serde_json::to_vec(&json!({"update_id":id,"ignored":true}))? } else { serde_json::to_vec(update)? };
                 tx.execute("INSERT OR IGNORE INTO telegram_inbox(bot_id,update_id,raw,received_at,handled_at,outcome) VALUES(?1,?2,?3,?4,?5,?6)",params![bot,id,raw,now,if ignored { Some(now) } else { None },if ignored { Some("ignored") } else { None }])?;
-                if tx.changes()==0{counter(tx,"sq_alpha_telegram_inbox_duplicates_total","",1)?;}
-                else if ignored {counter(tx,"sq_alpha_telegram_ignored_total","",1)?;}
+                if tx.changes()==0{counter(tx,"x_alpha_telegram_inbox_duplicates_total","",1)?;}
+                else if ignored {counter(tx,"x_alpha_telegram_ignored_total","",1)?;}
                 highest=Some(highest.map_or(id,|old:i64|old.max(id)));
             }
             let mut tg=state(tx)?;tg.last_poll=Some("success".into());tg.last_poll_at=Some(now);tg.poll_attempts=0;tg.poll_due=now+1000;
@@ -167,7 +167,7 @@ impl Store {
                 tx.execute("UPDATE service_state SET telegram_offset=?1,last_nonempty_batch=?2",params![next,now])?;
                 tg.idle_cursor=false;
             }
-            counter(tx,"sq_alpha_telegram_poll_total","outcome=\"success\"",1)?;
+            counter(tx,"x_alpha_telegram_poll_total","outcome=\"success\"",1)?;
             trim_ignored(tx)?;
             save_state(tx,&tg)
         })
@@ -212,7 +212,7 @@ impl Store {
             if setup{tg.setup_attempts=attempts;tg.setup_due=due;tg.setup_blocked=blocked;}else{tg.poll_attempts=attempts;tg.poll_due=due;tg.poll_blocked=blocked;}
             tg.last_poll=Some(error.code.into());tg.last_poll_at=Some(now);
             event(tx,now,"telegram_read_retry",None,&json!({"setup":setup,"blocked":blocked,"not_before":due}))?;
-            counter(tx,"sq_alpha_telegram_poll_total","outcome=\"failed\"",1)?;
+            counter(tx,"x_alpha_telegram_poll_total","outcome=\"failed\"",1)?;
             save_state(tx,&tg)
         })
     }

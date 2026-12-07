@@ -3,7 +3,19 @@
 use chrono::{DateTime, TimeDelta, Utc};
 use rust_decimal::Decimal;
 use serde_json::{json, Value};
-use sq_alpha::{
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use x_alpha::{
     app::{controller::Controller, recovery},
     clock::{self, Clock, TestClock},
     config::{Settings, DEFAULT_SETTINGS},
@@ -18,19 +30,7 @@ use sq_alpha::{
         sqlite::{self, Store, StoreError},
     },
 };
-use sq_alpha::{providers, sources};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    io::{BufRead, BufReader, Read, Write},
-    net::TcpListener,
-    path::Path,
-    sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc, Arc, Mutex,
-    },
-    thread,
-    time::{Duration, Instant},
-};
+use x_alpha::{providers, sources};
 
 #[allow(dead_code)]
 #[rustfmt::skip]
@@ -398,7 +398,7 @@ fn property_one_hundred_decimals_round_trip_through_factual_text_without_roundin
 }
 #[test]
 fn property_fifty_copy_packages_preserve_every_byte_number_and_url() {
-    use sq_alpha::telegram::package::{self, PackageInput};
+    use x_alpha::telegram::package::{self, PackageInput};
     for seed in 0..50 {
         let mut rng = Seed(0xc0f1_5a17_0000_0050 ^ seed);
         let mut copy = String::new();
@@ -575,7 +575,7 @@ fn property_seeded_model_failures_obey_daily_job_candidate_and_repair_caps() {
 
 #[test]
 fn property_daily_post_caps_survive_seeded_failures_and_unknown_outcome_restarts() {
-    use sq_alpha::editorial::journal::ReceivedAttempt;
+    use x_alpha::editorial::journal::ReceivedAttempt;
     for seed in 0..8 {
         let dir = temporary();
         let path = dir.path().join("state");
@@ -1116,7 +1116,7 @@ fn fuzz_seeded_http_numeric_errors_cannot_poison_a_later_valid_market_snapshot()
     sqlite::integrity(s.read()).unwrap();
 }
 fn truncate_database(percent: u64) {
-    use sq_alpha::storage::backup;
+    use x_alpha::storage::backup;
     let dir = temporary();
     let path = dir.path().join("state");
     let mut s = opportunity_store(&path, 1);
@@ -1165,7 +1165,7 @@ fn fuzz_database_truncated_to_seventy_five_percent_preserves_backup() {
     truncate_database(75);
 }
 fn corrupt_migration(case: &str) {
-    use sq_alpha::storage::backup;
+    use x_alpha::storage::backup;
     let dir = temporary();
     let path = dir.path().join("state");
     let mut s = opportunity_store(&path, 1);
@@ -1630,7 +1630,7 @@ impl TelegramPeer {
 }
 fn configure(s: &mut Store, at: i64) {
     s.telegram_setup(
-        &sq_alpha::telegram::client::Identity {
+        &x_alpha::telegram::client::Identity {
             bot_id: 99,
             destination: DESTINATION.into(),
         },
@@ -1660,9 +1660,9 @@ fn send_part(s: &mut Store, base: &str, at: i64) -> i64 {
     assert_eq!(result["result"]["chat"]["id"], 12345);
     assert_eq!(result["result"]["text"], task.payload);
     s.finish_send(
-        &sq_alpha::telegram::deliver::SendEvent {
+        &x_alpha::telegram::deliver::SendEvent {
             task,
-            result: Ok(sq_alpha::telegram::client::SentMessage {
+            result: Ok(x_alpha::telegram::client::SentMessage {
                 message_id: result["result"]["message_id"].as_i64().unwrap(),
                 date: result["result"]["date"].as_i64().unwrap(),
                 payload_hash: content_hash(result["result"]["text"].as_str().unwrap().as_bytes()),
@@ -1834,7 +1834,7 @@ fn chaos_child_checkpoint() {
         }
         "restore" => {
             intercept_new_connections(1);
-            sq_alpha::storage::backup::restore(
+            x_alpha::storage::backup::restore(
                 &path,
                 Path::new(&std::env::var("SQ_ALPHA_LANE_F_BACKUP").unwrap()),
                 now() + 1000,
@@ -2000,7 +2000,7 @@ fn chaos_kill_between_confirmed_article_copy_and_next_part_resumes_without_repla
 
 #[test]
 fn chaos_kill_inside_restore_staging_commit_preserves_original_live_state_and_snapshot() {
-    use sq_alpha::storage::backup;
+    use x_alpha::storage::backup;
     let dir = temporary();
     let path = dir.path().join("state");
     let (mut s, _) = generated(&path);
@@ -2060,7 +2060,7 @@ fn chaos_kill_inside_restore_staging_commit_preserves_original_live_state_and_sn
 }
 
 fn version_two_store(path: &Path) {
-    use sq_alpha::storage::migrations;
+    use x_alpha::storage::migrations;
     sqlite::private_directory(path).unwrap();
     let db = path.join(sqlite::DATABASE);
     let file = std::fs::OpenOptions::new()
@@ -2098,7 +2098,7 @@ fn version_two_store(path: &Path) {
 }
 #[test]
 fn chaos_kill_inside_migration_three_commit_rolls_back_rebuilt_schema_and_restarts_cleanly() {
-    use sq_alpha::storage::{backup, migrations};
+    use x_alpha::storage::{backup, migrations};
     let dir = temporary();
     let path = dir.path().join("state");
     version_two_store(&path);

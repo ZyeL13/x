@@ -1,5 +1,10 @@
 use serde_json::json;
-use sq_alpha::{
+use std::{
+    process::{Command as Process, Output},
+    sync::Arc,
+    time::Duration,
+};
+use x_alpha::{
     domain::{
         draft::{AutomatedState, CurrentnessStage, ReviewChecklist, ValidationContext},
         ids::content_hash,
@@ -19,14 +24,9 @@ use sq_alpha::{
         deliver::SendEvent,
     },
 };
-use std::{
-    process::{Command as Process, Output},
-    sync::Arc,
-    time::Duration,
-};
 
 fn invoke(project: &std::path::Path, args: &[&str]) -> Output {
-    Process::new(env!("CARGO_BIN_EXE_sq-alpha"))
+    Process::new(env!("CARGO_BIN_EXE_x-alpha"))
         .arg("--project-dir")
         .arg(project)
         .args(["--env-file", "absent.fixture"])
@@ -90,18 +90,18 @@ fn fixture(project: &std::path::Path) -> String {
         emoji: None,
     };
     let copy = render::render(&plan, &brief).unwrap();
-    let context =
-        ValidationContext {
-            now,
-            stage: CurrentnessStage::Generation,
-            active_opportunity_version:
-                if let sq_alpha::domain::evidence::EvidenceData::Opportunity(o) = evidence.data() {
-                    Some(o.version_hash().into())
-                } else {
-                    None
-                },
-            delivered: Vec::new(),
-        };
+    let context = ValidationContext {
+        now,
+        stage: CurrentnessStage::Generation,
+        active_opportunity_version: if let x_alpha::domain::evidence::EvidenceData::Opportunity(o) =
+            evidence.data()
+        {
+            Some(o.version_hash().into())
+        } else {
+            None
+        },
+        delivered: Vec::new(),
+    };
     let report = ShortPostValidator::validate(&plan, &copy, &brief, &context);
     assert!(report.passed);
     let attempt = store
@@ -328,7 +328,7 @@ fn review_edit_regenerate_resend_retry_and_editable_export_use_cli_inbox() {
     drop(store);
     succeeds(path, &["retry", "2"]);
     succeeds(path, &["run", "--once"]);
-    let c = rusqlite::Connection::open(path.join("state/sq-alpha.sqlite3")).unwrap();
+    let c = rusqlite::Connection::open(path.join("state/x-alpha.sqlite3")).unwrap();
     assert_eq!(
         c.query_row(
             "SELECT count(*) FROM jobs WHERE parent_job IS NOT NULL",

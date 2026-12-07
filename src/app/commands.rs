@@ -12,7 +12,7 @@ use std::{fs, io::Write, path::PathBuf};
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "sq-alpha",
+    name = "x-alpha",
     version,
     about = "Prepare editorial drafts for private human review"
 )]
@@ -726,7 +726,7 @@ fn print_metrics(directory: &std::path::Path) -> Result<(), AppError> {
             println!("{name}{{{labels}}} {value}");
         }
     }
-    for (name,query) in [("sq_alpha_pending_jobs","SELECT count(*) FROM jobs WHERE stage IN('queued','retry_wait','evidence_ready','candidate_saved','repair_queued')"),("sq_alpha_blocked_jobs","SELECT count(*) FROM jobs WHERE stage='blocked'"),("sq_alpha_undecided_drafts","SELECT count(*) FROM drafts WHERE lifecycle IN('awaiting_delivery','awaiting_review','ready','delivery_uncertain')"),("sq_alpha_uncertain_parts","SELECT count(*) FROM outbox_parts WHERE state='uncertain'"),("sq_alpha_pending_commands","SELECT count(*) FROM command_inbox WHERE status='pending'")] {let value:i64=c.query_row(query,[],|r|r.get(0)).map_err(StoreError::from)?;println!("{name} {value}");}
+    for (name,query) in [("x_alpha_pending_jobs","SELECT count(*) FROM jobs WHERE stage IN('queued','retry_wait','evidence_ready','candidate_saved','repair_queued')"),("x_alpha_blocked_jobs","SELECT count(*) FROM jobs WHERE stage='blocked'"),("x_alpha_undecided_drafts","SELECT count(*) FROM drafts WHERE lifecycle IN('awaiting_delivery','awaiting_review','ready','delivery_uncertain')"),("x_alpha_uncertain_parts","SELECT count(*) FROM outbox_parts WHERE state='uncertain'"),("x_alpha_pending_commands","SELECT count(*) FROM command_inbox WHERE status='pending'")] {let value:i64=c.query_row(query,[],|r|r.get(0)).map_err(StoreError::from)?;println!("{name} {value}");}
     Ok(())
 }
 

@@ -1,8 +1,8 @@
-# AGENT_RULES.md — SQ-Alpha 2.0 agent working rules
+# AGENT_RULES.md — x-alpha agent working rules
 
 > **DRAFT — pending zyel's review.** This document is a draft. Nothing in it is approved until zyel says so.
 
-These rules bind every agent working on the SQ-Alpha 2.0 repository (`/home/hatch/workspace/x`). They are working rules, not design decisions — design decisions live in `docs/ARCHITECTURE.md` and the implementation contract lives in `docs/SPEC.md`.
+These rules bind every agent working on the x-alpha repository (`/home/hatch/workspace/x`). They are working rules, not design decisions — design decisions live in `docs/ARCHITECTURE.md` and the implementation contract lives in `docs/SPEC.md`.
 
 ## 1. Scope: what an agent may touch
 

@@ -13,7 +13,16 @@
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Serialize;
 use serde_json::{json, Value};
-use sq_alpha::{
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    env, fs,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+use x_alpha::{
     clock::{Clock, SystemClock},
     config::{SecretString, Settings},
     domain::{
@@ -39,15 +48,6 @@ use sq_alpha::{
         market::{MarketSource, Pair},
         opportunities::{self, ValidatedCatalog},
     },
-};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    env, fs,
-    io::{self, Read, Write},
-    path::{Path, PathBuf},
-    sync::Arc,
-    thread,
-    time::{Duration, Instant},
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -244,8 +244,8 @@ impl Format {
     }
     fn policy_hash(self) -> String {
         journal::policy_hash(match self {
-            Self::Short => sq_alpha::editorial::short::brief::SHORT_POLICY,
-            Self::Article => sq_alpha::editorial::article::brief::ARTICLE_POLICY,
+            Self::Short => x_alpha::editorial::short::brief::SHORT_POLICY,
+            Self::Article => x_alpha::editorial::article::brief::ARTICLE_POLICY,
         })
     }
 }
