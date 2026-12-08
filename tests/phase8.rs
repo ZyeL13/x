@@ -61,8 +61,12 @@ mod config {
     }
     impl TelegramSecrets {
         pub fn synthetic() -> Self {
+            // Absent on purpose: this fixture path must not exist, so
+            // `load_with` always takes the synthetic fallback below.
+            // Resolve it under the portable test tmp base instead of the
+            // old dev-VM-only `/home/hatch/workspace/x-build/tmp-b` path.
             let secrets = x_alpha::config::TelegramSecrets::load_with(
-                std::path::Path::new("/home/hatch/workspace/x-build/tmp-b/absent-phase8.fixture"),
+                &super::test_tmp_base().join("absent-phase8.fixture"),
                 |name| {
                     Some(if name == "TELEGRAM_CHAT_ID" {
                         super::CHAT.to_string().into()
@@ -115,10 +119,21 @@ fn settings() -> Settings {
     value
 }
 
+fn test_tmp_base() -> std::path::PathBuf {
+    let base = std::env::var("X_ALPHA_TEST_TMP")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
+    let dir = base.join("tmp-phase8");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        return dir;
+    }
+    std::env::temp_dir()
+}
+
 fn temporary_store() -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("phase8-")
-        .tempdir_in("/home/hatch/workspace/x-build/tmp-b")
+        .tempdir_in(test_tmp_base())
         .unwrap()
 }
 
@@ -1744,7 +1759,10 @@ fn found_reconciliation_child_checkpoint() {
         return;
     };
     let path = std::path::PathBuf::from(std::env::var("SQ_ALPHA_PHASE8_STATE").unwrap());
-    assert!(path.starts_with("/home/hatch/workspace/x-build/tmp-b"));
+    // The state dir must live inside this suite's temp area (never the
+    // real project state). Check against the portable base, not the old
+    // dev-VM-only `/home/hatch/workspace/x-build/tmp-b` path.
+    assert!(path.starts_with(test_tmp_base()));
     let clock = Arc::new(TestClock::new(fixtures::now()));
     let source = Server::new(vec![]);
     let mut driver = Driver::new(

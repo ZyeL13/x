@@ -47,7 +47,6 @@ mod editorial {
 #[path = "../src/sources/binance.rs"]
 mod loopback_binance;
 
-const TMP: &str = "/home/hatch/workspace/x-build/tmp-f";
 const PROPERTY_SEED: u64 = 0x5a17_fa11_2026_1207;
 const DESTINATION: &str = "synthetic-failure-sim-destination";
 
@@ -67,10 +66,31 @@ impl Seed {
 fn now() -> i64 {
     fixtures::now().timestamp_millis()
 }
+/// Base directory for temporary test state, portable across machines.
+///
+/// Resolution order:
+/// 1. `$X_ALPHA_TEST_TMP` when set (lane isolation / custom tmp dir).
+/// 2. `<CARGO_MANIFEST_DIR>/target/tmp-failure-sim` (created on demand;
+///    same filesystem as the build, gitignored via `/target/`).
+/// 3. `std::env::temp_dir()` when neither of the above can be created.
+///
+/// The old hardcoded `/home/hatch/workspace/x-build/tmp-f` path only
+/// existed on the dev VM, so every `failure_sim` test panicked with
+/// NotFound on any other machine (VPS: 37 failures, one root cause).
+fn test_tmp_base() -> std::path::PathBuf {
+    let base = std::env::var("X_ALPHA_TEST_TMP")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
+    let dir = base.join("tmp-failure-sim");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        return dir;
+    }
+    std::env::temp_dir()
+}
 fn temporary() -> tempfile::TempDir {
     tempfile::Builder::new()
         .prefix("failure-sim-")
-        .tempdir_in(TMP)
+        .tempdir_in(test_tmp_base())
         .unwrap()
 }
 fn scalar(s: &Store, sql: &str) -> i64 {

@@ -196,13 +196,19 @@ not a test-environment quirk. `Store::open` also takes the verified
 pre-migration backup and applies migrations under the lock, so a
 fresh temp store exercises the same upgrade path as production.
 
-Note the hardcoded scratch paths: `tests/phase8.rs` references
-`/home/hatch/workspace/x-build/tmp-b/` for a fixture path and
-`tests/failure_sim.rs` sets `TMP` to
-`/home/hatch/workspace/x-build/tmp-f`. These are lane-isolated
-scratch directories, not production paths. Do not point two
-concurrent runs at the same scratch directory, and do not "clean
-them up" while another lane's tests are running.
+Temp scratch dirs are resolved portably by each suite:
+`tests/failure_sim.rs` and `tests/phase8.rs` share the same
+`test_tmp_base()` pattern — `$X_ALPHA_TEST_TMP` when set (per-lane
+isolation), else `<repo>/target/tmp-failure-sim` /
+`tmp-phase8` (created on demand, gitignored via `/target/`), else
+the OS temp dir. The old hardcoded
+`/home/hatch/workspace/x-build/tmp-f` and `tmp-b` paths only
+existed on the dev VM; on any other machine every `failure_sim`
+test panicked with NotFound (VPS: 37 failures, one root cause).
+Do not point two concurrent runs at the same scratch directory
+(set `$X_ALPHA_TEST_TMP` per lane when running lanes in
+parallel), and do not "clean them up" while another lane's tests
+are running.
 
 ### 3.2 How the kill tests work
 
