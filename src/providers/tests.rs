@@ -187,3 +187,34 @@ fn private_payloads_and_requests_have_redacted_debug_output() {
         assert!(!displays.contains(sentinel));
     }
 }
+
+#[test]
+fn free_proof_gates_generation_readiness() {
+    // Fully qualified: this file is also included into integration-test
+    // targets where the parent module's imports differ.
+    use rust_decimal::Decimal;
+    let mut q = QuotaStatus::unknown();
+    q.fresh = true;
+    q.support = Support::Supported;
+    q.free_eligibility = FreeEligibility::Eligible;
+    q.requests_per_minute = Some(10);
+    q.concurrent_requests = Some(2);
+    q.max_output_tokens = Some(4096);
+    q.daily_cost_usd = Some(Decimal::ONE);
+    q.cost_used_today_usd = Some(Decimal::ZERO);
+
+    // Free-plan proof with no reported balance is ready.
+    q.free_proof = FreeProof::FreePlanWithoutCredits;
+    assert!(q.generation_ready());
+    // No proof blocks, even with eligibility claimed.
+    q.free_proof = FreeProof::Unproven;
+    assert!(!q.generation_ready());
+    // A reported positive balance blocks even with a proof present.
+    q.free_proof = FreeProof::FreePlanWithoutCredits;
+    q.credit_balance = Some(Decimal::new(1, 2));
+    assert!(!q.generation_ready());
+    // Reported zero balance with its own proof is ready.
+    q.credit_balance = Some(Decimal::ZERO);
+    q.free_proof = FreeProof::ZeroCreditBalance;
+    assert!(q.generation_ready());
+}

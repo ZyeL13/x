@@ -13,6 +13,9 @@ const GOOD: &[u8] = include_bytes!("../../../tests/fixtures/coarena/good.json");
 const MODELS: &[u8] = include_bytes!("../../../tests/fixtures/coarena/models.json");
 const KEY: &[u8] = include_bytes!("../../../tests/fixtures/coarena/key.json");
 const LIMITS: &[u8] = include_bytes!("../../../tests/fixtures/coarena/limits.json");
+// Sanitized captures of the provider's actual native schema.
+const NATIVE_KEY: &[u8] = include_bytes!("../../../tests/fixtures/coarena/native-key.json");
+const NATIVE_LIMITS: &[u8] = include_bytes!("../../../tests/fixtures/coarena/native-limits.json");
 
 struct Script {
     replies: VecDeque<Result<HttpReply, TransportFailure>>,
@@ -353,7 +356,7 @@ fn known_daily_exhaustion_and_stale_metadata_prevent_dispatch() {
             .unwrap();
         let usage = key.usage_today.as_mut().unwrap();
         if exhaust_cost {
-            usage.cost_usd = Some("0.50".to_owned());
+            usage.cost_usd = Some(MoneyWire::Text("0.50".to_owned()));
         } else {
             usage.requests = Some(80);
         }
@@ -494,6 +497,7 @@ fn metadata_cache_and_spacing_use_monotonic_time() {
     assert_eq!(quota.daily_requests, Some(80));
     assert_eq!(quota.daily_cost_usd, Some(Decimal::new(50, 2)));
     assert_eq!(quota.credit_balance, Some(Decimal::ZERO));
+    assert_eq!(quota.free_proof, FreeProof::ZeroCreditBalance);
     h.clock.shift_utc(TimeDelta::days(-2));
     assert!(h.adapter.quota_status().unwrap().generation_ready());
     h.adapter.capabilities(MODEL).unwrap();
@@ -756,4 +760,298 @@ fn debug_errors_and_diagnostics_redact_secret_and_content_sentinels() {
     assert!(!displays.contains("api.telegram.org"));
     assert!(error.diagnostic.as_bytes().len() <= DIAGNOSTIC_MAX_BYTES);
     assert!(error.provider_request_id.is_none());
+}
+
+fn native_primed(extra: Vec<Result<HttpReply, TransportFailure>>) -> Harness {
+    let mut responses = vec![
+        Ok(reply(MODELS)),
+        Ok(reply(NATIVE_KEY)),
+        Ok(reply(NATIVE_LIMITS)),
+    ];
+    responses.extend(extra);
+    let mut h = harness(responses);
+    assert_eq!(h.adapter.capabilities(MODEL).unwrap().available, Some(true));
+    h.clock.advance(METADATA_SPACING);
+    assert!(!h.adapter.quota_status().unwrap().generation_ready());
+    h.clock.advance(METADATA_SPACING);
+    assert!(h.adapter.quota_status().unwrap().generation_ready());
+    h
+}
+fn native_quota(key_body: &[u8], limits_body: &[u8]) -> Harness {
+    let mut h = harness(vec![
+        Ok(reply(MODELS)),
+        Ok(reply(key_body)),
+        Ok(reply(limits_body)),
+    ]);
+    h.adapter.capabilities(MODEL).unwrap();
+    h.clock.advance(METADATA_SPACING);
+    h.adapter.quota_status().unwrap();
+    h.clock.advance(METADATA_SPACING);
+    h.adapter.quota_status().unwrap();
+    h
+}
+fn mutated(fixture: &[u8], pointer: &str, replacement: Value) -> Vec<u8> {
+    let mut value: Value = serde_json::from_slice(fixture).unwrap();
+    *value.pointer_mut(pointer).unwrap() = replacement;
+    serde_json::to_vec(&value).unwrap()
+}
+fn inserted(fixture: &[u8], field: &str, value: Value) -> Vec<u8> {
+    let mut body: Value = serde_json::from_slice(fixture).unwrap();
+    body["data"][field] = value;
+    serde_json::to_vec(&body).unwrap()
+}
+fn routes(h: &Harness) -> Vec<&'static str> {
+    h.requests.lock().unwrap().iter().map(|r| r.route).collect()
+}
+
+#[test]
+fn native_payloads_pass_readiness_with_free_plan_proof() {
+    let h = native_primed(Vec::new());
+    let quota = h.adapter.quota_snapshot();
+    assert!(quota.generation_ready());
+    assert_eq!(quota.free_eligibility, FreeEligibility::Eligible);
+    assert_eq!(quota.free_proof, FreeProof::FreePlanWithoutCredits);
+    // The native API reports no balance; none is synthesized.
+    assert_eq!(quota.credit_balance, None);
+    assert_eq!(quota.requests_per_minute, Some(10));
+    assert_eq!(quota.concurrent_requests, Some(2));
+    assert_eq!(quota.daily_requests, None);
+    assert_eq!(quota.daily_cost_usd, Some(Decimal::ONE));
+    assert_eq!(quota.requests_used_today, Some(0));
+    assert_eq!(quota.cost_used_today_usd, Some(Decimal::ZERO));
+    // Account ceiling is null; the fresh model ceiling is the output proof.
+    assert_eq!(quota.max_output_tokens, Some(16384));
+    assert_eq!(
+        quota.reset_at,
+        DateTime::from_timestamp_millis(1796860800000)
+    );
+    // One GET per invocation, /key before /limits.
+    assert_eq!(routes(&h), ["/models", "/key", "/limits"]);
+}
+
+#[test]
+fn native_quota_allows_completion_dispatch() {
+    let mut h = native_primed(vec![Ok(reply(GOOD))]);
+    let r = request(&h);
+    let response = h.adapter.complete(&r).unwrap();
+    assert_eq!(response.effective_output_tokens, 4096);
+    let calls = h.requests.lock().unwrap();
+    assert_eq!(calls.len(), 4);
+    assert_eq!(calls.last().unwrap().route, "/chat/completions");
+}
+
+#[test]
+fn native_denial_signals_make_the_account_ineligible() {
+    let cases: Vec<(Vec<u8>, Vec<u8>)> = vec![
+        (
+            NATIVE_KEY.to_vec(),
+            mutated(NATIVE_LIMITS, "/data/plan", json!("pro")),
+        ),
+        (
+            NATIVE_KEY.to_vec(),
+            mutated(NATIVE_LIMITS, "/data/free", json!(false)),
+        ),
+        (
+            NATIVE_KEY.to_vec(),
+            mutated(NATIVE_LIMITS, "/data/credits", json!(5)),
+        ),
+        (
+            mutated(NATIVE_KEY, "/data/credits", json!("5")),
+            NATIVE_LIMITS.to_vec(),
+        ),
+        (
+            mutated(NATIVE_KEY, "/data/switches/api", json!("off")),
+            NATIVE_LIMITS.to_vec(),
+        ),
+        (
+            mutated(
+                NATIVE_KEY,
+                "/data/switches/models_off",
+                json!(["gpt-6-luna"]),
+            ),
+            NATIVE_LIMITS.to_vec(),
+        ),
+        (
+            mutated(NATIVE_KEY, "/data/is_free_tier", json!(false)),
+            NATIVE_LIMITS.to_vec(),
+        ),
+    ];
+    for (key_body, limits_body) in cases {
+        let mut h = native_quota(&key_body, &limits_body);
+        let quota = h.adapter.quota_snapshot();
+        assert_eq!(quota.free_eligibility, FreeEligibility::Ineligible);
+        assert_eq!(quota.free_proof, FreeProof::Unproven);
+        assert!(!quota.generation_ready());
+        let r = request(&h);
+        assert_eq!(
+            h.adapter.complete(&r).unwrap_err().code,
+            ProviderCode::FreeTierIneligible
+        );
+        assert_eq!(h.requests.lock().unwrap().len(), 3);
+    }
+}
+
+#[test]
+fn native_invalid_payloads_stay_blocked() {
+    let cases: Vec<(Vec<u8>, Vec<u8>)> = vec![
+        (
+            NATIVE_KEY.to_vec(),
+            mutated(NATIVE_LIMITS, "/data/usd_per_day", json!(0)),
+        ),
+        (
+            NATIVE_KEY.to_vec(),
+            mutated(NATIVE_LIMITS, "/data/usd_per_day", json!(-1)),
+        ),
+        (
+            NATIVE_KEY.to_vec(),
+            mutated(NATIVE_LIMITS, "/data/requests_per_minute_key", json!(0)),
+        ),
+        (
+            NATIVE_KEY.to_vec(),
+            mutated(NATIVE_LIMITS, "/data/concurrency", json!(0)),
+        ),
+        (
+            NATIVE_KEY.to_vec(),
+            mutated(NATIVE_LIMITS, "/data/today/used_usd", json!("unlimited")),
+        ),
+        (
+            mutated(NATIVE_KEY, "/data/usage_today/cost_usd", json!(-0.5)),
+            NATIVE_LIMITS.to_vec(),
+        ),
+        (
+            mutated(NATIVE_KEY, "/data/usage_today/resets_at", json!("tomorrow")),
+            NATIVE_LIMITS.to_vec(),
+        ),
+        (
+            mutated(NATIVE_KEY, "/data/limits/max_output_tokens", json!(0)),
+            NATIVE_LIMITS.to_vec(),
+        ),
+    ];
+    for (key_body, limits_body) in cases {
+        let h = native_quota(&key_body, &limits_body);
+        let quota = h.adapter.quota_snapshot();
+        assert!(!quota.generation_ready());
+        assert_ne!(quota.free_eligibility, FreeEligibility::Eligible);
+    }
+}
+
+#[test]
+fn contradictory_aliases_merge_conservatively() {
+    let limits = inserted(NATIVE_LIMITS, "requests_per_minute", json!(3));
+    let h = native_quota(NATIVE_KEY, &limits);
+    assert_eq!(h.adapter.quota_snapshot().requests_per_minute, Some(3));
+
+    let limits = inserted(NATIVE_LIMITS, "daily_cost_usd", json!("0.25"));
+    let h = native_quota(NATIVE_KEY, &limits);
+    assert_eq!(
+        h.adapter.quota_snapshot().daily_cost_usd,
+        Some(Decimal::new(25, 2))
+    );
+
+    let limits = mutated(NATIVE_LIMITS, "/data/requests_per_day", json!(50));
+    let limits = inserted(&limits, "daily_requests", json!(40));
+    let h = native_quota(NATIVE_KEY, &limits);
+    let quota = h.adapter.quota_snapshot();
+    assert_eq!(quota.daily_requests, Some(40));
+    assert!(quota.generation_ready());
+}
+
+#[test]
+fn held_funds_count_against_the_daily_budget() {
+    let mut limits: Value = serde_json::from_slice(NATIVE_LIMITS).unwrap();
+    limits["data"]["today"]["used_usd"] = json!(0.6);
+    limits["data"]["today"]["held_usd"] = json!(0.5);
+    let mut h = native_quota(NATIVE_KEY, &serde_json::to_vec(&limits).unwrap());
+    let quota = h.adapter.quota_snapshot();
+    assert_eq!(quota.cost_used_today_usd, Some(Decimal::new(11, 1)));
+    assert!(quota.generation_ready());
+    let r = request(&h);
+    let error = h.adapter.complete(&r).unwrap_err();
+    assert_eq!(error.code, ProviderCode::DailyQuota);
+    assert_eq!(error.certainty, DeliveryCertainty::NotDispatched);
+    assert_eq!(h.requests.lock().unwrap().len(), 3);
+
+    let mut limits: Value = serde_json::from_slice(NATIVE_LIMITS).unwrap();
+    limits["data"]["today"]["used_usd"] = json!(0.6);
+    limits["data"]["today"]["held_usd"] = json!(0.3);
+    let mut h = harness(vec![
+        Ok(reply(MODELS)),
+        Ok(reply(NATIVE_KEY)),
+        Ok(reply(&serde_json::to_vec(&limits).unwrap())),
+        Ok(reply(GOOD)),
+    ]);
+    h.adapter.capabilities(MODEL).unwrap();
+    h.clock.advance(METADATA_SPACING);
+    h.adapter.quota_status().unwrap();
+    h.clock.advance(METADATA_SPACING);
+    assert!(h.adapter.quota_status().unwrap().generation_ready());
+    let r = request(&h);
+    assert!(h.adapter.complete(&r).is_ok());
+    assert_eq!(h.requests.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn native_money_is_exact_and_never_rounded() {
+    let limits = mutated(NATIVE_LIMITS, "/data/usd_per_day", json!(0.1));
+    let h = native_quota(NATIVE_KEY, &limits);
+    assert_eq!(
+        h.adapter.quota_snapshot().daily_cost_usd,
+        Some(Decimal::new(1, 1))
+    );
+
+    let limits = mutated(NATIVE_LIMITS, "/data/usd_per_day", json!("0.10"));
+    let h = native_quota(NATIVE_KEY, &limits);
+    assert_eq!(
+        h.adapter.quota_snapshot().daily_cost_usd,
+        Some(Decimal::new(1, 1))
+    );
+
+    // Exponent form is rejected, never rounded into validity: money must be
+    // a plain exact decimal (the provider sends plain numbers/strings).
+    let limits = mutated(NATIVE_LIMITS, "/data/usd_per_day", json!(1e-7));
+    let h = native_quota(NATIVE_KEY, &limits);
+    assert!(!h.adapter.quota_snapshot().generation_ready());
+
+    // Beyond Decimal scale: invalid payload, never rounded into validity.
+    let limits = mutated(
+        NATIVE_LIMITS,
+        "/data/usd_per_day",
+        json!("0.00000000000000000000000000001"),
+    );
+    let h = native_quota(NATIVE_KEY, &limits);
+    assert!(!h.adapter.quota_snapshot().generation_ready());
+}
+
+#[test]
+fn cached_invalid_limits_recover_after_ttl() {
+    let invalid = mutated(NATIVE_LIMITS, "/data/usd_per_day", json!(0));
+    let mut h = harness(vec![
+        Ok(reply(MODELS)),
+        Ok(reply(NATIVE_KEY)),
+        Ok(reply(&invalid)),
+        Ok(reply(MODELS)),
+        Ok(reply(NATIVE_KEY)),
+        Ok(reply(NATIVE_LIMITS)),
+    ]);
+    h.adapter.capabilities(MODEL).unwrap();
+    h.clock.advance(METADATA_SPACING);
+    h.adapter.quota_status().unwrap();
+    h.clock.advance(METADATA_SPACING);
+    assert!(!h.adapter.quota_status().unwrap().generation_ready());
+    // Fresh-but-invalid cache: no corrective refetch is attempted.
+    assert!(!h.adapter.quota_status().unwrap().generation_ready());
+    assert_eq!(h.requests.lock().unwrap().len(), 3);
+    // After the 900s TTL every cache expires. Recovery mirrors the
+    // controller cycle: capabilities first, then two spaced quota reads,
+    // one GET each.
+    h.clock.advance(CACHE_TTL);
+    h.adapter.capabilities(MODEL).unwrap();
+    h.clock.advance(METADATA_SPACING);
+    assert!(!h.adapter.quota_status().unwrap().generation_ready());
+    h.clock.advance(METADATA_SPACING);
+    assert!(h.adapter.quota_status().unwrap().generation_ready());
+    assert_eq!(
+        routes(&h),
+        ["/models", "/key", "/limits", "/models", "/key", "/limits"]
+    );
 }

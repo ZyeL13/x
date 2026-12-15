@@ -327,6 +327,7 @@ impl ModelProvider for ReadyProvider {
         quota.support = Support::Supported;
         quota.free_eligibility = FreeEligibility::Eligible;
         quota.credit_balance = Some(rust_decimal::Decimal::ZERO);
+        quota.free_proof = FreeProof::ZeroCreditBalance;
         quota.requests_per_minute = Some(30);
         quota.concurrent_requests = Some(1);
         quota.daily_requests = Some(100);

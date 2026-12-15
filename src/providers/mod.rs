@@ -47,11 +47,37 @@ pub enum FreeEligibility {
     Unknown,
 }
 
+/// How free-only operation is proved. The two proofs are not interchangeable
+/// evidence and must stay distinguishable in stored quota snapshots:
+///
+/// - `ZeroCreditBalance`: the provider actually reported a balance of
+///   exactly zero.
+/// - `FreePlanWithoutCredits`: the provider reports no balance at all (every
+///   balance field null/absent) while both metadata endpoints affirmatively
+///   report the free plan. This substitutes for a balance field the API does
+///   not expose; it is never represented as a synthesized zero balance. It
+///   holds only while fresh metadata keeps affirming the free plan with no
+///   reported credits — a later numeric balance or non-free plan flips
+///   eligibility to Ineligible, and a reported positive balance blocks
+///   readiness even if a proof is present.
+/// - `Unproven`: no acceptable proof; generation stays blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FreeProof {
+    ZeroCreditBalance,
+    FreePlanWithoutCredits,
+    #[default]
+    Unproven,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotaStatus {
     pub support: Support,
     pub free_eligibility: FreeEligibility,
+    /// Reported balance only; `None` means the provider reported none. A
+    /// missing balance is never synthesized as zero — see `FreeProof`.
     pub credit_balance: Option<Decimal>,
+    #[serde(default)]
+    pub free_proof: FreeProof,
     pub requests_per_minute: Option<u32>,
     pub concurrent_requests: Option<u32>,
     pub daily_requests: Option<u32>,
@@ -71,6 +97,7 @@ impl QuotaStatus {
             support: Support::Unknown,
             free_eligibility: FreeEligibility::Unknown,
             credit_balance: None,
+            free_proof: FreeProof::Unproven,
             requests_per_minute: None,
             concurrent_requests: None,
             daily_requests: None,
@@ -87,7 +114,10 @@ impl QuotaStatus {
         self.fresh
             && self.support == Support::Supported
             && self.free_eligibility == FreeEligibility::Eligible
-            && self.credit_balance == Some(Decimal::ZERO)
+            && self.free_proof != FreeProof::Unproven
+            && self
+                .credit_balance
+                .is_none_or(|balance| balance == Decimal::ZERO)
             && self.requests_per_minute.is_some_and(|n| n > 0)
             && self.concurrent_requests.is_some_and(|n| n > 0)
             && self.max_output_tokens.is_some_and(|n| n > 0)

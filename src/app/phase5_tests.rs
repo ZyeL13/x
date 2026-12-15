@@ -93,6 +93,7 @@ fn quota() -> QuotaStatus {
     q.support = Support::Supported;
     q.free_eligibility = FreeEligibility::Eligible;
     q.credit_balance = Some(rust_decimal::Decimal::ZERO);
+    q.free_proof = FreeProof::ZeroCreditBalance;
     q.requests_per_minute = Some(30);
     q.concurrent_requests = Some(1);
     q.daily_requests = Some(100);

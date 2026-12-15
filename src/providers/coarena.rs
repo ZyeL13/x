@@ -260,58 +260,98 @@ impl Coarena {
         let Some(key) = fresh_key.and_then(|c| c.value.as_ref()) else {
             return quota;
         };
-        quota.credit_balance = key.credit_balance.as_deref().and_then(parse_decimal);
-        quota.free_eligibility = match (key.is_free_tier, quota.credit_balance) {
-            (Some(false), _) => FreeEligibility::Ineligible,
-            (_, Some(balance)) if balance > Decimal::ZERO => FreeEligibility::Ineligible,
-            (Some(true), Some(balance)) if balance == Decimal::ZERO => FreeEligibility::Eligible,
-            _ => FreeEligibility::Unknown,
-        };
-        if key.switches.as_ref().is_some_and(|s| {
-            s.model_api_enabled == Some(false) || s.free_tier_enabled == Some(false)
-        }) {
+        let limits = fresh_limits.and_then(|c| c.value.as_ref());
+        // Reported balance only, largest wins; never synthesized. The native
+        // API reports no balance (`credits: null`), which the free-plan
+        // proof below handles explicitly instead of faking a zero.
+        quota.credit_balance = [
+            key.credit_balance.as_ref(),
+            key.credits.as_ref(),
+            limits.and_then(|l| l.credits.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(MoneyWire::decimal)
+        .max();
+        let switches_disabled = key.switches.as_ref().is_some_and(Switches::disabled);
+        let denied = key.is_free_tier == Some(false)
+            || limits.is_some_and(|l| l.free == Some(false))
+            || limits.is_some_and(|l| l.plan.as_deref().is_some_and(|plan| plan != "free"))
+            || quota
+                .credit_balance
+                .is_some_and(|balance| balance > Decimal::ZERO)
+            || switches_disabled;
+        if denied {
             quota.free_eligibility = FreeEligibility::Ineligible;
+        } else if key.is_free_tier == Some(true) && quota.credit_balance == Some(Decimal::ZERO) {
+            quota.free_eligibility = FreeEligibility::Eligible;
+            quota.free_proof = FreeProof::ZeroCreditBalance;
+        } else if key.is_free_tier == Some(true)
+            && quota.credit_balance.is_none()
+            && limits.is_some_and(|l| l.free == Some(true) && l.plan.as_deref() == Some("free"))
+        {
+            // Substitute proof for the balance field this API does not
+            // expose: both endpoints affirm the free plan and neither
+            // reports any credits. See FreeProof::FreePlanWithoutCredits.
+            quota.free_eligibility = FreeEligibility::Eligible;
+            quota.free_proof = FreeProof::FreePlanWithoutCredits;
         }
-        let Some(limits) = fresh_limits.and_then(|c| c.value.as_ref()) else {
+        let Some(limits) = limits else {
             return quota;
         };
         quota.fresh = true;
         quota.support = Support::Supported;
         let key_limits = key.limits.as_ref();
         quota.requests_per_minute = lower(
-            key_limits.and_then(|l| l.requests_per_minute),
-            limits.requests_per_minute,
+            key_limits.and_then(Limits::minute_rate),
+            limits.minute_rate(),
         );
         quota.concurrent_requests = lower(
-            key_limits.and_then(|l| l.max_concurrent_requests),
-            limits.max_concurrent_requests,
+            key_limits.and_then(Limits::concurrency_limit),
+            limits.concurrency_limit(),
         );
         quota.max_output_tokens = lower(
             key_limits.and_then(|l| l.max_output_tokens),
             limits.max_output_tokens,
-        );
+        )
+        .or_else(|| self.model_output_ceiling(now));
         quota.daily_requests = lower(
-            key_limits.and_then(|l| l.daily_requests),
-            limits.daily_requests,
+            key_limits.and_then(Limits::daily_request_limit),
+            limits.daily_request_limit(),
         );
         quota.daily_cost_usd = lower(
-            key_limits
-                .and_then(|l| l.daily_cost_usd.as_deref())
-                .and_then(parse_decimal),
-            limits.daily_cost_usd.as_deref().and_then(parse_decimal),
+            key_limits.and_then(Limits::daily_cost_limit),
+            limits.daily_cost_limit(),
         );
-        quota.requests_used_today = key.usage_today.as_ref().and_then(|u| u.requests);
-        quota.cost_used_today_usd = key
-            .usage_today
-            .as_ref()
-            .and_then(|u| u.cost_usd.as_deref())
-            .and_then(parse_decimal);
-        quota.reset_at = key
-            .reset_at
-            .as_deref()
-            .and_then(parse_utc)
-            .or_else(|| limits.reset_at.as_deref().and_then(parse_utc));
+        quota.requests_used_today = [
+            key.usage_today.as_ref().and_then(|u| u.requests),
+            limits.today.as_ref().and_then(|t| t.requests),
+        ]
+        .into_iter()
+        .flatten()
+        .max();
+        // Used plus held (reserved) spend, largest report wins.
+        quota.cost_used_today_usd = [
+            key.usage_today.as_ref().and_then(UsageToday::spent),
+            limits.today.as_ref().and_then(TodayUsage::spent),
+        ]
+        .into_iter()
+        .flatten()
+        .max();
+        quota.reset_at = key.reset().or_else(|| limits.reset());
         quota
+    }
+    /// The account reports no output ceiling (null/absent: model limits
+    /// apply), so the fresh selected-model ceiling is the output proof.
+    /// `complete()` independently requires fresh capability and caps the
+    /// request at the smallest of request, capability, and quota ceilings.
+    fn model_output_ceiling(&self, now: Duration) -> Option<u32> {
+        self.models
+            .as_ref()
+            .filter(|c| c.fresh(now))
+            .and_then(|c| c.value.iter().find(|m| m.model == MODEL))
+            .and_then(|m| m.max_output_tokens)
+            .filter(|n| *n > 0)
     }
     fn response_error(&self, response: &HttpReply) -> ProviderError {
         let (category, code) = classify_response(
@@ -619,50 +659,169 @@ fn parse_decimal(value: &str) -> Option<Decimal> {
 struct Envelope<T> {
     data: T,
 }
+/// Wire shape for `/limits` data and the nested `/key.limits` object. Both
+/// the legacy field names and the provider's native names are accepted;
+/// canonical accessors merge aliases conservatively (smallest present value
+/// wins). Fields the provider reports for other purposes (defaults,
+/// requestable maxima, next steps, refusal counters) are deliberately not
+/// declared, so they stay ignored and can never become operative quota.
 #[derive(Clone, Deserialize)]
 struct Limits {
+    // Legacy names.
     requests_per_minute: Option<u32>,
     max_concurrent_requests: Option<u32>,
     max_output_tokens: Option<u32>,
     daily_requests: Option<u32>,
-    daily_cost_usd: Option<String>,
+    daily_cost_usd: Option<MoneyWire>,
     reset_at: Option<String>,
+    // Native names.
+    requests_per_minute_key: Option<u32>,
+    requests_per_minute_account: Option<u32>,
+    requests_per_minute_model: Option<u32>,
+    concurrency: Option<u32>,
+    requests_per_day: Option<u32>,
+    usd_per_day: Option<MoneyWire>,
+    free: Option<bool>,
+    plan: Option<String>,
+    credits: Option<MoneyWire>,
+    // Declared for type strictness only: a wrong-typed value invalidates
+    // the payload (fail-closed on schema drift). Exhaustion is judged by
+    // the used+held budget guard, not by this flag.
+    #[allow(dead_code)]
+    can_ask: Option<bool>,
+    today: Option<TodayUsage>,
+}
+#[derive(Clone, Deserialize)]
+struct TodayUsage {
+    used_usd: Option<MoneyWire>,
+    held_usd: Option<MoneyWire>,
+    left_usd: Option<MoneyWire>,
+    requests: Option<u32>,
+    /// Epoch milliseconds.
+    resets_at: Option<i64>,
 }
 impl Limits {
+    fn minute_rate(&self) -> Option<u32> {
+        [
+            self.requests_per_minute,
+            self.requests_per_minute_key,
+            self.requests_per_minute_account,
+            self.requests_per_minute_model,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+    fn concurrency_limit(&self) -> Option<u32> {
+        lower(self.max_concurrent_requests, self.concurrency)
+    }
+    fn daily_request_limit(&self) -> Option<u32> {
+        lower(self.daily_requests, self.requests_per_day)
+    }
+    fn daily_cost_limit(&self) -> Option<Decimal> {
+        lower(
+            self.daily_cost_usd.as_ref().and_then(MoneyWire::decimal),
+            self.usd_per_day.as_ref().and_then(MoneyWire::decimal),
+        )
+    }
+    fn reset(&self) -> Option<DateTime<Utc>> {
+        self.reset_at.as_deref().and_then(parse_utc).or_else(|| {
+            self.today
+                .as_ref()
+                .and_then(|t| t.resets_at)
+                .and_then(epoch_ms)
+        })
+    }
     fn valid(&self) -> bool {
         [
             self.requests_per_minute,
             self.max_concurrent_requests,
             self.max_output_tokens,
             self.daily_requests,
+            self.requests_per_minute_key,
+            self.requests_per_minute_account,
+            self.requests_per_minute_model,
+            self.concurrency,
+            self.requests_per_day,
         ]
         .into_iter()
         .flatten()
         .all(|n| n > 0)
-            && self
-                .daily_cost_usd
-                .as_deref()
-                .is_none_or(|s| parse_decimal(s).is_some_and(|v| v > Decimal::ZERO))
+            && [&self.daily_cost_usd, &self.usd_per_day, &self.credits]
+                .into_iter()
+                .flatten()
+                .all(|m| m.decimal().is_some())
+            && self.daily_cost_limit().is_none_or(|v| v > Decimal::ZERO)
+            && self.today.as_ref().is_none_or(TodayUsage::valid)
             && self
                 .reset_at
                 .as_deref()
                 .is_none_or(|s| parse_utc(s).is_some())
-            && (self.requests_per_minute.is_some()
-                || self.max_concurrent_requests.is_some()
+            && (self.minute_rate().is_some()
+                || self.concurrency_limit().is_some()
                 || self.max_output_tokens.is_some()
-                || self.daily_requests.is_some()
-                || self.daily_cost_usd.is_some())
+                || self.daily_request_limit().is_some()
+                || self.daily_cost_limit().is_some())
+    }
+}
+impl TodayUsage {
+    fn valid(&self) -> bool {
+        [&self.used_usd, &self.held_usd, &self.left_usd]
+            .into_iter()
+            .flatten()
+            .all(|m| m.decimal().is_some())
+            && self.resets_at.is_none_or(|v| epoch_ms(v).is_some())
+    }
+    /// Used plus held (reserved) spend; a candidate exists when either
+    /// component is reported.
+    fn spent(&self) -> Option<Decimal> {
+        used_plus_held(self.used_usd.as_ref(), self.held_usd.as_ref())
     }
 }
 #[derive(Clone, Deserialize)]
 struct UsageToday {
     requests: Option<u32>,
-    cost_usd: Option<String>,
+    cost_usd: Option<MoneyWire>,
+    used_usd: Option<MoneyWire>,
+    held_usd: Option<MoneyWire>,
+    /// Epoch milliseconds.
+    resets_at: Option<i64>,
+}
+impl UsageToday {
+    fn valid(&self) -> bool {
+        [&self.cost_usd, &self.used_usd, &self.held_usd]
+            .into_iter()
+            .flatten()
+            .all(|m| m.decimal().is_some())
+            && self.resets_at.is_none_or(|v| epoch_ms(v).is_some())
+    }
+    fn spent(&self) -> Option<Decimal> {
+        [
+            self.cost_usd.as_ref().and_then(MoneyWire::decimal),
+            used_plus_held(self.used_usd.as_ref(), self.held_usd.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+    }
+}
+fn used_plus_held(used: Option<&MoneyWire>, held: Option<&MoneyWire>) -> Option<Decimal> {
+    match (
+        used.and_then(MoneyWire::decimal),
+        held.and_then(MoneyWire::decimal),
+    ) {
+        (None, None) => None,
+        (used, held) => Some(used.unwrap_or(Decimal::ZERO) + held.unwrap_or(Decimal::ZERO)),
+    }
+}
+fn epoch_ms(value: i64) -> Option<DateTime<Utc>> {
+    DateTime::from_timestamp_millis(value)
 }
 #[derive(Clone, Deserialize)]
 struct KeyData {
     is_free_tier: Option<bool>,
-    credit_balance: Option<String>,
+    credit_balance: Option<MoneyWire>,
+    credits: Option<MoneyWire>,
     limits: Option<Limits>,
     usage_today: Option<UsageToday>,
     reset_at: Option<String>,
@@ -672,22 +831,42 @@ struct KeyData {
 struct Switches {
     model_api_enabled: Option<bool>,
     free_tier_enabled: Option<bool>,
+    /// Native switch: "on" enables; anything else present disables.
+    api: Option<String>,
+    /// Native switch: models the account has switched off.
+    models_off: Option<Vec<String>>,
+}
+impl Switches {
+    fn disabled(&self) -> bool {
+        self.model_api_enabled == Some(false)
+            || self.free_tier_enabled == Some(false)
+            || self.api.as_deref().is_some_and(|api| api != "on")
+            || self
+                .models_off
+                .as_ref()
+                .is_some_and(|off| off.iter().any(|m| m == MODEL))
+    }
 }
 impl KeyData {
     fn valid(&self) -> bool {
-        self.credit_balance
-            .as_deref()
-            .is_none_or(|s| parse_decimal(s).is_some())
+        [&self.credit_balance, &self.credits]
+            .into_iter()
+            .flatten()
+            .all(|m| m.decimal().is_some())
             && self.limits.as_ref().is_none_or(Limits::valid)
-            && self
-                .usage_today
-                .as_ref()
-                .and_then(|u| u.cost_usd.as_deref())
-                .is_none_or(|s| parse_decimal(s).is_some())
+            && self.usage_today.as_ref().is_none_or(UsageToday::valid)
             && self
                 .reset_at
                 .as_deref()
                 .is_none_or(|s| parse_utc(s).is_some())
+    }
+    fn reset(&self) -> Option<DateTime<Utc>> {
+        self.reset_at.as_deref().and_then(parse_utc).or_else(|| {
+            self.usage_today
+                .as_ref()
+                .and_then(|u| u.resets_at)
+                .and_then(epoch_ms)
+        })
     }
 }
 #[derive(Deserialize)]
@@ -907,7 +1086,7 @@ struct UsageWire {
 struct ReasoningUsageWire {
     reasoning_tokens: Option<u64>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(untagged)]
 enum MoneyWire {
     Text(String),

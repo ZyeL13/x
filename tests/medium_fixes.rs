@@ -208,9 +208,9 @@ use x_alpha::{
     clock::{Clock, TestClock},
     config::{Settings, DEFAULT_SETTINGS},
     providers::{
-        CompletionRequest, CompletionResponse, DeliveryCertainty, FreeEligibility, ModelProvider,
-        ProviderCapabilities, ProviderCategory, ProviderCode, ProviderError, ProviderIdentity,
-        QuotaStatus, Support,
+        CompletionRequest, CompletionResponse, DeliveryCertainty, FreeEligibility, FreeProof,
+        ModelProvider, ProviderCapabilities, ProviderCategory, ProviderCode, ProviderError,
+        ProviderIdentity, QuotaStatus, Support,
     },
     sources::market::{MarketError, MarketReply, MarketSource, Pair},
 };
@@ -238,6 +238,7 @@ fn healthy_quota() -> QuotaStatus {
     q.support = Support::Supported;
     q.free_eligibility = FreeEligibility::Eligible;
     q.credit_balance = Some(Decimal::ZERO);
+    q.free_proof = FreeProof::ZeroCreditBalance;
     q.requests_per_minute = Some(30);
     q.concurrent_requests = Some(1);
     q.daily_requests = Some(100);
