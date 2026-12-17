@@ -646,6 +646,27 @@ impl Controller {
                 .transition(&job, "input_failed", "prompt_bound", now, now)?;
             return Ok(true);
         }
+        // Local daily token budget (providers without a metadata proof):
+        // refuse dispatch before reserving an attempt when the counted
+        // tokens plus this call's worst-case estimate would exceed the cap.
+        // The adapter enforces the same guard; this keeps the attempt
+        // unreserved so the job simply waits for the WIB day rollover.
+        if self.settings.provider.name == crate::config::ProviderName::Inferway {
+            let day_wib = crate::clock::wib_day(now).unwrap_or_default();
+            let counted = self
+                .store
+                .provider_tokens_today(self.settings.provider.name.as_str(), &day_wib)?;
+            let effective = request
+                .max_output_tokens
+                .min(self.settings.provider.max_output_tokens());
+            let estimate = crate::providers::inferway::estimate_tokens(
+                request.system_instruction.len() + request.user_evidence.len(),
+                effective,
+            );
+            if counted.saturating_add(estimate) > self.settings.provider.daily_token_cap() {
+                return Ok(false);
+            }
+        }
         match self.store.reserve_operation(
             Some(&job),
             Operation::ModelPost,
@@ -949,9 +970,13 @@ impl Controller {
             }
             Outcome::Model(received) => {
                 let job = self.store.job(event.job.ok_or(StoreError::Input)?)?;
-                let active =
-                    self.store
-                        .save_completion_result(&job, event.attempt, &received, now)?;
+                let active = self.store.save_completion_result(
+                    &job,
+                    event.attempt,
+                    &received,
+                    self.settings.provider.name.as_str(),
+                    now,
+                )?;
                 if active && matches!(received.as_ref(), ReceivedAttempt::Response(_)) {
                     self.store
                         .service_outcome(Operation::ModelPost, None, now)?;

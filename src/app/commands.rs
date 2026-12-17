@@ -605,17 +605,33 @@ fn run(paths: &ProjectPaths, once: bool) -> Result<(), AppError> {
         std::sync::Arc::new(crate::clock::SystemClock::default());
     let store = Store::open(&directory, clock.now_utc().timestamp_millis())?;
     let provider: Option<Box<dyn crate::providers::ModelProvider>> =
-        match crate::config::load_provider_key(&paths.dotenv) {
-            Ok(key) => Some(Box::new(
-                crate::providers::coarena::Coarena::new(&settings, key, clock.clone()).map_err(
-                    |_| {
-                        AppError::new(
-                            ErrorCode::NotReady,
-                            "Cannot construct the configured provider.",
-                        )
-                    },
-                )?,
-            )),
+        match crate::config::load_provider_key(&paths.dotenv, settings.provider.name) {
+            Ok(key) => Some(match settings.provider.name {
+                crate::config::ProviderName::Coarena => Box::new(
+                    crate::providers::coarena::Coarena::new(&settings, key, clock.clone())
+                        .map_err(|_| {
+                            AppError::new(
+                                ErrorCode::NotReady,
+                                "Cannot construct the configured provider.",
+                            )
+                        })?,
+                )
+                    as Box<dyn crate::providers::ModelProvider>,
+                crate::config::ProviderName::Inferway => {
+                    // Seed the adapter's local budget from the persisted
+                    // count so a restart cannot reset the day's exposure.
+                    let day_wib = crate::clock::wib_day(clock.now_utc().timestamp_millis())
+                        .unwrap_or_default();
+                    let counted =
+                        store.provider_tokens_today(settings.provider.name.as_str(), &day_wib)?;
+                    Box::new(crate::providers::inferway::Inferway::new(
+                        settings.clone(),
+                        key,
+                        clock.clone(),
+                        counted,
+                    )) as Box<dyn crate::providers::ModelProvider>
+                }
+            }),
             Err(_) => {
                 println!("Provider blocked: integration credentials are unavailable. Queued commands and saved candidates remain processable.");
                 None
@@ -768,8 +784,15 @@ fn initialize(paths: &ProjectPaths) -> Result<(), AppError> {
 
 fn doctor(paths: &ProjectPaths) -> Result<(), AppError> {
     let settings = Settings::load(&paths.settings)?;
-    println!("Settings: valid (schema 1, Coarena gpt-6-luna, fixed WIB).");
-    let secrets = Secrets::load(&paths.dotenv);
+    let provider_display = match settings.provider.name {
+        crate::config::ProviderName::Coarena => "Coarena",
+        crate::config::ProviderName::Inferway => "Inferway",
+    };
+    println!(
+        "Settings: valid (schema 1, {provider_display} {}, fixed WIB).",
+        settings.provider.model
+    );
+    let secrets = Secrets::load_for(settings.provider.name, &paths.dotenv);
     match &secrets {
         Ok(_) => println!("Integration credentials: configured; values redacted."),
         Err(error) => println!("Integration credentials: {}.", error.code),
@@ -810,8 +833,31 @@ fn doctor(paths: &ProjectPaths) -> Result<(), AppError> {
         provider_ready =
             serde_json::from_value::<super::controller::Metadata>(value["metadata"].clone())
                 .is_ok_and(|metadata| metadata.ready(chrono::Utc::now().timestamp_millis()));
+        if settings.provider.name == crate::config::ProviderName::Inferway {
+            // Inferway has no metadata endpoint that can prove free status;
+            // report the local budget state and the assumption plainly.
+            let day_wib =
+                crate::clock::wib_day(chrono::Utc::now().timestamp_millis()).unwrap_or_default();
+            use rusqlite::OptionalExtension;
+            let counted: Option<i64> = c
+                .query_row(
+                    "SELECT tokens FROM provider_token_usage WHERE day_wib=?1 AND provider='inferway'",
+                    [&day_wib],
+                    |r| r.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            println!(
+                "Inferway local token budget: {} counted today (WIB) of {} cap. The free allowance is console-observed, not API-provable; the local cap bounds worst-case exposure, and a provider-side project budget in the Inferway console is the enforceable backstop.",
+                counted.unwrap_or(0),
+                settings.provider.daily_token_cap()
+            );
+        }
     }
-    if provider_ready {
+    if provider_ready && settings.provider.name == crate::config::ProviderName::Inferway {
+        println!("Provider: stored model check passed and the local daily token budget has headroom. Free quota itself is not provider-verified.");
+    } else if provider_ready {
         println!("Provider: stored fresh model/free eligibility and quota checks passed.");
     } else {
         println!("Provider: live model/free eligibility and quota unverified. Generation: paused until live provider prerequisites pass.");

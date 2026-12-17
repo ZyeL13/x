@@ -1400,7 +1400,7 @@ mod medium_tests {
                 )
                 .unwrap();
             store
-                .save_completion_result(&store.job(job).unwrap(), attempt, &received, at)
+                .save_completion_result(&store.job(job).unwrap(), attempt, &received, "coarena", at)
                 .unwrap();
             let retained = store.received(attempt).unwrap();
             assert!(!String::from_utf8_lossy(retained.raw()).contains(sentinel));

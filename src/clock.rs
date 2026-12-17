@@ -57,6 +57,40 @@ impl Clock for TestClock {
     }
 }
 
+/// Fixed WIB (UTC+07:00) calendar helpers. V1 has no DST or zone database;
+/// settings validation pins the same offset and label.
+pub const WIB_OFFSET_MINUTES: i32 = 420;
+
+fn wib_offset() -> chrono::FixedOffset {
+    chrono::FixedOffset::east_opt(WIB_OFFSET_MINUTES * 60).expect("fixed WIB offset is valid")
+}
+
+/// WIB calendar day (`YYYY-MM-DD`) containing a persisted UTC instant.
+pub fn wib_day(now_ms: i64) -> Option<String> {
+    DateTime::from_timestamp_millis(now_ms).map(|at| {
+        at.with_timezone(&wib_offset())
+            .format("%Y-%m-%d")
+            .to_string()
+    })
+}
+
+/// Next WIB midnight strictly after `now`, as a UTC instant.
+pub fn next_wib_midnight(now: DateTime<Utc>) -> DateTime<Utc> {
+    let offset = wib_offset();
+    let local = now.with_timezone(&offset);
+    let next_day = local
+        .date_naive()
+        .succ_opt()
+        .expect("WIB calendar day has a successor");
+    next_day
+        .and_hms_opt(0, 0, 0)
+        .expect("midnight exists in a fixed offset")
+        .and_local_timezone(offset)
+        .single()
+        .expect("fixed offset has no ambiguous local times")
+        .with_timezone(&Utc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,5 +138,24 @@ mod tests {
         let after = Utc::now();
         assert!(injected.monotonic() >= first);
         assert!((before..=after).contains(&observed));
+    }
+    #[test]
+    fn wib_day_and_midnight_roll_over_at_1700_utc() {
+        // 16:59:59Z is 23:59:59 WIB the same calendar day; 17:00Z flips it.
+        let before: DateTime<Utc> = "2026-12-16T16:59:59Z".parse().unwrap();
+        let after: DateTime<Utc> = "2026-12-16T17:00:00Z".parse().unwrap();
+        assert_eq!(
+            wib_day(before.timestamp_millis()).as_deref(),
+            Some("2026-12-16")
+        );
+        assert_eq!(
+            wib_day(after.timestamp_millis()).as_deref(),
+            Some("2026-12-17")
+        );
+        assert_eq!(next_wib_midnight(before), after);
+        assert_eq!(
+            next_wib_midnight(after),
+            "2026-12-17T17:00:00Z".parse::<DateTime<Utc>>().unwrap()
+        );
     }
 }

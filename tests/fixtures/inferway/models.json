@@ -1,0 +1,1 @@
+{"data":[{"context_length":1048576,"id":"qwen/qwen4-35b-a3b-uncensored","max_output_tokens":131072,"object":"model","pricing":{"input":0.048,"output":0.288},"self_hosted":true},{"context_length":262144,"id":"inferway/qwen3.8-27b-uncensored","max_output_tokens":131072,"object":"model","pricing":{"input":0.02,"output":0.08},"self_hosted":true}],"object":"list"}

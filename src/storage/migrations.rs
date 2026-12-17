@@ -4,11 +4,12 @@ use rusqlite::{params, Connection};
 use super::sqlite::{random_hex, sql_error, StoreError};
 use crate::domain::ids::content_hash;
 
-pub const VERSION: i64 = 3;
+pub const VERSION: i64 = 4;
 pub const MIGRATIONS: &[(i64, &str)] = &[
     (1, include_str!("schema/001.sql")),
     (2, include_str!("schema/002.sql")),
     (3, include_str!("schema/003.sql")),
+    (4, include_str!("schema/004.sql")),
 ];
 
 pub fn verify(connection: &Connection) -> Result<i64, StoreError> {

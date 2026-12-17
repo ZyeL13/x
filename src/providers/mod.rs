@@ -6,6 +6,7 @@ use std::{fmt, time::Duration};
 use thiserror::Error;
 
 pub mod coarena;
+pub mod inferway;
 
 pub trait ModelProvider: Send {
     fn identity(&self) -> ProviderIdentity;
@@ -47,7 +48,7 @@ pub enum FreeEligibility {
     Unknown,
 }
 
-/// How free-only operation is proved. The two proofs are not interchangeable
+/// How free-only operation is proved. The proofs are not interchangeable
 /// evidence and must stay distinguishable in stored quota snapshots:
 ///
 /// - `ZeroCreditBalance`: the provider actually reported a balance of
@@ -60,11 +61,22 @@ pub enum FreeEligibility {
 ///   reported credits — a later numeric balance or non-free plan flips
 ///   eligibility to Ineligible, and a reported positive balance blocks
 ///   readiness even if a proof is present.
+/// - `LocalDailyTokenBudget`: the provider exposes no metadata endpoint that
+///   can prove free status or remaining allowance at all (Inferway: every
+///   key/limits/balance route 404s or requires console auth). The proof is
+///   local and explicitly weaker: a model pinned to the provider's published
+///   free tier, a locally counted daily token budget held far below the
+///   console-observed free allowance, and fail-closed pauses on any billing
+///   signal (402, free-quota exhaustion). It never claims provider-verified
+///   quota; the allowance is shared with other clients on the account, so
+///   the local cap bounds worst-case exposure rather than proving zero cost.
+///   A billing signal voids this proof (eligibility flips to Ineligible).
 /// - `Unproven`: no acceptable proof; generation stays blocked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum FreeProof {
     ZeroCreditBalance,
     FreePlanWithoutCredits,
+    LocalDailyTokenBudget,
     #[default]
     Unproven,
 }
@@ -84,6 +96,13 @@ pub struct QuotaStatus {
     pub requests_used_today: Option<u32>,
     pub daily_cost_usd: Option<Decimal>,
     pub cost_used_today_usd: Option<Decimal>,
+    /// Local daily token budget shape (see `FreeProof::LocalDailyTokenBudget`).
+    /// `None` for providers whose quota is provider-reported; older stored
+    /// snapshots deserialize with both fields absent.
+    #[serde(default)]
+    pub daily_token_budget: Option<u64>,
+    #[serde(default)]
+    pub tokens_used_today: Option<u64>,
     pub max_output_tokens: Option<u32>,
     #[serde(with = "chrono::serde::ts_milliseconds_option")]
     pub reset_at: Option<DateTime<Utc>>,
@@ -104,12 +123,19 @@ impl QuotaStatus {
             requests_used_today: None,
             daily_cost_usd: None,
             cost_used_today_usd: None,
+            daily_token_budget: None,
+            tokens_used_today: None,
             max_output_tokens: None,
             reset_at: None,
             fresh: false,
             next_refresh_at: None,
         }
     }
+    /// Readiness requires a daily bound in at least one shape: provider
+    /// daily requests, provider daily cost, or a local daily token budget.
+    /// Every advertised shape must carry its used counter; the token budget
+    /// additionally requires headroom, because it is the only guard against
+    /// billing when the provider cannot prove free status.
     pub fn generation_ready(&self) -> bool {
         self.fresh
             && self.support == Support::Supported
@@ -121,7 +147,9 @@ impl QuotaStatus {
             && self.requests_per_minute.is_some_and(|n| n > 0)
             && self.concurrent_requests.is_some_and(|n| n > 0)
             && self.max_output_tokens.is_some_and(|n| n > 0)
-            && (self.daily_requests.is_some() || self.daily_cost_usd.is_some())
+            && (self.daily_requests.is_some()
+                || self.daily_cost_usd.is_some()
+                || self.daily_token_budget.is_some())
             && self
                 .daily_requests
                 .is_none_or(|_| self.requests_used_today.is_some())
@@ -130,6 +158,9 @@ impl QuotaStatus {
                     && self
                         .cost_used_today_usd
                         .is_some_and(|used| used >= Decimal::ZERO)
+            })
+            && self.daily_token_budget.is_none_or(|budget| {
+                budget > 0 && self.tokens_used_today.is_some_and(|used| used < budget)
             })
     }
 }

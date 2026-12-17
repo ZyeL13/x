@@ -3,7 +3,9 @@
   "provider": {
     "name": "coarena",
     "model": "gpt-6-luna",
-    "metadata_cache_seconds": 900
+    "metadata_cache_seconds": 900,
+    "daily_token_cap": 100000,
+    "max_output_tokens": 4000
   },
   "market": { "symbols": ["BTCUSDT", "ETHUSDT", "SOLUSDT"] },
   "timezone": { "offset_minutes": 420, "label": "WIB" },

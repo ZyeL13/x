@@ -278,11 +278,28 @@ impl Store {
     pub fn read(&self) -> &Connection {
         &self.connection
     }
+    /// Locally counted provider tokens for one WIB day. This is the
+    /// enforcement record for providers without a metadata proof; it counts
+    /// reported usage, plus a worst-case estimate for dispatched attempts
+    /// whose outcome carried no usage (see `save_completion_result`).
+    pub fn provider_tokens_today(&self, provider: &str, day_wib: &str) -> Result<u64, StoreError> {
+        use rusqlite::OptionalExtension;
+        let tokens: Option<i64> = self
+            .connection
+            .query_row(
+                "SELECT tokens FROM provider_token_usage WHERE day_wib=?1 AND provider=?2",
+                params![day_wib, provider],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(tokens.unwrap_or(0).max(0) as u64)
+    }
     pub(crate) fn save_completion_result(
         &mut self,
         job: &super::repository::Job,
         attempt: i64,
         received: &crate::editorial::journal::ReceivedAttempt,
+        provider: &str,
         now: i64,
     ) -> Result<bool, StoreError> {
         use crate::{
@@ -321,6 +338,7 @@ impl Store {
             ReceivedAttempt::Error(error) => error.certainty,
             ReceivedAttempt::Response(_) => DeliveryCertainty::ResponseReceived,
         };
+        let day_wib = crate::clock::wib_day(now).unwrap_or_default();
         self.write(now, "candidate_saved", Some(job.id), json!({"attempt":attempt,"raw_hash":crate::domain::ids::content_hash(received.raw())}), |tx| {
             let expected: i64 = tx.query_row("SELECT expected_version FROM attempts WHERE id=?1 AND job_id=?2", params![attempt, job.id], |r| r.get(0))?;
             let current: i64 = tx.query_row("SELECT state_version FROM jobs WHERE id=?1", [job.id], |r| r.get(0))?;
@@ -343,6 +361,55 @@ impl Store {
                         if response.elapsed.as_millis() <= bound { counter(tx,"x_alpha_provider_duration_milliseconds_bucket",&format!("le=\"{bound}\""),1)?; }
                     }
                     counter(tx,"x_alpha_provider_duration_milliseconds_bucket","le=\"+Inf\"",1)?;
+                }
+                // Daily token accounting for the local budget guard. Reported
+                // usage wins; a dispatched attempt without usage counts a
+                // worst-case estimate from its persisted request only when
+                // consumption is genuinely unknown (outcome unknown, or a
+                // 2xx body without usage). Known refusals charge nothing and
+                // count zero, so an outage cannot exhaust the local budget.
+                let counted_tokens = response.and_then(|r| {
+                    let parts = r
+                        .usage
+                        .input_tokens
+                        .unwrap_or(0)
+                        .saturating_add(r.usage.output_tokens.unwrap_or(0));
+                    let total = r.usage.total_tokens.unwrap_or(0);
+                    (parts > 0 || total > 0).then(|| parts.max(total))
+                });
+                let estimate_unknown = match received {
+                    ReceivedAttempt::Response(_) => true,
+                    ReceivedAttempt::Error(error) => {
+                        error.certainty == DeliveryCertainty::OutcomeUnknown
+                            || error
+                                .http_status
+                                .is_some_and(|status| (200..300).contains(&status))
+                    }
+                };
+                let counted_tokens = match counted_tokens {
+                    Some(tokens) => Some(tokens),
+                    None if estimate_unknown => {
+                        let request_json: String = tx.query_row(
+                            "SELECT request_json FROM attempts WHERE id=?1",
+                            params![attempt],
+                            |r| r.get(0),
+                        )?;
+                        let value: Value = serde_json::from_str(&request_json)?;
+                        let request: Option<crate::providers::CompletionRequest> =
+                            serde_json::from_value(value["request"].clone()).ok();
+                        Some(request.map_or(0, |request| {
+                            (request.system_instruction.len()
+                                + request.user_evidence.len()) as u64
+                                + u64::from(request.max_output_tokens)
+                        }))
+                    }
+                    None => None,
+                };
+                if let Some(tokens) = counted_tokens.filter(|tokens| *tokens > 0) {
+                    tx.execute(
+                        "INSERT INTO provider_token_usage(day_wib,provider,tokens) VALUES(?1,?2,?3) ON CONFLICT(day_wib,provider) DO UPDATE SET tokens=tokens+excluded.tokens",
+                        params![day_wib, provider, tokens.min(i64::MAX as u64) as i64],
+                    )?;
                 }
             }
             let active = updated && current == expected && job.version == expected && job.expires > now && job.stage == "generating";
@@ -470,7 +537,13 @@ pub(crate) mod medium_tests {
                 DeliveryCertainty::NotDispatched,
             );
             assert!(store
-                .save_completion_result(&current, attempt, &ReceivedAttempt::Error(error), at)
+                .save_completion_result(
+                    &current,
+                    attempt,
+                    &ReceivedAttempt::Error(error),
+                    "coarena",
+                    at
+                )
                 .unwrap());
             assert_eq!(store.job(job).unwrap().attempts, 0);
         }
@@ -538,7 +611,8 @@ pub(crate) mod medium_tests {
                     &current,
                     attempt,
                     &ReceivedAttempt::Error(error.clone()),
-                    at
+                    "coarena",
+                    at,
                 )
                 .unwrap());
             assert_eq!(store.job(job).unwrap().candidates, 0);
@@ -561,5 +635,143 @@ pub(crate) mod medium_tests {
             )
             .is_ok());
         assert_eq!(store.job(job).unwrap().attempts, 3);
+    }
+
+    #[test]
+    fn provider_token_usage_counts_reported_estimated_and_refused_attempts() {
+        let root = tempfile::tempdir().unwrap();
+        // 2026-12-16T03:00:00Z is 10:00 WIB the same day.
+        let now = 1_797_390_000_000;
+        let day = crate::clock::wib_day(now).unwrap();
+        assert_eq!(day, "2026-12-16");
+        let mut store = Store::open(&root.path().join("state"), now).unwrap();
+        let job = store
+            .write(now, "test_job", None, json!({}), |tx| {
+                super::super::repository::admit(tx, now, "short", "market", None, None, None)
+            })
+            .unwrap();
+        let response = |usage: TokenUsage| CompletionResponse {
+            raw_response: PrivateBytes::new(b"{}".to_vec()),
+            assistant_content: "{}".into(),
+            returned_model: "qwen/qwen4-35b-a3b-uncensored".into(),
+            provider_request_id: None,
+            finish: FinishCategory::Complete,
+            usage,
+            reported_cost_usd: None,
+            estimated_cost_usd: None,
+            elapsed: Duration::ZERO,
+            effective_output_tokens: 4000,
+            allowance_reduced: false,
+            metadata: ResponseMetadata::default(),
+        };
+        // Reported usage counts max(total, input+output).
+        let current = store.job(job).unwrap();
+        let attempt = store
+            .reserve_operation(
+                Some(&current),
+                Operation::ModelPost,
+                json!({}),
+                now,
+                8,
+                6000,
+            )
+            .unwrap();
+        let current = store.job(job).unwrap();
+        assert!(store
+            .save_completion_result(
+                &current,
+                attempt,
+                &ReceivedAttempt::Response(Box::new(response(TokenUsage {
+                    input_tokens: Some(235),
+                    output_tokens: Some(1617),
+                    total_tokens: Some(1852),
+                    reasoning_tokens: Some(1533),
+                }))),
+                "inferway",
+                now,
+            )
+            .unwrap());
+        assert_eq!(store.provider_tokens_today("inferway", &day).unwrap(), 1852);
+        // A known refusal (402) counts zero.
+        let current = store.job(job).unwrap();
+        let attempt = store
+            .reserve_operation(
+                Some(&current),
+                Operation::ModelPost,
+                json!({}),
+                now + 60_000,
+                8,
+                6000,
+            )
+            .unwrap();
+        let mut refusal = ProviderError::new(
+            ProviderCategory::Authentication,
+            ProviderCode::FreeTierIneligible,
+            DeliveryCertainty::ResponseReceived,
+        );
+        refusal.http_status = Some(402);
+        let current = store.job(job).unwrap();
+        assert!(store
+            .save_completion_result(
+                &current,
+                attempt,
+                &ReceivedAttempt::Error(refusal),
+                "inferway",
+                now + 60_000,
+            )
+            .unwrap());
+        assert_eq!(store.provider_tokens_today("inferway", &day).unwrap(), 1852);
+        // An unknown outcome counts the worst-case estimate from the
+        // persisted request (input bytes + output ceiling).
+        let request = CompletionRequest {
+            attempt_id: "9".into(),
+            selected_model: "qwen/qwen4-35b-a3b-uncensored".into(),
+            system_instruction: "s".repeat(100),
+            user_evidence: "e".repeat(50),
+            expected_schema: LogicalSchema {
+                name: "short_plan".into(),
+                version: 1,
+            },
+            max_output_tokens: 4000,
+            deadline: chrono::DateTime::from_timestamp_millis(now + 3_600_000).unwrap(),
+        };
+        let current = store.job(job).unwrap();
+        let attempt = store
+            .reserve_operation(
+                Some(&current),
+                Operation::ModelPost,
+                serde_json::to_value(&request).unwrap(),
+                now + 120_000,
+                8,
+                6000,
+            )
+            .unwrap();
+        let unknown = ProviderError::new(
+            ProviderCategory::Transport,
+            ProviderCode::Transport,
+            DeliveryCertainty::OutcomeUnknown,
+        );
+        let current = store.job(job).unwrap();
+        assert!(store
+            .save_completion_result(
+                &current,
+                attempt,
+                &ReceivedAttempt::Error(unknown),
+                "inferway",
+                now + 120_000,
+            )
+            .unwrap());
+        assert_eq!(
+            store.provider_tokens_today("inferway", &day).unwrap(),
+            1852 + 150 + 4000
+        );
+        // Other providers and days are separate counters.
+        assert_eq!(store.provider_tokens_today("coarena", &day).unwrap(), 0);
+        assert_eq!(
+            store
+                .provider_tokens_today("inferway", "2026-12-17")
+                .unwrap(),
+            0
+        );
     }
 }

@@ -13,7 +13,19 @@ use crate::domain::errors::{AppError, ErrorCode};
 pub const SETTINGS_VERSION: u32 = 1;
 pub const DEFAULT_SETTINGS: &str = include_str!("../config/settings.json");
 const SETTINGS_MAX_BYTES: usize = 64 * 1024;
-pub const SECRET_NAMES: [&str; 3] = ["COARENA_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"];
+pub const SECRET_NAMES: [&str; 4] = [
+    "COARENA_API_KEY",
+    "INFERWAY_API_KEY",
+    "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_CHAT_ID",
+];
+/// Local daily token budget default for providers without a metadata proof:
+/// 5% of Inferway's console-observed 2,000,000-token free daily allowance.
+pub const DEFAULT_DAILY_TOKEN_CAP: u64 = 100_000;
+/// Adapter output ceiling default. The Inferway model is a reasoning model:
+/// 700 max_tokens produced an empty (length) finish in live testing, while
+/// 4000 completed with headroom.
+pub const DEFAULT_PROVIDER_MAX_OUTPUT_TOKENS: u32 = 4000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,10 +49,33 @@ pub struct TelegramSettings {
     pub authorized_user_id: Option<i64>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderName {
     Coarena,
+    Inferway,
+}
+impl ProviderName {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Coarena => "coarena",
+            Self::Inferway => "inferway",
+        }
+    }
+    /// Environment variable carrying this provider's API key.
+    pub fn key_env(&self) -> &'static str {
+        match self {
+            Self::Coarena => "COARENA_API_KEY",
+            Self::Inferway => "INFERWAY_API_KEY",
+        }
+    }
+    /// The one model this provider may serve. Substitution is a failure.
+    pub fn pinned_model(&self) -> &'static str {
+        match self {
+            Self::Coarena => "gpt-6-luna",
+            Self::Inferway => "qwen/qwen4-35b-a3b-uncensored",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -49,6 +84,22 @@ pub struct ProviderSettings {
     pub name: ProviderName,
     pub model: String,
     pub metadata_cache_seconds: u64,
+    /// Local daily token budget (providers without a metadata proof).
+    /// Absent in older settings files; the default applies.
+    #[serde(default)]
+    pub daily_token_cap: Option<u64>,
+    /// Adapter output-token ceiling. Absent in older settings files.
+    #[serde(default)]
+    pub max_output_tokens: Option<u32>,
+}
+impl ProviderSettings {
+    pub fn daily_token_cap(&self) -> u64 {
+        self.daily_token_cap.unwrap_or(DEFAULT_DAILY_TOKEN_CAP)
+    }
+    pub fn max_output_tokens(&self) -> u32 {
+        self.max_output_tokens
+            .unwrap_or(DEFAULT_PROVIDER_MAX_OUTPUT_TOKENS)
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -165,8 +216,25 @@ impl Settings {
         if self.schema_version != SETTINGS_VERSION {
             return Err(invalid("Unsupported settings schema_version."));
         }
-        if self.provider.model != "gpt-6-luna" || self.provider.metadata_cache_seconds != 900 {
-            return Err(invalid("Use gpt-6-luna and a 900-second metadata cache."));
+        if self.provider.model != self.provider.name.pinned_model()
+            || self.provider.metadata_cache_seconds != 900
+        {
+            return Err(invalid(
+                "Use the provider's pinned model and a 900-second metadata cache.",
+            ));
+        }
+        if self
+            .provider
+            .daily_token_cap
+            .is_some_and(|cap| !(1_000..=2_000_000).contains(&cap))
+            || self
+                .provider
+                .max_output_tokens
+                .is_some_and(|cap| !(1_024..=32_768).contains(&cap))
+        {
+            return Err(invalid(
+                "Provider daily token cap or output ceiling is out of range.",
+            ));
         }
         let symbols = &self.market.symbols;
         if symbols.is_empty()
@@ -365,14 +433,19 @@ impl SecretString {
 }
 
 /// Content generation can be configured before Telegram delivery is installed.
-pub fn load_provider_key(dotenv_path: &Path) -> Result<SecretString, AppError> {
+/// Only the configured provider's key is required.
+pub fn load_provider_key(
+    dotenv_path: &Path,
+    provider: ProviderName,
+) -> Result<SecretString, AppError> {
+    let name = provider.key_env();
     let mut value = None;
     match dotenvy::from_path_iter(dotenv_path) {
         Ok(entries) => {
             for entry in entries {
-                let (name, entry) =
+                let (entry_name, entry) =
                     entry.map_err(|_| invalid("Invalid environment file syntax."))?;
-                if name == "COARENA_API_KEY" && value.replace(entry).is_some() {
+                if entry_name == name && value.replace(entry).is_some() {
                     return Err(invalid(
                         "Duplicate required secret name in environment file.",
                     ));
@@ -382,7 +455,7 @@ pub fn load_provider_key(dotenv_path: &Path) -> Result<SecretString, AppError> {
         Err(dotenvy::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(invalid("Cannot read the explicit environment file.")),
     }
-    if let Some(environment) = env::var_os("COARENA_API_KEY") {
+    if let Some(environment) = env::var_os(name) {
         value = Some(environment.into_string().map_err(|_| {
             AppError::new(
                 ErrorCode::SecretInvalid,
@@ -393,14 +466,14 @@ pub fn load_provider_key(dotenv_path: &Path) -> Result<SecretString, AppError> {
     SecretString::new(value.ok_or_else(|| {
         AppError::new(
             ErrorCode::SecretMissing,
-            "Configure COARENA_API_KEY for content generation.",
+            "Configure the provider API key for content generation.",
         )
     })?)
 }
 
 #[derive(Clone)]
 pub struct Secrets {
-    pub coarena_api_key: SecretString,
+    pub provider_api_key: SecretString,
     pub telegram_bot_token: SecretString,
     telegram_chat_id: i64,
 }
@@ -410,15 +483,22 @@ impl fmt::Debug for Secrets {
     }
 }
 impl Secrets {
-    pub fn load(dotenv_path: &Path) -> Result<Self, AppError> {
-        Self::load_with(dotenv_path, |name| env::var_os(name))
+    pub fn load_for(provider: ProviderName, dotenv_path: &Path) -> Result<Self, AppError> {
+        Self::load_with(provider, dotenv_path, |name| env::var_os(name))
     }
 
     /// Injected environment lookup avoids mutating global environment in tests.
-    pub fn load_with<F>(dotenv_path: &Path, lookup: F) -> Result<Self, AppError>
+    /// Only the configured provider's key plus the Telegram pair are required;
+    /// the other provider's key may be present or absent.
+    pub fn load_with<F>(
+        provider: ProviderName,
+        dotenv_path: &Path,
+        lookup: F,
+    ) -> Result<Self, AppError>
     where
         F: Fn(&str) -> Option<OsString>,
     {
+        let names = [provider.key_env(), "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"];
         let mut values: [Option<String>; 3] = std::array::from_fn(|_| None);
         let entries = match dotenvy::from_path_iter(dotenv_path) {
             Ok(entries) => Some(entries),
@@ -429,7 +509,7 @@ impl Secrets {
             for entry in entries {
                 let (key, value) =
                     entry.map_err(|_| invalid("Invalid environment file syntax."))?;
-                if let Some(i) = SECRET_NAMES.iter().position(|name| *name == key) {
+                if let Some(i) = names.iter().position(|name| *name == key) {
                     if values[i].is_some() {
                         return Err(invalid(
                             "Duplicate required secret name in environment file.",
@@ -439,7 +519,7 @@ impl Secrets {
                 }
             }
         }
-        for (i, name) in SECRET_NAMES.iter().enumerate() {
+        for (i, name) in names.iter().enumerate() {
             if let Some(value) = lookup(name) {
                 values[i] = Some(value.into_string().map_err(|_| {
                     AppError::new(
@@ -449,7 +529,7 @@ impl Secrets {
                 })?);
             }
         }
-        let [key, token, chat] = values.map(|v| v.ok_or_else(|| AppError::new(ErrorCode::SecretMissing, "Set COARENA_API_KEY, TELEGRAM_BOT_TOKEN, and TELEGRAM_CHAT_ID through the environment or explicit environment file.")));
+        let [key, token, chat] = values.map(|v| v.ok_or_else(|| AppError::new(ErrorCode::SecretMissing, "Set the provider API key, TELEGRAM_BOT_TOKEN, and TELEGRAM_CHAT_ID through the environment or explicit environment file.")));
         let key = SecretString::new(key?)?;
         let token = SecretString::new(token?)?;
         let chat = SecretString::new(chat?)?;
@@ -465,7 +545,7 @@ impl Secrets {
                 )
             })?;
         Ok(Self {
-            coarena_api_key: key,
+            provider_api_key: key,
             telegram_bot_token: token,
             telegram_chat_id: chat_id,
         })
@@ -549,12 +629,12 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("synthetic.fixture");
         fs::write(&file, "COARENA_API_KEY=file-sentinel\nTELEGRAM_BOT_TOKEN=bot-sentinel\nTELEGRAM_CHAT_ID=123\n").unwrap();
-        let secrets = Secrets::load_with(&file, |name| {
+        let secrets = Secrets::load_with(ProviderName::Coarena, &file, |name| {
             (name == "COARENA_API_KEY").then(|| OsString::from("environment-sentinel"))
         })
         .unwrap();
-        assert_eq!(secrets.coarena_api_key.expose(), "environment-sentinel");
-        let error = Secrets::load_with(&file, |name| {
+        assert_eq!(secrets.provider_api_key.expose(), "environment-sentinel");
+        let error = Secrets::load_with(ProviderName::Coarena, &file, |name| {
             (name == "COARENA_API_KEY").then(OsString::new)
         })
         .unwrap_err();
@@ -575,7 +655,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("absent.fixture");
         let load = |chat: &str| {
-            Secrets::load_with(&file, |name| {
+            Secrets::load_with(ProviderName::Coarena, &file, |name| {
                 Some(OsString::from(if name == "TELEGRAM_CHAT_ID" {
                     chat
                 } else {
@@ -588,7 +668,9 @@ mod tests {
             assert!(load(bad).is_err());
         }
         assert_eq!(
-            Secrets::load_with(&file, |_| None).unwrap_err().code,
+            Secrets::load_with(ProviderName::Coarena, &file, |_| None)
+                .unwrap_err()
+                .code,
             ErrorCode::SecretMissing
         );
     }
@@ -656,7 +738,7 @@ mod tests {
             "COARENA_API_KEY='unterminated-sentinel\n",
         ] {
             fs::write(&file, input).unwrap();
-            let error = Secrets::load_with(&file, |_| None).unwrap_err();
+            let error = Secrets::load_with(ProviderName::Coarena, &file, |_| None).unwrap_err();
             let display = format!("{error:?} {error}");
             assert_eq!(error.code, ErrorCode::ConfigInvalid);
             assert!(!display.contains("sentinel"));
@@ -668,5 +750,61 @@ mod tests {
                 ErrorCode::SecretInvalid
             );
         }
+    }
+
+    #[test]
+    fn inferway_selection_pins_model_and_defaults_budget() {
+        let mut value: serde_json::Value = serde_json::from_str(DEFAULT_SETTINGS).unwrap();
+        // Older settings files without the budget fields still parse, and
+        // the defaults apply.
+        let defaults = Settings::parse(DEFAULT_SETTINGS.as_bytes()).unwrap();
+        assert_eq!(defaults.provider.name, ProviderName::Coarena);
+        assert_eq!(defaults.provider.daily_token_cap(), DEFAULT_DAILY_TOKEN_CAP);
+        assert_eq!(
+            defaults.provider.max_output_tokens(),
+            DEFAULT_PROVIDER_MAX_OUTPUT_TOKENS
+        );
+        value["provider"]["name"] = serde_json::json!("inferway");
+        value["provider"]["model"] = serde_json::json!("qwen/qwen4-35b-a3b-uncensored");
+        let settings = Settings::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(settings.provider.name, ProviderName::Inferway);
+        assert_eq!(settings.provider.daily_token_cap(), 100_000);
+        // Explicit budget fields are honored.
+        value["provider"]["daily_token_cap"] = serde_json::json!(50_000);
+        value["provider"]["max_output_tokens"] = serde_json::json!(6000);
+        let settings = Settings::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(settings.provider.daily_token_cap(), 50_000);
+        assert_eq!(settings.provider.max_output_tokens(), 6000);
+        // Cross-provider model pins and out-of-range budgets are rejected.
+        for (pointer, replacement) in [
+            ("/provider/model", serde_json::json!("gpt-6-luna")),
+            ("/provider/daily_token_cap", serde_json::json!(999)),
+            ("/provider/daily_token_cap", serde_json::json!(2_000_001)),
+            ("/provider/max_output_tokens", serde_json::json!(512)),
+            ("/provider/max_output_tokens", serde_json::json!(32769)),
+        ] {
+            let mut invalid = value.clone();
+            *invalid.pointer_mut(pointer).unwrap() = replacement;
+            assert!(
+                Settings::parse(&serde_json::to_vec(&invalid).unwrap()).is_err(),
+                "{pointer}"
+            );
+        }
+        // Only the configured provider's key is required.
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("synthetic.fixture");
+        fs::write(
+            &file,
+            "INFERWAY_API_KEY=inferway-sentinel\nTELEGRAM_BOT_TOKEN=bot-sentinel\nTELEGRAM_CHAT_ID=123\n",
+        )
+        .unwrap();
+        let secrets = Secrets::load_with(ProviderName::Inferway, &file, |_| None).unwrap();
+        assert_eq!(secrets.provider_api_key.expose(), "inferway-sentinel");
+        assert_eq!(
+            Secrets::load_with(ProviderName::Coarena, &file, |_| None)
+                .unwrap_err()
+                .code,
+            ErrorCode::SecretMissing
+        );
     }
 }

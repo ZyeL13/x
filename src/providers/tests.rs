@@ -218,3 +218,37 @@ fn free_proof_gates_generation_readiness() {
     q.free_proof = FreeProof::ZeroCreditBalance;
     assert!(q.generation_ready());
 }
+
+#[test]
+fn local_token_budget_shape_gates_generation_readiness() {
+    let mut q = QuotaStatus::unknown();
+    q.fresh = true;
+    q.support = Support::Supported;
+    q.free_eligibility = FreeEligibility::Eligible;
+    q.free_proof = FreeProof::LocalDailyTokenBudget;
+    q.requests_per_minute = Some(10);
+    q.concurrent_requests = Some(1);
+    q.max_output_tokens = Some(4000);
+    q.daily_token_budget = Some(100_000);
+    // Missing used counter blocks: the budget is the only guard.
+    assert!(!q.generation_ready());
+    q.tokens_used_today = Some(99_999);
+    assert!(q.generation_ready());
+    // At the cap, readiness flips off.
+    q.tokens_used_today = Some(100_000);
+    assert!(!q.generation_ready());
+    // The local proof never substitutes for eligibility or freshness.
+    q.tokens_used_today = Some(0);
+    q.free_eligibility = FreeEligibility::Ineligible;
+    assert!(!q.generation_ready());
+    q.free_eligibility = FreeEligibility::Eligible;
+    q.fresh = false;
+    assert!(!q.generation_ready());
+    // Older stored snapshots without the token fields still deserialize.
+    let mut value = serde_json::to_value(&q).unwrap();
+    value.as_object_mut().unwrap().remove("daily_token_budget");
+    value.as_object_mut().unwrap().remove("tokens_used_today");
+    let restored: QuotaStatus = serde_json::from_value(value).unwrap();
+    assert_eq!(restored.daily_token_budget, None);
+    assert_eq!(restored.tokens_used_today, None);
+}

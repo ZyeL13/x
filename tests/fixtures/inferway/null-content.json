@@ -1,0 +1,1 @@
+{"choices":[{"finish_reason":"stop","index":0,"message":{"content":null,"role":"assistant"}}],"id":"chatcmpl_fixture_null","model":"qwen/qwen4-35b-a3b-uncensored","object":"chat.completion","usage":{"completion_tokens":12,"prompt_tokens":235,"total_tokens":247}}

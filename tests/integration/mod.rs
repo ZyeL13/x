@@ -41,7 +41,7 @@ fn init_is_idempotent_and_once_processes_without_recurring_slots() {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
-    assert_eq!((ids.0.len(), ids.1.len(), ids.2), (32, 16, 3));
+    assert_eq!((ids.0.len(), ids.1.len(), ids.2), (32, 16, 4));
     assert_eq!(
         connection
             .query_row("SELECT count(*) FROM schedule_slots", [], |r| r
@@ -143,6 +143,55 @@ fn offline_doctor_reports_blockers_and_redacts_credentials() {
         assert!(!logs.contains(sentinel));
     }
     assert!(!directory.path().join(".env").exists());
+}
+
+#[test]
+fn offline_doctor_reports_inferway_local_budget_honestly() {
+    let directory = tempfile::tempdir().unwrap();
+    assert!(binary()
+        .arg("--project-dir")
+        .arg(directory.path())
+        .arg("init")
+        .output()
+        .unwrap()
+        .status
+        .success());
+    // Flip the initialized settings to Inferway, as the deploy step will.
+    let settings_path = directory.path().join("config/settings.json");
+    let mut settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+    settings["provider"]["name"] = serde_json::json!("inferway");
+    settings["provider"]["model"] = serde_json::json!("qwen/qwen4-35b-a3b-uncensored");
+    std::fs::write(&settings_path, serde_json::to_vec(&settings).unwrap()).unwrap();
+    let output = binary()
+        .arg("--project-dir")
+        .arg(directory.path())
+        .args(["--env-file", "absent.fixture", "doctor"])
+        .env("INFERWAY_API_KEY", "inferway-key-sentinel")
+        .env("TELEGRAM_BOT_TOKEN", "bot-token-sentinel")
+        .env("TELEGRAM_CHAT_ID", "987654321")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stdout.contains("Inferway qwen/qwen4-35b-a3b-uncensored"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("credentials: configured"), "{stdout}");
+    assert!(
+        stdout.contains("local token budget: 0 counted today (WIB) of 100000 cap"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("not API-provable"), "{stdout}");
+    // Doctor must never claim provider-verified quota for Inferway.
+    assert!(!stdout.contains("quota checks passed"), "{stdout}");
+    assert!(stderr.contains("NOT_READY"));
+    for sentinel in ["inferway-key-sentinel", "bot-token-sentinel", "987654321"] {
+        assert!(!stdout.contains(sentinel));
+        assert!(!stderr.contains(sentinel));
+    }
 }
 
 #[test]
