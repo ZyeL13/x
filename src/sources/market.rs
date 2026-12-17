@@ -93,6 +93,12 @@ impl MarketObservation {
         {
             return Err(InputError::new("market", "Require positive consistent prices, nonnegative volumes, trades, and an ordered rolling daily window within ten minutes."));
         }
+        // Open/close persist as milliseconds and enter the snapshot content
+        // hash; canonicalize so the hash survives store/reload.
+        let open_time =
+            DateTime::from_timestamp_millis(open_time.timestamp_millis()).unwrap_or(open_time);
+        let close_time =
+            DateTime::from_timestamp_millis(close_time.timestamp_millis()).unwrap_or(close_time);
         Ok(Self {
             pair,
             fields,

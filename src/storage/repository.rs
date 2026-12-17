@@ -226,7 +226,10 @@ pub fn load_snapshot(c: &Connection, id: i64) -> Result<EvidenceSnapshot, StoreE
     }
     .map_err(|_| StoreError::Input)?;
     if snapshot.hash() != hash {
-        return Err(StoreError::Schema);
+        // Stored content no longer matches its recorded hash (corruption or a
+        // pre-canonicalization row). That is invalid stored input, not a
+        // schema-version problem, and must fail the job, not the controller.
+        return Err(StoreError::Input);
     }
     Ok(snapshot)
 }

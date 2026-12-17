@@ -747,3 +747,75 @@ fn d10_resolution_and_audit_roll_back_together() {
         0
     );
 }
+
+#[test]
+fn market_snapshot_round_trip_survives_sub_millisecond_fetched_at() {
+    use crate::{
+        domain::evidence::EvidenceSnapshot,
+        sources::{binance, market::Pair},
+    };
+    use chrono::TimeDelta;
+    let (_dir, mut store) = setup();
+    let now = fixtures::now();
+    let raw = serde_json::to_vec(&json!([{
+        "symbol":"BTCUSDT","lastPrice":"97000.1200","priceChangePercent":"-1.2500",
+        "volume":"200.000","quoteVolume":"12000000.0000",
+        "openTime":(now - TimeDelta::hours(24)).timestamp_millis(),
+        "closeTime":now.timestamp_millis(),
+        "highPrice":"100000","lowPrice":"1000","openPrice":"5000","count":200
+    }]))
+    .unwrap();
+    let pairs = vec![Pair {
+        symbol: "BTCUSDT".into(),
+        label: "BTC/USDT".into(),
+        quote: "USDT".into(),
+    }];
+    let observations = binance::decode(&raw, &pairs).unwrap();
+    // A live fetch stamps fetched_at at full clock precision; only
+    // milliseconds persist, so the content hash must not depend on the rest.
+    let fetched = now + TimeDelta::milliseconds(1) + TimeDelta::nanoseconds(234_567);
+    let snapshot =
+        EvidenceSnapshot::market("round-trip-market", fetched, raw, observations).unwrap();
+    let id = store
+        .write(
+            now.timestamp_millis(),
+            "test_snapshot",
+            None,
+            json!({}),
+            |tx| repository::insert_snapshot(tx, &snapshot),
+        )
+        .unwrap();
+    let loaded = repository::load_snapshot(store.read(), id).unwrap();
+    assert_eq!(loaded.hash(), snapshot.hash());
+    assert_eq!(loaded.fetched_at(), snapshot.fetched_at());
+}
+
+#[test]
+fn opportunity_snapshot_round_trip_survives_sub_millisecond_imported_at() {
+    use crate::{domain::evidence::EvidenceSnapshot, sources::opportunities::parse_file};
+    use chrono::TimeDelta;
+    let (_dir, mut store) = setup();
+    let now = fixtures::now();
+    let bytes = serde_json::to_vec(&fixtures::opportunity_json()).unwrap();
+    let catalog = parse_file(&bytes, now).unwrap();
+    let imported = now + TimeDelta::milliseconds(2) + TimeDelta::nanoseconds(345_678);
+    let snapshot = EvidenceSnapshot::opportunity(
+        "round-trip-opportunity",
+        imported,
+        bytes,
+        catalog.entries()[0].clone(),
+    )
+    .unwrap();
+    let id = store
+        .write(
+            now.timestamp_millis(),
+            "test_snapshot",
+            None,
+            json!({}),
+            |tx| repository::insert_snapshot(tx, &snapshot),
+        )
+        .unwrap();
+    let loaded = repository::load_snapshot(store.read(), id).unwrap();
+    assert_eq!(loaded.hash(), snapshot.hash());
+    assert_eq!(loaded.fetched_at(), snapshot.fetched_at());
+}

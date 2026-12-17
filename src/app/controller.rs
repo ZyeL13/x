@@ -284,11 +284,29 @@ impl Controller {
                             .map_err(StoreError::from)?;
                         if !paused {
                             for id in self.store.due_jobs(now)? {
-                                if self.advance(id, now)? {
-                                    progress = true;
-                                    if self.flight.is_some() {
-                                        break;
+                                match self.advance(id, now) {
+                                    Ok(true) => {
+                                        progress = true;
+                                        if self.flight.is_some() {
+                                            break;
+                                        }
                                     }
+                                    Ok(false) => {}
+                                    Err(StoreError::Schema | StoreError::Input) => {
+                                        // One job's stored evidence must not kill
+                                        // the controller: fail that job and keep
+                                        // serving the rest.
+                                        let job = self.store.job(id)?;
+                                        self.store.transition(
+                                            &job,
+                                            "input_failed",
+                                            "advance_input_invalid",
+                                            now,
+                                            now,
+                                        )?;
+                                        progress = true;
+                                    }
+                                    Err(error) => return Err(error.into()),
                                 }
                             }
                         }

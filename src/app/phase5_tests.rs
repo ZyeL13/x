@@ -1275,3 +1275,47 @@ fn killing_backup_or_migration_preserves_previous_verified_snapshot_and_schema()
         "installation"
     );
 }
+
+#[test]
+fn advance_evidence_failure_fails_the_job_not_the_controller() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(TestClock::new(fixtures::now()));
+    let store = prepared_store(&dir.path().join("state"), "short", false);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut c = controller(store, "short", false, clock, calls.clone());
+    healthy(&mut c);
+    step(&mut c);
+    let job = c.store.job(1).unwrap();
+    assert_eq!(job.stage, "evidence_ready");
+    // Simulate a pre-canonicalization snapshot row whose recorded hash can
+    // never match a reload: advancing must fail this job, not the process.
+    // Snapshots are immutable, so clone the row with a poisoned hash and
+    // rebind the job to the clone.
+    c.store
+        .read()
+        .execute(
+            "INSERT INTO source_snapshots(snapshot_key,schema_version,normalization_version,lane,source,parameters,fetched_at,source_open,source_close,normalized_json,ledger_json,raw,raw_hash,content_hash,normalized_hash) SELECT 'poisoned-key',schema_version,normalization_version,lane,source,parameters,fetched_at,source_open,source_close,normalized_json,ledger_json,raw,raw_hash,'poisoned',normalized_hash FROM source_snapshots WHERE id=?1",
+            [job.snapshot.unwrap()],
+        )
+        .unwrap();
+    let poisoned = c.store.read().last_insert_rowid();
+    c.store
+        .read()
+        .execute("UPDATE jobs SET snapshot_id=?1 WHERE id=1", [poisoned])
+        .unwrap();
+    step(&mut c);
+    let job = c.store.job(1).unwrap();
+    assert_eq!(job.stage, "input_failed");
+    let reason: String = c
+        .store
+        .read()
+        .query_row("SELECT terminal_reason FROM jobs WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(reason, "advance_input_invalid");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    // The controller keeps serving later turns.
+    step(&mut c);
+    c.worker.take().unwrap().join().unwrap();
+}

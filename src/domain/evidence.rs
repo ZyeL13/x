@@ -112,6 +112,12 @@ impl EvidenceSnapshot {
                 "Provide a stable snapshot ID up to 128 bytes.",
             ));
         }
+        // Only milliseconds persist, and fetched_at enters the content hash:
+        // canonicalize here so the hash is stable across store/reload. A live
+        // clock stamp carries sub-millisecond digits that would otherwise
+        // make every reloaded snapshot fail its hash check.
+        let fetched_at =
+            DateTime::from_timestamp_millis(fetched_at.timestamp_millis()).unwrap_or(fetched_at);
         let ledger = FactLedger::build(&data);
         let raw_hash = content_hash(&raw);
         let mut fields = vec![
