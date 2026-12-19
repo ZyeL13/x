@@ -99,7 +99,9 @@ pub fn build(
                     name: "PersonaPlan".into(),
                     version: 1,
                 },
-                max_output_tokens: 4096,
+                // 5-8 candidates + scores + verdict is a far larger plan
+                // than a legacy short; 4,096 starved it live 2026-12-19.
+                max_output_tokens: 8192,
                 deadline,
             });
         }

@@ -146,6 +146,19 @@ fn success_counts_usage_caps_output_and_strips_reasoning() {
 }
 
 #[test]
+fn completion_body_disables_thinking() {
+    // Regression 2026-12-19: Qwen4 spent all 4,000 output tokens on
+    // reasoning and returned null content for the Persona plan.
+    let body = completion_body(&request(), 8192);
+    assert_eq!(
+        body["chat_template_kwargs"]["enable_thinking"],
+        json!(false)
+    );
+    assert_eq!(body["max_tokens"], json!(8192));
+    assert_eq!(body["model"], json!(MODEL));
+}
+
+#[test]
 fn length_null_and_substitution_are_failures_never_partial_drafts() {
     for (name, code) in [
         ("length.json", ProviderCode::LengthFinish),

@@ -33,6 +33,23 @@ pub(crate) fn estimate_tokens(input_bytes: usize, max_output_tokens: u32) -> u64
     input_bytes as u64 + u64::from(max_output_tokens)
 }
 
+/// Qwen4 is a reasoning model: without `enable_thinking: false` it can
+/// spend the whole output ceiling on reasoning and return null content
+/// (proven live 2026-12-19, Persona trial: finish_reason length at 4,000
+/// tokens; same finding as sq-alpha 2026-12-17). Thinking stays off.
+fn completion_body(request: &CompletionRequest, effective: u32) -> Value {
+    json!({
+        "model": MODEL,
+        "messages": [
+            {"role": "system", "content": request.system_instruction},
+            {"role": "user", "content": request.user_evidence}
+        ],
+        "max_tokens": effective,
+        "stream": false,
+        "chat_template_kwargs": {"enable_thinking": false}
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Block {
     /// A billing signal (402 / payment-shaped refusal / restricted free
@@ -347,15 +364,7 @@ impl ModelProvider for Inferway {
         let timeout = remaining.min(Duration::from_secs(
             self.settings.http.completion_timeout_seconds,
         ));
-        let body = json!({
-            "model": MODEL,
-            "messages": [
-                {"role": "system", "content": request.system_instruction},
-                {"role": "user", "content": request.user_evidence}
-            ],
-            "max_tokens": effective,
-            "stream": false
-        });
+        let body = completion_body(request, effective);
         self.last_completion_start = Some(monotonic);
         let reply = match self.transport.call(
             &self.key,

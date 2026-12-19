@@ -862,11 +862,17 @@ impl Controller {
         // A reserved completion may only start within its charged UTC day.
         // Crossing midnight returns a definite local rejection for re-admission.
         request.deadline = request.deadline.min(completion_day_end(now)?);
-        request.max_output_tokens = if job.format == "short" {
-            self.settings.generation.short_output_tokens
-        } else {
-            self.settings.generation.article_output_tokens
-        };
+        // A research-cycle job carries format "short" for schema reasons,
+        // but its PersonaPlan is not a short: keep the Persona prompt's
+        // own ceiling instead of clamping it to short_output_tokens
+        // (that clamp starved the 2026-12-19 trial at ~4,000 tokens).
+        if !research {
+            request.max_output_tokens = if job.format == "short" {
+                self.settings.generation.short_output_tokens
+            } else {
+                self.settings.generation.article_output_tokens
+            };
+        }
         if request.system_instruction.len() + request.user_evidence.len()
             > self.settings.generation.input_max_bytes
         {
