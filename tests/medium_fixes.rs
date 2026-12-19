@@ -16,6 +16,7 @@ fn now() -> i64 {
 fn schedule(format: &str) -> ScheduleDefinition {
     ScheduleDefinition {
         id: "regression".into(),
+        kind: "legacy".into(),
         format: format.into(),
         lane: "market".into(),
         opportunity: None,

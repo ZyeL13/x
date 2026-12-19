@@ -11,6 +11,12 @@ use crate::{
             render as ar,
             validate::ArticleValidator,
         },
+        persona::{
+            plan::{Candidate, Scores, WritingPattern},
+            render as pr,
+            validate::{PersonaContext, PersonaValidator},
+            PERSONA_RENDERER_VERSION,
+        },
         primitives::{provenance::SourceSegment, text},
         short::{
             brief::ShortBrief,
@@ -237,4 +243,115 @@ pub fn editable(plan: &ArticlePlan, brief: &ArticleBrief) -> Result<String, Stri
     }
     blocks.extend(["## Penutup".into(), plan.closing.clone()]);
     Ok(blocks.join("\n\n"))
+}
+
+/// Human edit of a persona draft: the human text is validated as a
+/// commentary-only candidate (PE rules, no factual frame) against the
+/// original candidate's brief. The stored plan_json is a human-edit
+/// wrapper carrying the reconstructed candidate so approval can
+/// re-render and re-validate it exactly. Scores are neutral placeholders
+/// (the human did not score anything); context is set to the gate,
+/// capped at 7 for human-attested briefs, so PE-CONTEXT reflects the
+/// brief the human edited against rather than invented quality.
+pub fn persona(
+    raw: &str,
+    original: &Candidate,
+    brief: &crate::research::brief::ResearchBrief,
+    context: &PersonaContext,
+    anchor_hash: &str,
+) -> EvaluatedEdit {
+    let parsed = (|| {
+        let mut body = raw;
+        if let Some(url) = &brief.official_url {
+            body = body
+                .strip_suffix(&format!("\n{url}"))
+                .ok_or("Retain the exact official URL on its final line.")?;
+        }
+        let mut rest = body;
+        let mut emoji = None;
+        for candidate in [
+            ShortEmoji::Thinking,
+            ShortEmoji::Eyes,
+            ShortEmoji::Note,
+            ShortEmoji::Search,
+            ShortEmoji::Seedling,
+            ShortEmoji::Smile,
+        ] {
+            if let Some(without) = rest.strip_suffix(&format!(" {}", candidate.scalar())) {
+                rest = without;
+                emoji = Some(candidate);
+                break;
+            }
+        }
+        let commentary: Vec<String> = text::sentence_spans(rest, &[])
+            .iter()
+            .map(|range| rest[range.clone()].trim().to_owned())
+            .filter(|sentence| !sentence.is_empty())
+            .collect();
+        if commentary.is_empty() {
+            return Err("Write one or two commentary sentences.".into());
+        }
+        let context_score = if brief.verification_method
+            == crate::research::brief::VerificationMethod::HumanAttested
+        {
+            context.context_gate.min(7)
+        } else {
+            context.context_gate
+        };
+        let candidate = Candidate {
+            candidate_id: "human".into(),
+            brief_id: brief.brief_id.clone(),
+            category: original.category,
+            factual_frame_id: None,
+            commentary,
+            emoji,
+            angle_explanation: "Human edit of a persona draft.".into(),
+            scores: Scores {
+                relevance: 7,
+                originality: 7,
+                personality: 7,
+                entertainment: 7,
+                context: context_score.clamp(1, 10),
+            },
+            metaphor: None,
+            writing_pattern: WritingPattern::DeadpanObservation,
+        };
+        let copy = pr::render(&candidate, brief)?;
+        if copy.text != raw {
+            return Err(
+                "Use ordinary sentence spacing; do not drop or hide replacement text.".into(),
+            );
+        }
+        Ok::<_, String>((candidate, copy))
+    })();
+    match parsed {
+        Ok((candidate, copy)) => {
+            let mut report = PersonaValidator::validate(&candidate, &copy, brief, context);
+            report.snapshot_hash = anchor_hash.into();
+            EvaluatedEdit {
+                report,
+                plan: serde_json::json!({
+                    "schema_version": 1,
+                    "human_edit": true,
+                    "cycle_id": brief.cycle_id,
+                    "candidate": candidate,
+                }),
+                copy: copy.text,
+                segments: copy.segments,
+                renderer: PERSONA_RENDERER_VERSION,
+            }
+        }
+        Err(reason) => {
+            let mut report =
+                PersonaValidator::schema_failure(raw.as_bytes(), brief, context, &reason);
+            report.snapshot_hash = anchor_hash.into();
+            EvaluatedEdit {
+                report,
+                plan: Value::Null,
+                copy: raw.into(),
+                segments: Vec::new(),
+                renderer: PERSONA_RENDERER_VERSION,
+            }
+        }
+    }
 }

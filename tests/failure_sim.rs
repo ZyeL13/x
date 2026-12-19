@@ -116,6 +116,7 @@ fn no_approval(s: &Store) {
 fn definition(hour: u8, minute: u8) -> ScheduleDefinition {
     ScheduleDefinition {
         id: "chaos-schedule".into(),
+        kind: "legacy".into(),
         format: "article".into(),
         lane: "market".into(),
         opportunity: None,
@@ -445,6 +446,7 @@ fn property_fifty_copy_packages_preserve_every_byte_number_and_url() {
             hash: &content_hash(copy.as_bytes()),
             provenance: "Synthetic source scope.",
             current_until: now(),
+            extra_lines: &[],
         })
         .unwrap();
         let mut result = String::new();
@@ -952,7 +954,9 @@ fn fuzz_duplicate_nested_settings_fields_fail_at_each_boundary() {
             ("provider", "model"),
             ("market", "symbols"),
             ("timezone", "offset_minutes"),
-            ("schedule", "market_short"),
+            ("schedule", "research_cycle"),
+            ("research", "briefs_max"),
+            ("persona", "context_gate"),
             ("generation", "daily_attempt_cap"),
             ("http", "completion_timeout_seconds"),
             ("opportunities", "max_entries"),

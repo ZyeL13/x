@@ -22,11 +22,20 @@ pub fn install_shutdown_flag() -> Result<Arc<AtomicBool>, AppError> {
 }
 
 use crate::{
+    domain::evidence::EvidenceSnapshot,
     editorial::journal::ReceivedAttempt,
     providers::{
         CompletionRequest, ModelProvider, ProviderCapabilities, ProviderError, QuotaStatus,
     },
-    sources::market::{MarketError, MarketReply, MarketSource, Pair},
+    research::{
+        brief::ResearchBrief,
+        cycle::{default_adapters, run_cycle, CycleOutcome},
+        sources::ResearchConfig,
+    },
+    sources::{
+        market::{MarketError, MarketReply, MarketSource, Pair},
+        opportunities::Opportunity,
+    },
     storage::backup::{self, BackupReceipt},
 };
 use std::{
@@ -47,8 +56,36 @@ pub fn acknowledgment_channel<T>() -> (SyncSender<T>, Receiver<T>) {
     mpsc::sync_channel(1)
 }
 
+/// One research cycle collection. The controller reads prior briefs
+/// (saturation window) and active opportunity entries from the database
+/// and passes them in as data; the worker owns all fetching (market via
+/// the existing MarketSource, Reddit/news/files via Research adapters).
+/// It rides the existing MarketGet attempt: the attempts.operation CHECK
+/// has no 'research' value and v1 adds no migration.
+pub struct ResearchRequest {
+    pub config: ResearchConfig,
+    pub cycle_id: String,
+    pub pairs: Vec<Pair>,
+    pub prior_briefs: Vec<ResearchBrief>,
+    pub opportunities: Vec<Opportunity>,
+    pub now: i64,
+}
+
+/// What one research collection produced. `market_snapshot` is the fresh
+/// market evidence when the market fetch succeeded (the cycle's anchor);
+/// on market failure the cycle still ran on the other sources and the
+/// controller binds the latest stored snapshot as anchor, or ends the
+/// job `no_anchor_snapshot` when none exists at all.
+pub struct ResearchOutcome {
+    pub cycle: CycleOutcome,
+    pub market_snapshot: Option<EvidenceSnapshot>,
+    pub market_error: Option<String>,
+    pub market_failure: Option<crate::retry::Failure>,
+}
+
 pub enum ContentOperation {
     Market(Vec<Pair>),
+    Research(Box<ResearchRequest>),
     Model(Box<CompletionRequest>),
     Capabilities(String),
     Quota,
@@ -66,6 +103,7 @@ pub struct Dispatch {
 }
 pub enum Outcome {
     Market(Result<MarketReply, MarketError>),
+    Research(Box<ResearchOutcome>),
     Model(Box<ReceivedAttempt>),
     Capabilities(Result<ProviderCapabilities, ProviderError>),
     Quota(Result<QuotaStatus, ProviderError>),
@@ -159,6 +197,39 @@ impl ContentWorker {
                             ContentOperation::Market(pairs) => {
                                 Outcome::Market(market.fetch(&pairs))
                             }
+                            ContentOperation::Research(request) => {
+                                let ResearchRequest {
+                                    config,
+                                    cycle_id,
+                                    pairs,
+                                    prior_briefs,
+                                    opportunities,
+                                    now,
+                                } = *request;
+                                // Market failure degrades the cycle; it
+                                // never kills it and never fabricates a
+                                // market brief.
+                                let (snapshot, market_error, market_failure) = match market
+                                    .fetch(&pairs)
+                                {
+                                    Ok(reply) => (Some(reply.snapshot), None, None),
+                                    Err(error) => {
+                                        (None, Some(error.code.to_string()), Some(error.failure))
+                                    }
+                                };
+                                let shared = snapshot.clone().map(Arc::new);
+                                let adapters = default_adapters(&config, shared, opportunities);
+                                let at = chrono::DateTime::from_timestamp_millis(now)
+                                    .unwrap_or(chrono::DateTime::UNIX_EPOCH);
+                                let cycle =
+                                    run_cycle(&config, &cycle_id, adapters, &prior_briefs, at);
+                                Outcome::Research(Box::new(ResearchOutcome {
+                                    cycle,
+                                    market_snapshot: snapshot,
+                                    market_error,
+                                    market_failure,
+                                }))
+                            }
                             ContentOperation::Model(request) => {
                                 Outcome::Model(Box::new(bounded_received(
                                     match provider.as_mut().map_or_else(
@@ -230,6 +301,18 @@ impl ContentWorker {
                         .all(|p| p.symbol.len() <= 32 && p.label.len() <= 80 && p.quote == "USDT")
             }
             ContentOperation::Capabilities(model) => model.len() <= 128,
+            ContentOperation::Research(request) => {
+                !request.pairs.is_empty()
+                    && request.pairs.len() <= 10
+                    && request
+                        .pairs
+                        .iter()
+                        .all(|p| p.symbol.len() <= 32 && p.label.len() <= 80 && p.quote == "USDT")
+                    && !request.cycle_id.is_empty()
+                    && request.cycle_id.len() <= 128
+                    && request.prior_briefs.len() <= 500
+                    && request.opportunities.len() <= 100
+            }
             _ => true,
         };
         if !valid {

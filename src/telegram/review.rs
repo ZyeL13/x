@@ -1,6 +1,7 @@
 //! Human-only, expected-revision transitions inside the controller transaction.
 use super::{deliver, edit};
 use crate::{
+    app::two_engines,
     domain::{
         draft::{CurrentnessStage, ValidationContext},
         evidence::EvidenceData,
@@ -10,10 +11,11 @@ use crate::{
         article::{
             brief::ArticleBrief, plan::ArticlePlan, render as ar, validate::ArticleValidator,
         },
+        persona::{render as pr, validate::PersonaValidator, PERSONA_RENDERER_VERSION},
         short::{brief::ShortBrief, plan::ShortPlan, render as sp, validate::ShortPostValidator},
     },
     storage::{
-        repository::{admit, capacity, load_snapshot, utc},
+        repository::{admit, admit_cycle, capacity, load_snapshot, utc},
         sqlite::{counter, event, Store, StoreError},
     },
 };
@@ -26,10 +28,24 @@ use std::{collections::BTreeMap, sync::Arc};
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Approve,
-    Reject { reason: String },
-    Edit { text: String },
+    Reject {
+        reason: String,
+    },
+    Edit {
+        text: String,
+    },
     Regenerate,
-    Shared { at: Option<i64> },
+    Shared {
+        at: Option<i64>,
+        /// Optional published-post URL (M4). `serde(default)` keeps
+        /// already-queued shared commands parseable.
+        #[serde(default)]
+        url: Option<String>,
+    },
+    /// Promote a stored PersonaPlan alternate to the current revision.
+    Promote {
+        candidate_id: String,
+    },
 }
 impl Action {
     pub fn name(&self) -> &'static str {
@@ -39,6 +55,7 @@ impl Action {
             Self::Edit { .. } => "edit",
             Self::Regenerate => "regenerate",
             Self::Shared { .. } => "shared",
+            Self::Promote { .. } => "promote",
         }
     }
 }
@@ -132,6 +149,21 @@ pub(crate) fn apply(
     let context = context(tx, &evidence, now)?;
     let clock_blocked: bool =
         tx.query_row("SELECT clock_blocked FROM service_state", [], |r| r.get(0))?;
+    // Two-engines drafts carry a research-cycle job context; persona
+    // review paths (approve/edit/regenerate/promote) branch on it.
+    let job_context: Value = tx
+        .query_row("SELECT context_json FROM jobs WHERE id=?1", [job], |r| {
+            r.get::<_, String>(0)
+        })
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or(Value::Null);
+    let research_job = format == "short" && two_engines::is_research_cycle(&job_context);
+    let persona = if research_job {
+        two_engines::persona_revision(tx, draft, revision)?
+    } else {
+        None
+    };
     let result = match action {
         Action::Approve => {
             if lifecycle == "ready" {
@@ -141,7 +173,37 @@ pub(crate) fn apply(
             {
                 json!({"status":"rejected","reason":"REVIEW_NOT_CURRENT_OR_INCOMPLETE"})
             } else {
-                let passed = if format == "short" {
+                let passed = if research_job {
+                    // PersonaPlan / human-edit: re-render the chosen
+                    // candidate from the briefs in job context and PE
+                    // validate at Ready stage (brief freshness for
+                    // commentary, stage windows for market frames).
+                    match &persona {
+                        Some(persona) => {
+                            let settings = two_engines::persona_settings(&job_context);
+                            let persona_context = two_engines::persona_context(
+                                tx,
+                                &settings,
+                                now,
+                                CurrentnessStage::Ready,
+                                Some((draft, revision)),
+                            )?;
+                            pr::render(&persona.candidate, &persona.brief)
+                                .map(|copy| {
+                                    copy.text == old_copy
+                                        && PersonaValidator::validate(
+                                            &persona.candidate,
+                                            &copy,
+                                            &persona.brief,
+                                            &persona_context,
+                                        )
+                                        .passed
+                                })
+                                .unwrap_or(false)
+                        }
+                        None => false,
+                    }
+                } else if format == "short" {
                     let brief = match evidence.data() {
                         EvidenceData::Market(_) => {
                             ShortBrief::market(evidence.clone(), &BTreeMap::new())
@@ -200,14 +262,43 @@ pub(crate) fn apply(
             } else {
                 let mut edit_context = context.clone();
                 edit_context.stage = CurrentnessStage::Delivery;
-                let mut evaluated = if format == "short" {
+                let mut evaluated = if research_job {
+                    let Some(persona) = &persona else {
+                        return Ok(
+                            json!({"status":"rejected","reason":"PERSONA_PLAN_UNRESOLVABLE"}),
+                        );
+                    };
+                    let settings = two_engines::persona_settings(&job_context);
+                    let persona_context = two_engines::persona_context(
+                        tx,
+                        &settings,
+                        now,
+                        CurrentnessStage::Delivery,
+                        Some((draft, revision)),
+                    )?;
+                    edit::persona(
+                        text,
+                        &persona.candidate,
+                        &persona.brief,
+                        &persona_context,
+                        evidence.hash(),
+                    )
+                } else if format == "short" {
                     edit::short(text, evidence.clone(), &edit_context)
+                        .map_err(|_| StoreError::Input)?
                 } else {
                     edit::article(text, evidence.clone(), &edit_context)
-                }
-                .map_err(|_| StoreError::Input)?;
+                        .map_err(|_| StoreError::Input)?
+                };
+                let current_rule = if research_job {
+                    "PE-CURRENT"
+                } else if format == "short" {
+                    "SP-CURRENT"
+                } else {
+                    "AR-CURRENT"
+                };
                 if clock_blocked {
-                    evaluated.report.reject(if format=="short"{"SP-CURRENT"}else{"AR-CURRENT"},"clock",0..text.len(),"Resolve the persisted clock blocker before asserting this edit is current.");
+                    evaluated.report.reject(current_rule,"clock",0..text.len(),"Resolve the persisted clock blocker before asserting this edit is current.");
                 }
                 let expired: bool = tx.query_row(
                     "SELECT expires_at<=?1 FROM drafts WHERE id=?2",
@@ -215,7 +306,7 @@ pub(crate) fn apply(
                     |r| r.get(0),
                 )?;
                 if expired {
-                    evaluated.report.reject(if format=="short"{"SP-CURRENT"}else{"AR-CURRENT"},"deadline",0..text.len(),"The generation deadline expired; request fresh generation before editing for delivery.");
+                    evaluated.report.reject(current_rule,"deadline",0..text.len(),"The generation deadline expired; request fresh generation before editing for delivery.");
                 }
                 if evaluated.report.passed && evaluated.copy == old_copy {
                     json!({"status":"already_applied","revision":revision,"reason":"UNCHANGED_COPY"})
@@ -264,40 +355,58 @@ pub(crate) fn apply(
             if !capacity(tx, job_cap, draft_cap)? {
                 return Err(StoreError::QueueFull);
             }
-            let opportunity: Option<String> =
-                tx.query_row("SELECT opportunity_id FROM jobs WHERE id=?1", [job], |r| {
-                    r.get(0)
-                })?;
-            let fresh = match evidence.data() {
-                EvidenceData::Market(rows) => crate::sources::binance::fresh(rows, utc(now)?),
-                EvidenceData::Opportunity(o) => o
-                    .current_errors(utc(now)?, context.active_opportunity_version.as_deref())
-                    .is_empty(),
-            };
             if clock_blocked {
                 json!({"status":"rejected","reason":"CLOCK_BLOCKED"})
-            } else if !fresh {
-                json!({"status":"rejected","reason":"EVIDENCE_NOT_CURRENT"})
-            } else {
-                let replacement = admit(
-                    tx,
-                    now,
-                    &format,
-                    if opportunity.is_some() {
-                        "opportunity"
-                    } else {
-                        "market"
-                    },
-                    opportunity.as_deref(),
-                    None,
-                    None,
+            } else if research_job {
+                // Persona draft: regenerate means a fresh research cycle
+                // (new briefs, new candidates), never a legacy market job.
+                let cycle_id = format!("cycle-{now}");
+                let replacement =
+                    admit_cycle(tx, now, &cycle_id, None, None, Some((draft, revision)))?;
+                tx.execute(
+                    "UPDATE jobs SET parent_job=?1 WHERE id=?2",
+                    params![job, replacement],
                 )?;
-                tx.execute("UPDATE jobs SET parent_job=?1,snapshot_id=?2,stage='evidence_ready',context_json=?3 WHERE id=?4",params![job,snapshot,json!({"schema_version":1,"parent_draft":draft,"parent_revision":revision}).to_string(),replacement])?;
-                json!({"status":"applied","job_id":replacement,"approval_inherited":false})
+                json!({"status":"applied","job_id":replacement,"cycle_id":cycle_id,"approval_inherited":false})
+            } else {
+                let opportunity: Option<String> =
+                    tx.query_row("SELECT opportunity_id FROM jobs WHERE id=?1", [job], |r| {
+                        r.get(0)
+                    })?;
+                let fresh = match evidence.data() {
+                    EvidenceData::Market(rows) => crate::sources::binance::fresh(rows, utc(now)?),
+                    EvidenceData::Opportunity(o) => o
+                        .current_errors(utc(now)?, context.active_opportunity_version.as_deref())
+                        .is_empty(),
+                };
+                if !fresh {
+                    json!({"status":"rejected","reason":"EVIDENCE_NOT_CURRENT"})
+                } else {
+                    let replacement = admit(
+                        tx,
+                        now,
+                        &format,
+                        if opportunity.is_some() {
+                            "opportunity"
+                        } else {
+                            "market"
+                        },
+                        opportunity.as_deref(),
+                        None,
+                        None,
+                    )?;
+                    tx.execute("UPDATE jobs SET parent_job=?1,snapshot_id=?2,stage='evidence_ready',context_json=?3 WHERE id=?4",params![job,snapshot,json!({"schema_version":1,"parent_draft":draft,"parent_revision":revision}).to_string(),replacement])?;
+                    json!({"status":"applied","job_id":replacement,"approval_inherited":false})
+                }
             }
         }
-        Action::Shared { at } => {
-            if lifecycle == "shared_reported" {
+        Action::Shared { at, url } => {
+            if url
+                .as_deref()
+                .is_some_and(|url| !two_engines::valid_shared_url(url))
+            {
+                json!({"status":"rejected","reason":"INVALID_SHARED_URL"})
+            } else if lifecycle == "shared_reported" {
                 json!({"status":"already_applied","state":"shared_reported"})
             } else if at.is_some_and(|at| at < created || at > now)
                 || at.is_none() && lifecycle != "ready"
@@ -305,7 +414,40 @@ pub(crate) fn apply(
                 json!({"status":"rejected","reason":"SHARED_REQUIRES_READY_OR_VALID_HISTORICAL_TIME"})
             } else {
                 cas(tx, draft, revision, version, "shared_reported")?;
-                json!({"status":"applied","state":"shared_reported","historical":at.is_some(),"asserted_at":at.unwrap_or(now),"received_at":now,"prior_ready":lifecycle=="ready"})
+                let mut result = json!({"status":"applied","state":"shared_reported","historical":at.is_some(),"asserted_at":at.unwrap_or(now),"received_at":now,"prior_ready":lifecycle=="ready"});
+                if let Some(url) = url {
+                    result["url"] = json!(url);
+                }
+                result
+            }
+        }
+        Action::Promote { candidate_id } => {
+            if candidate_id.is_empty() || candidate_id.len() > 64 {
+                return Err(StoreError::Input);
+            }
+            if matches!(
+                lifecycle.as_str(),
+                "rejected" | "shared_reported" | "superseded"
+            ) {
+                json!({"status":"rejected","reason":"REVIEW_TERMINAL"})
+            } else if !research_job {
+                json!({"status":"rejected","reason":"PROMOTE_REQUIRES_PERSONA_PLAN"})
+            } else {
+                promote(
+                    tx,
+                    draft,
+                    revision,
+                    version,
+                    job,
+                    attempt,
+                    snapshot,
+                    &old_plan,
+                    &old_copy,
+                    &job_context,
+                    candidate_id,
+                    actor,
+                    now,
+                )?
             }
         }
     };
@@ -324,6 +466,122 @@ pub(crate) fn apply(
         1,
     )?;
     Ok(result)
+}
+/// Promote a stored PersonaPlan alternate: validate it on its own
+/// against the briefs in job context (Delivery stage); on success it
+/// becomes the current revision with a fresh package, on failure the
+/// proposed revision is recorded invalid and the current revision is
+/// left intact.
+#[allow(clippy::too_many_arguments)]
+fn promote(
+    tx: &Transaction<'_>,
+    draft: i64,
+    revision: u32,
+    version: i64,
+    job: i64,
+    attempt: i64,
+    snapshot: i64,
+    old_plan: &str,
+    old_copy: &str,
+    job_context: &Value,
+    candidate_id: &str,
+    actor: &str,
+    now: i64,
+) -> Result<Value, StoreError> {
+    let Some(plan) = two_engines::persona_plan(old_plan) else {
+        return Ok(json!({"status":"rejected","reason":"PROMOTE_REQUIRES_PERSONA_PLAN"}));
+    };
+    let Some(candidate) = plan
+        .candidates
+        .iter()
+        .find(|candidate| candidate.candidate_id == candidate_id)
+    else {
+        return Ok(
+            json!({"status":"rejected","reason":"UNKNOWN_CANDIDATE","candidate_id":candidate_id}),
+        );
+    };
+    let anchor = Arc::new(load_snapshot(tx, snapshot)?);
+    let briefs = two_engines::briefs_from_context(job_context, Some(anchor.clone()))?;
+    let Some(brief) = briefs
+        .iter()
+        .find(|brief| brief.brief_id == candidate.brief_id)
+    else {
+        return Ok(
+            json!({"status":"rejected","reason":"UNKNOWN_BRIEF","candidate_id":candidate_id}),
+        );
+    };
+    let rendered = pr::render(candidate, brief).map_err(|_| StoreError::Input)?;
+    if rendered.text == old_copy {
+        return Ok(
+            json!({"status":"already_applied","revision":revision,"candidate_id":candidate_id,"reason":"ALREADY_CURRENT"}),
+        );
+    }
+    let settings = two_engines::persona_settings(job_context);
+    let persona_context = two_engines::persona_context(
+        tx,
+        &settings,
+        now,
+        CurrentnessStage::Delivery,
+        Some((draft, revision)),
+    )?;
+    let mut report = PersonaValidator::validate(candidate, &rendered, brief, &persona_context);
+    report.snapshot_hash = anchor.hash().to_string();
+    report.candidate_hash = content_hash(rendered.text.as_bytes());
+    let next: u32 = tx.query_row("SELECT max(revision)+1 FROM (SELECT revision FROM short_revisions WHERE draft_id=?1 UNION ALL SELECT revision FROM article_revisions WHERE draft_id=?1 UNION ALL SELECT revision FROM human_submissions WHERE draft_id=?1)", [draft], |r| r.get(0))?;
+    if next > 2147483647 {
+        return Err(StoreError::Input);
+    }
+    tx.execute(
+        "INSERT INTO human_submissions(draft_id,revision,parent_revision,actor,raw,created_at) VALUES(?1,?2,?3,?4,?5,?6)",
+        params![draft, next, revision, actor, format!("promote:{candidate_id}"), now],
+    )?;
+    let submission = tx.last_insert_rowid();
+    tx.execute(
+        "INSERT INTO validation_reports(job_id,submission_id,format,draft_id,revision,schema_version,policy_hash,passed,report_json,checked_at) VALUES(?1,?2,'short',?3,?4,1,?5,?6,?7,?8)",
+        params![job, submission, draft, next, report.policy_hash, report.passed, serde_json::to_string(&report)?, now],
+    )?;
+    tx.execute(
+        "INSERT INTO short_revisions(draft_id,revision,attempt_id,snapshot_id,candidate,plan_json,copy,source_map,prompt_hash,renderer_version,validator_version,policy_hash,content_hash,author_kind,valid,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'human-promote',?9,?10,?11,?12,'human',?13,?14)",
+        params![
+            draft,
+            next,
+            attempt,
+            snapshot,
+            serde_json::to_string(candidate)?,
+            old_plan,
+            rendered.text,
+            json!({"schema_version":1,"segments":rendered.segments}).to_string(),
+            PERSONA_RENDERER_VERSION,
+            report.validator_version,
+            report.policy_hash,
+            report.candidate_hash,
+            report.passed,
+            now
+        ],
+    )?;
+    if report.passed {
+        cancel(tx, draft, revision)?;
+        if tx.execute("UPDATE drafts SET current_revision=?1,lifecycle='awaiting_delivery',state_version=state_version+1 WHERE id=?2 AND state_version=?3 AND current_revision=?4", params![next, draft, version, revision])? != 1 {
+            return Err(StoreError::Conflict);
+        }
+        deliver::enqueue_package(tx, draft, next, now)?;
+        status(
+            tx,
+            draft,
+            next,
+            &format!(
+                "Candidate {candidate_id} promoted to revision {next}. Review the new package."
+            ),
+            now,
+        )?;
+        Ok(
+            json!({"status":"applied","revision":next,"candidate_id":candidate_id,"state":"awaiting_delivery","report":report}),
+        )
+    } else {
+        Ok(
+            json!({"status":"rejected","reason":"VALIDATION_FAILED","proposed_revision":next,"candidate_id":candidate_id,"report":report}),
+        )
+    }
 }
 fn cas(
     tx: &Transaction<'_>,
@@ -568,17 +826,34 @@ fn parse_action(text: &str, draft: i64, revision: u32) -> Result<Action, &'stati
         }),
         "edit" if !rest.is_empty() => Ok(Action::Edit { text: rest.into() }),
         "regenerate" if rest.is_empty() => Ok(Action::Regenerate),
-        "shared" => Ok(Action::Shared {
-            at: if rest.is_empty() {
-                None
-            } else {
-                Some(
-                    chrono::DateTime::parse_from_rfc3339(rest)
-                        .map_err(|_| "INVALID_SHARED_TIME")?
-                        .timestamp_millis(),
-                )
-            },
-        }),
+        "promote" if !rest.is_empty() && !rest.contains(char::is_whitespace) => {
+            Ok(Action::Promote {
+                candidate_id: rest.into(),
+            })
+        }
+        // shared [RFC3339] [https://url] — either part optional, in
+        // either order when both are present the time comes first.
+        "shared" => {
+            let mut at = None;
+            let mut url = None;
+            for field in rest.split_whitespace() {
+                if field.starts_with("https://") {
+                    if url.is_some() || !two_engines::valid_shared_url(field) {
+                        return Err("INVALID_SHARED_URL");
+                    }
+                    url = Some(field.to_string());
+                } else if at.is_none() {
+                    at = Some(
+                        chrono::DateTime::parse_from_rfc3339(field)
+                            .map_err(|_| "INVALID_SHARED_TIME")?
+                            .timestamp_millis(),
+                    );
+                } else {
+                    return Err("INVALID_REVIEW_COMMAND");
+                }
+            }
+            Ok(Action::Shared { at, url })
+        }
         _ => Err("INVALID_REVIEW_COMMAND"),
     }
 }

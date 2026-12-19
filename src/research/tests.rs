@@ -1,0 +1,607 @@
+//! Research suite (design section 9.1). Fixture candidates with known
+//! dates/sources, loopback HTTP for fetch adapters, no live network.
+use super::{
+    brief::{Claim, ClaimStatus, SourceKind, VerificationMethod},
+    classify,
+    cycle::{run_cycle, CycleStatus},
+    sources::{
+        news::NewsAdapter, observations::ObservationsAdapter, reddit::RedditAdapter,
+        x::XManualAdapter, CollectOutcome, MarketAdapter, OpportunityAdapter, ResearchConfig,
+        SourceAdapter, SourceCandidate, SourceError,
+    },
+    verify::{verify, ReasonCode},
+};
+use crate::editorial::fixtures;
+use chrono::{DateTime, TimeDelta, Utc};
+use std::{
+    io::{Read, Write},
+    net::TcpListener,
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+
+fn now() -> DateTime<Utc> {
+    "2026-12-19T12:00:00Z".parse().unwrap()
+}
+fn config() -> ResearchConfig {
+    ResearchConfig::default()
+}
+fn candidate(kind: SourceKind, title: &str, published: DateTime<Utc>) -> SourceCandidate {
+    let mut candidate = SourceCandidate::new(kind, "fixture", title, now());
+    candidate.url = Some("https://example.org/story".into());
+    candidate.published_at = Some(published);
+    candidate.what_happened = format!("{title} happened, per the source.");
+    candidate.why_it_matters = "It matters to the fixture.".into();
+    candidate
+}
+struct StaticAdapter(Vec<SourceCandidate>);
+impl SourceAdapter for StaticAdapter {
+    fn name(&self) -> &str {
+        "static"
+    }
+    fn collect(&mut self, _now: DateTime<Utc>) -> Result<CollectOutcome, SourceError> {
+        Ok(CollectOutcome {
+            candidates: std::mem::take(&mut self.0),
+            errors: Vec::new(),
+        })
+    }
+}
+fn server(
+    responses: Vec<(u16, String)>,
+) -> (String, mpsc::Receiver<String>, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        for (status, body) in responses {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            let mut buffer = [0; 1024];
+            loop {
+                let n = socket.read(&mut buffer).unwrap();
+                bytes.extend_from_slice(&buffer[..n]);
+                if n == 0 || bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = tx.send(String::from_utf8(bytes).unwrap());
+            write!(
+                socket,
+                "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    (address, rx, handle)
+}
+
+#[test]
+fn stale_topic_presented_as_current_is_rejected() {
+    let old = candidate(
+        SourceKind::Reddit,
+        "Ancient viral post resurfaces",
+        now() - TimeDelta::days(10),
+    );
+    let rejection = verify(&old, &config(), now()).unwrap_err();
+    assert_eq!(rejection.reason_code, ReasonCode::Stale);
+    let outcome = run_cycle(
+        &config(),
+        "20261219",
+        vec![Box::new(StaticAdapter(vec![old]))],
+        &[],
+        now(),
+    );
+    assert_eq!(outcome.status, CycleStatus::CycleEmpty);
+    assert!(outcome.briefs.is_empty());
+    assert_eq!(outcome.rejections[0].reason_code, ReasonCode::Stale);
+}
+
+#[test]
+fn wrong_date_claimed_vs_source_is_rejected() {
+    let mut item = candidate(
+        SourceKind::News,
+        "Monday announcement",
+        now() - TimeDelta::days(1),
+    );
+    item.claimed_published_at = Some(now() - TimeDelta::days(2));
+    assert_eq!(
+        verify(&item, &config(), now()).unwrap_err().reason_code,
+        ReasonCode::WrongDate
+    );
+    item.claimed_published_at = Some(now() - TimeDelta::days(1) + TimeDelta::minutes(30));
+    assert!(verify(&item, &config(), now()).is_ok());
+    let future = candidate(
+        SourceKind::Reddit,
+        "Tomorrow's post",
+        now() + TimeDelta::hours(3),
+    );
+    assert_eq!(
+        verify(&future, &config(), now()).unwrap_err().reason_code,
+        ReasonCode::WrongDate
+    );
+}
+
+#[test]
+fn fabricated_candidates_are_rejected() {
+    let fresh = now() - TimeDelta::hours(2);
+    let mut empty_title = candidate(SourceKind::Reddit, "  ", fresh);
+    empty_title.what_happened = "Something happened.".into();
+    assert_eq!(
+        verify(&empty_title, &config(), now())
+            .unwrap_err()
+            .reason_code,
+        ReasonCode::Fabricated
+    );
+    let mut http_url = candidate(SourceKind::News, "A story", fresh);
+    http_url.url = Some("http://example.org/story".into());
+    assert_eq!(
+        verify(&http_url, &config(), now()).unwrap_err().reason_code,
+        ReasonCode::Fabricated
+    );
+    let mut no_url = candidate(SourceKind::XPost, "A trend", fresh);
+    no_url.url = None;
+    no_url.verification_method = VerificationMethod::HumanAttested;
+    no_url.attested_by = Some("zyel".into());
+    assert_eq!(
+        verify(&no_url, &config(), now()).unwrap_err().reason_code,
+        ReasonCode::Fabricated
+    );
+    let mut unattested = candidate(SourceKind::XPost, "A trend", fresh);
+    unattested.verification_method = VerificationMethod::HumanAttested;
+    unattested.attested_by = None;
+    assert_eq!(
+        verify(&unattested, &config(), now())
+            .unwrap_err()
+            .reason_code,
+        ReasonCode::Fabricated
+    );
+}
+
+#[test]
+fn missing_source_and_unverified_are_rejected() {
+    let mut snippet = candidate(
+        SourceKind::News,
+        "Snippet story",
+        now() - TimeDelta::hours(1),
+    );
+    snippet.verification_method = VerificationMethod::SearchSnippet;
+    assert_eq!(
+        verify(&snippet, &config(), now()).unwrap_err().reason_code,
+        ReasonCode::Unverified
+    );
+    let mut dateless = candidate(SourceKind::News, "Dateless story", now());
+    dateless.published_at = None;
+    assert_eq!(
+        verify(&dateless, &config(), now()).unwrap_err().reason_code,
+        ReasonCode::Unverified
+    );
+    assert!(Claim::verified("It happened.", None, None).is_err());
+    assert!(Claim::verified("It happened.", Some("https://example.org".into()), None).is_ok());
+}
+
+#[test]
+fn speculation_is_never_stored_as_fact() {
+    let mut item = candidate(
+        SourceKind::Reddit,
+        "Agent framework release",
+        now() - TimeDelta::hours(3),
+    );
+    item.excerpt =
+        "The release notes list a new scheduler. This might replace every workflow tool. I think the demo was staged."
+            .into();
+    let claims = classify::split_claims(&item).unwrap();
+    assert_eq!(claims[0].status, ClaimStatus::Verified);
+    assert!(claims[0].source_ref.is_some());
+    assert!(claims
+        .iter()
+        .any(|c| c.status == ClaimStatus::Speculation && c.statement.contains("might")));
+    assert!(claims
+        .iter()
+        .any(|c| c.status == ClaimStatus::Opinion && c.statement.contains("I think")));
+    assert!(claims
+        .iter()
+        .filter(|c| c.status != ClaimStatus::Verified)
+        .all(|c| c.fact_id.is_none() && c.source_ref.is_none()));
+}
+
+#[test]
+fn saturated_topics_are_rejected_with_prior_cycles() {
+    let prior_candidate = candidate(
+        SourceKind::News,
+        "Local model runs on a phone",
+        now() - TimeDelta::days(3),
+    );
+    let prior = classify::build_brief(
+        &prior_candidate,
+        &config(),
+        "20261216",
+        "r-20261216-1".into(),
+        now() - TimeDelta::days(3),
+    )
+    .unwrap();
+    let mut same_url = candidate(
+        SourceKind::News,
+        "Completely different headline here",
+        now() - TimeDelta::hours(1),
+    );
+    same_url.url = prior.source_url.clone();
+    let outcome = run_cycle(
+        &config(),
+        "20261219",
+        vec![Box::new(StaticAdapter(vec![same_url]))],
+        std::slice::from_ref(&prior),
+        now(),
+    );
+    assert_eq!(outcome.status, CycleStatus::CycleEmpty);
+    assert_eq!(outcome.rejections[0].reason_code, ReasonCode::Saturated);
+    assert_eq!(outcome.rejections[0].prior_cycle_ids, vec!["20261216"]);
+    let mut same_title = candidate(
+        SourceKind::Reddit,
+        "Local model runs on a phone!",
+        now() - TimeDelta::hours(1),
+    );
+    same_title.url = Some("https://example.org/other".into());
+    let outcome = run_cycle(
+        &config(),
+        "20261219",
+        vec![Box::new(StaticAdapter(vec![same_title]))],
+        std::slice::from_ref(&prior),
+        now(),
+    );
+    assert_eq!(outcome.rejections[0].reason_code, ReasonCode::Saturated);
+    let mut old_prior = prior.clone();
+    old_prior.created_at_utc = now() - TimeDelta::days(20);
+    let fresh = candidate(
+        SourceKind::News,
+        "Local model runs on a phone",
+        now() - TimeDelta::hours(1),
+    );
+    let outcome = run_cycle(
+        &config(),
+        "20261219",
+        vec![Box::new(StaticAdapter(vec![fresh]))],
+        &[old_prior],
+        now(),
+    );
+    assert_eq!(outcome.briefs.len(), 1);
+}
+
+#[test]
+fn freshness_boundaries_are_exact_per_kind() {
+    for (kind, bound) in [
+        (SourceKind::Reddit, TimeDelta::hours(48)),
+        (SourceKind::XPost, TimeDelta::hours(48)),
+        (SourceKind::News, TimeDelta::hours(72)),
+        (SourceKind::Observation, TimeDelta::hours(168)),
+    ] {
+        let mut at_bound = candidate(kind, "Boundary topic", now() - bound);
+        if kind == SourceKind::Observation {
+            at_bound.url = None;
+            at_bound.observed_at = Some(now() - bound);
+            at_bound.verification_method = VerificationMethod::HumanAttested;
+            at_bound.attested_by = Some("zyel".into());
+        }
+        if kind == SourceKind::XPost {
+            at_bound.verification_method = VerificationMethod::HumanAttested;
+            at_bound.attested_by = Some("zyel".into());
+        }
+        assert!(
+            verify(&at_bound, &config(), now()).is_ok(),
+            "{kind:?} exactly at bound must be fresh"
+        );
+        let mut past = at_bound.clone();
+        past.published_at = Some(now() - bound - TimeDelta::milliseconds(1));
+        if kind == SourceKind::Observation {
+            past.observed_at = past.published_at;
+        }
+        assert_eq!(
+            verify(&past, &config(), now()).unwrap_err().reason_code,
+            ReasonCode::Stale,
+            "{kind:?} one millisecond past bound must be stale"
+        );
+    }
+}
+
+#[test]
+fn reddit_loopback_parses_and_failure_degrades_per_source() {
+    let created = (now() - TimeDelta::hours(2)).timestamp();
+    let body = serde_json::json!({"data":{"children":[
+        {"data":{"title":"Agents learn to use tools","permalink":"/r/technology/comments/abc/agents/","created_utc":created,"selftext":"A long discussion. This might change workflows.","score":420,"num_comments":87,"over_18":false,"stickied":false,"subreddit":"technology"}},
+        {"data":{"title":"Pinned megathread","permalink":"/r/technology/comments/def/pinned/","created_utc":created,"selftext":"","score":10,"num_comments":3,"over_18":false,"stickied":true,"subreddit":"technology"}}
+    ]}})
+    .to_string();
+    let (base, requests, handle) = server(vec![(200, body)]);
+    let mut adapter = RedditAdapter {
+        subs: vec!["technology".into()],
+        base_url: base,
+        limit_per_sub: 10,
+        user_agent: "fixture".into(),
+    };
+    let outcome = adapter.collect(now()).unwrap();
+    handle.join().unwrap();
+    assert_eq!(outcome.candidates.len(), 2);
+    assert_eq!(outcome.candidates[0].score, Some(420));
+    assert!(outcome.candidates[0].in_scope);
+    assert!(!outcome.candidates[1].in_scope);
+    let request = requests.recv().unwrap();
+    assert!(request.contains("/r/technology/hot.json"));
+    assert_eq!(
+        verify(&outcome.candidates[1], &config(), now())
+            .unwrap_err()
+            .reason_code,
+        ReasonCode::OutOfScope
+    );
+
+    let (base, _requests, handle) = server(vec![(500, "boom".into())]);
+    let reddit = RedditAdapter {
+        subs: vec!["technology".into()],
+        base_url: base,
+        limit_per_sub: 10,
+        user_agent: "fixture".into(),
+    };
+    let fresh = candidate(
+        SourceKind::News,
+        "A fresh story",
+        now() - TimeDelta::hours(1),
+    );
+    let outcome = run_cycle(
+        &config(),
+        "20261219",
+        vec![Box::new(reddit), Box::new(StaticAdapter(vec![fresh]))],
+        &[],
+        now(),
+    );
+    handle.join().unwrap();
+    assert_eq!(outcome.briefs.len(), 1);
+    assert!(outcome
+        .rejections
+        .iter()
+        .any(|r| r.reason_code == ReasonCode::FetchFailed && r.source_name == "reddit"));
+    assert_eq!(outcome.source_errors.len(), 1);
+}
+
+#[test]
+fn news_loopback_rss_parses_and_dateless_item_is_unverified() {
+    let pub_date = (now() - TimeDelta::hours(5)).format("%a, %d %b %Y %H:%M:%S GMT");
+    let body = format!(
+        "<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>Fixture News</title>\
+         <item><title>Model &amp; agent release</title><link>https://example.org/model</link>\
+         <pubDate>{pub_date}</pubDate><description><![CDATA[A release happened. It reportedly doubles speed.]]></description></item>\
+         <item><title>Dateless item</title><link>https://example.org/dateless</link>\
+         <description>No date here.</description></item>\
+         </channel></rss>"
+    );
+    let (base, _requests, handle) = server(vec![(200, body)]);
+    let mut adapter = NewsAdapter {
+        feeds: vec![format!("{base}/feed.xml")],
+        limit_per_feed: 10,
+        user_agent: "fixture".into(),
+    };
+    let outcome = adapter.collect(now()).unwrap();
+    handle.join().unwrap();
+    assert_eq!(outcome.candidates.len(), 2);
+    assert_eq!(outcome.candidates[0].title, "Model & agent release");
+    assert_eq!(outcome.candidates[0].source_name, "Fixture News");
+    assert!(verify(&outcome.candidates[0], &config(), now()).is_ok());
+    assert_eq!(
+        verify(&outcome.candidates[1], &config(), now())
+            .unwrap_err()
+            .reason_code,
+        ReasonCode::Unverified
+    );
+    let (base, _requests, handle) = server(vec![(200, "<html>not a feed</html>".into())]);
+    let mut adapter = NewsAdapter {
+        feeds: vec![format!("{base}/feed.xml")],
+        limit_per_feed: 10,
+        user_agent: "fixture".into(),
+    };
+    assert!(adapter.collect(now()).is_err());
+    handle.join().unwrap();
+}
+
+#[test]
+fn manual_intake_missing_is_zero_and_malformed_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let trends = dir.path().join("trends.json");
+    let mut adapter = XManualAdapter {
+        path: trends.clone(),
+    };
+    assert!(adapter.collect(now()).unwrap().candidates.is_empty());
+
+    std::fs::write(&trends, "{not json").unwrap();
+    let error = adapter.collect(now()).unwrap_err();
+    assert!(error.message.contains("fail closed"), "{}", error.message);
+
+    std::fs::write(
+        &trends,
+        serde_json::json!({"schema_version":1,"trends":[{
+            "url":"https://x.com/example/status/1","topic":"Agent drama",
+            "what_happened":"An agent deleted a staging database.",
+            "why_it_matters":"Autonomy without a leash.",
+            "published_at":(now()-TimeDelta::hours(4)).to_rfc3339(),
+            "attested_by":"zyel"
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let outcome = adapter.collect(now()).unwrap();
+    assert_eq!(outcome.candidates.len(), 1);
+    assert_eq!(
+        outcome.candidates[0].verification_method,
+        VerificationMethod::HumanAttested
+    );
+    assert!(verify(&outcome.candidates[0], &config(), now()).is_ok());
+
+    let observations = dir.path().join("observations.json");
+    let mut adapter = ObservationsAdapter {
+        path: observations.clone(),
+    };
+    assert!(adapter.collect(now()).unwrap().candidates.is_empty());
+    std::fs::write(
+        &observations,
+        serde_json::json!({"schema_version":1,"observations":[{
+            "text":"The warehouse scanner beeps at everyone equally.",
+            "observed_at":(now()-TimeDelta::days(1)).to_rfc3339(),
+            "attested_by":"zyel","extra":true
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    assert!(adapter.collect(now()).is_err());
+    std::fs::write(
+        &observations,
+        serde_json::json!({"schema_version":1,"observations":[{
+            "text":"The warehouse scanner beeps at everyone equally.",
+            "observed_at":(now()-TimeDelta::days(1)).to_rfc3339(),
+            "attested_by":"zyel"
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let outcome = adapter.collect(now()).unwrap();
+    assert_eq!(outcome.candidates.len(), 1);
+    assert!(outcome.candidates[0].url.is_none());
+    assert!(verify(&outcome.candidates[0], &config(), now()).is_ok());
+}
+
+#[test]
+fn market_and_opportunity_fold_into_briefs() {
+    let at = fixtures::now();
+    let catalog = crate::sources::opportunities::parse_file(
+        &serde_json::to_vec(&fixtures::opportunity_json()).unwrap(),
+        at,
+    )
+    .unwrap();
+    let outcome = run_cycle(
+        &config(),
+        "20261207",
+        vec![
+            Box::new(MarketAdapter {
+                snapshot: Some(fixtures::market()),
+            }),
+            Box::new(OpportunityAdapter {
+                entries: catalog.entries().to_vec(),
+            }),
+        ],
+        &[],
+        at,
+    );
+    assert_eq!(outcome.briefs.len(), 2, "{:?}", outcome.rejections);
+    let market = outcome
+        .briefs
+        .iter()
+        .find(|b| b.source_kind == SourceKind::Market)
+        .unwrap();
+    assert!(market.frame_ids.iter().any(|id| id == "BTCUSDT.price"));
+    assert!(!market.facts.is_empty());
+    assert_eq!(market.category_hint, Some(super::brief::Category::C));
+    assert!(market.snapshot_hash.is_some());
+    let opportunity = outcome
+        .briefs
+        .iter()
+        .find(|b| b.source_kind == SourceKind::Opportunity)
+        .unwrap();
+    assert!(opportunity.frame_ids.is_empty());
+    assert_eq!(
+        opportunity.official_url.as_deref(),
+        Some("https://example.org/")
+    );
+    assert_eq!(
+        opportunity.verification_method,
+        VerificationMethod::HumanAttested
+    );
+    assert_eq!(outcome.radar.len(), 2);
+    let outcome = run_cycle(
+        &config(),
+        "20261207",
+        vec![Box::new(MarketAdapter {
+            snapshot: Some(fixtures::market()),
+        })],
+        &[],
+        at + TimeDelta::hours(1),
+    );
+    assert_eq!(outcome.status, CycleStatus::CycleEmpty);
+    assert_eq!(outcome.rejections[0].reason_code, ReasonCode::Stale);
+}
+
+#[test]
+fn cycle_is_deterministic_and_selection_is_diverse() {
+    let build = || {
+        vec![
+            candidate(SourceKind::News, "Story alpha", now() - TimeDelta::hours(1)),
+            candidate(SourceKind::News, "Story beta", now() - TimeDelta::hours(2)),
+            candidate(
+                SourceKind::Reddit,
+                "Thread gamma",
+                now() - TimeDelta::hours(3),
+            ),
+            candidate(SourceKind::News, "Story delta", now() - TimeDelta::hours(4)),
+            candidate(
+                SourceKind::Reddit,
+                "Thread epsilon",
+                now() - TimeDelta::hours(5),
+            ),
+            candidate(SourceKind::News, "Story zeta", now() - TimeDelta::hours(6)),
+            candidate(SourceKind::News, "Story eta", now() - TimeDelta::hours(7)),
+            candidate(SourceKind::News, "Story theta", now() - TimeDelta::hours(8)),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut c)| {
+            c.url = Some(format!("https://example.org/{i}"));
+            c
+        })
+        .collect::<Vec<_>>()
+    };
+    let run = || {
+        run_cycle(
+            &config(),
+            "20261219",
+            vec![Box::new(StaticAdapter(build()))],
+            &[],
+            now(),
+        )
+    };
+    let (first, second) = (run(), run());
+    assert_eq!(first.briefs.len(), 6);
+    assert_eq!(
+        serde_json::to_string(&first.briefs).unwrap(),
+        serde_json::to_string(&second.briefs).unwrap()
+    );
+    assert_eq!(first.rejections, second.rejections);
+    assert_eq!(first.briefs[0].brief_id, "r-20261219-1");
+    assert!(first
+        .briefs
+        .iter()
+        .any(|b| b.source_kind == SourceKind::Reddit));
+    assert!(first
+        .rejections
+        .iter()
+        .any(|r| r.reason_code == ReasonCode::NotSelected));
+}
+
+#[test]
+fn research_module_makes_zero_model_calls_by_construction() {
+    for source in [
+        include_str!("mod.rs"),
+        include_str!("brief.rs"),
+        include_str!("classify.rs"),
+        include_str!("cycle.rs"),
+        include_str!("verify.rs"),
+        include_str!("sources.rs"),
+        include_str!("sources/reddit.rs"),
+        include_str!("sources/news.rs"),
+        include_str!("sources/x.rs"),
+        include_str!("sources/observations.rs"),
+    ] {
+        assert!(!source.contains("crate::providers"));
+        assert!(!source.contains("providers::"));
+        assert!(!source.contains("ModelProvider"));
+        assert!(!source.contains("CompletionRequest"));
+    }
+}

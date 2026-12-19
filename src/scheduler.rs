@@ -2,7 +2,7 @@
 use crate::{
     clock::Clock,
     storage::{
-        repository::{admit, capacity, utc},
+        repository::{admit, admit_cycle, capacity, utc},
         sqlite::{event, Store, StoreError},
     },
 };
@@ -12,10 +12,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::time::Duration;
 
+fn default_schedule_kind() -> String {
+    "legacy".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScheduleDefinition {
     pub id: String,
+    /// `legacy` (pre-two-engines slot; the serde default so old
+    /// definition_json still parses) or `research_cycle`.
+    #[serde(default = "default_schedule_kind")]
+    pub kind: String,
     pub format: String,
     pub lane: String,
     pub opportunity: Option<String>,
@@ -26,6 +34,9 @@ pub struct ScheduleDefinition {
     pub offset_minutes: i32,
 }
 impl ScheduleDefinition {
+    pub fn is_research_cycle(&self) -> bool {
+        self.kind == "research_cycle"
+    }
     pub fn validate(&self) -> Result<(), StoreError> {
         if self.id.is_empty()
             || self.id.len() > 64
@@ -33,6 +44,11 @@ impl ScheduleDefinition {
                 .id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || !matches!(self.kind.as_str(), "legacy" | "research_cycle")
+            // A research cycle reuses the short/market storage shape; the
+            // schema CHECKs forbid a new format/lane without a migration.
+            || (self.is_research_cycle()
+                && (self.format != "short" || self.lane != "market" || self.opportunity.is_some()))
             || !matches!(self.format.as_str(), "short" | "article")
             || !matches!(self.lane.as_str(), "market" | "opportunity")
             || (self.lane == "opportunity") != self.opportunity.is_some()
@@ -92,12 +108,21 @@ impl Store {
         if exists {
             return Ok(());
         }
+        // Fresh databases seed only the research-cycle slot(s). The legacy
+        // market-short/market-article slots are retired: an existing
+        // database keeps whatever it has until the operator disables them
+        // and sets research-cycle (see README deploy steps).
         self.write(now, "schedules_initialized", None, json!({}), |tx| {
-            for (index, time) in settings.schedule.market_short.iter().enumerate() {
+            for (index, time) in settings.schedule.research_cycle.iter().enumerate() {
                 set(
                     tx,
                     &ScheduleDefinition {
-                        id: format!("market-short-{}", index + 1),
+                        id: if index == 0 {
+                            "research-cycle".into()
+                        } else {
+                            format!("research-cycle-{}", index + 1)
+                        },
+                        kind: "research_cycle".into(),
                         format: "short".into(),
                         lane: "market".into(),
                         opportunity: None,
@@ -109,30 +134,6 @@ impl Store {
                     now,
                 )?;
             }
-            let weekly = &settings.schedule.market_article;
-            let weekday = match weekly.weekday {
-                crate::config::Weekday::Monday => 0,
-                crate::config::Weekday::Tuesday => 1,
-                crate::config::Weekday::Wednesday => 2,
-                crate::config::Weekday::Thursday => 3,
-                crate::config::Weekday::Friday => 4,
-                crate::config::Weekday::Saturday => 5,
-                crate::config::Weekday::Sunday => 6,
-            };
-            set(
-                tx,
-                &ScheduleDefinition {
-                    id: "market-article".into(),
-                    format: "article".into(),
-                    lane: "market".into(),
-                    opportunity: None,
-                    hour: weekly.time.hour,
-                    minute: weekly.time.minute,
-                    weekdays: 1 << weekday,
-                    offset_minutes: 420,
-                },
-                now,
-            )?;
             Ok(())
         })
     }
@@ -220,7 +221,12 @@ impl Store {
                 } else {
                     let used:i64=tx.query_row("SELECT count(*) FROM attempts WHERE operation='model' AND utc_day=?1",[utc(now)?.format("%Y-%m-%d").to_string()],|r|r.get(0))?;
                     if !capacity(tx,job_cap,draft_cap)? || used>=i64::from(daily_cap) { return Ok(()); }
-                    match admit(tx,now,&d.format,&d.lane,d.opportunity.as_deref(),None,Some(slot)) {
+                    let admitted = if d.is_research_cycle() {
+                        admit_cycle(tx, now, &format!("cycle-{instant}"), None, Some(slot), None)
+                    } else {
+                        admit(tx,now,&d.format,&d.lane,d.opportunity.as_deref(),None,Some(slot))
+                    };
+                    match admitted {
                         Ok(job)=>{tx.execute("UPDATE schedule_slots SET disposition='admitted',job_id=?1,reason=NULL WHERE id=?2",(job,slot))?;event(tx,now,"slot_admitted",Some(slot),&json!({"job":job}))?;},
                         Err(StoreError::Input)=>{tx.execute("UPDATE schedule_slots SET disposition='skipped_missed',reason='opportunity_ineligible' WHERE id=?1",[slot])?;},
                         Err(e)=>return Err(e)

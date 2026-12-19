@@ -41,6 +41,13 @@ pub struct Settings {
     pub storage: StorageSettings,
     #[serde(default)]
     pub telegram: TelegramSettings,
+    /// Two-engines Research settings. Absent in older settings files; every
+    /// field defaults, so a pre-two-engines file still parses.
+    #[serde(default)]
+    pub research: ResearchSettings,
+    /// Two-engines Persona settings. Absent in older settings files.
+    #[serde(default)]
+    pub persona: PersonaSettings,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -135,11 +142,166 @@ pub struct WeeklySlot {
     pub weekday: Weekday,
     pub time: TimeOfDay,
 }
+fn default_research_cycle() -> Vec<TimeOfDay> {
+    vec![TimeOfDay { hour: 9, minute: 0 }]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScheduleSettings {
+    /// Daily research-cycle slots (WIB). Defaults to 09:00 when absent, so
+    /// an older settings file seeds the cycle instead of the retired slots.
+    #[serde(default = "default_research_cycle")]
+    pub research_cycle: Vec<TimeOfDay>,
+    /// Retired legacy slots: optional, parsed for backward compatibility,
+    /// ignored for seeding whenever `research_cycle` is present.
+    #[serde(default)]
     pub market_short: Vec<TimeOfDay>,
-    pub market_article: WeeklySlot,
+    #[serde(default)]
+    pub market_article: Option<WeeklySlot>,
+}
+
+fn default_trend_freshness() -> i64 {
+    48
+}
+fn default_news_freshness() -> i64 {
+    72
+}
+fn default_observation_freshness() -> i64 {
+    168
+}
+fn default_briefs_min() -> usize {
+    3
+}
+fn default_briefs_max() -> usize {
+    6
+}
+fn default_saturation_days() -> i64 {
+    14
+}
+fn default_reddit_subs() -> Vec<String> {
+    ["technology", "LocalLLaMA", "CryptoCurrency", "artificial"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+fn default_news_feeds() -> Vec<String> {
+    vec![
+        "https://feeds.arstechnica.com/arstechnica/technology-lab".into(),
+        "https://www.coindesk.com/arc/outboundfeeds/rss/".into(),
+        "https://techcrunch.com/feed/".into(),
+    ]
+}
+fn default_trends_file() -> PathBuf {
+    PathBuf::from("inputs/trends.json")
+}
+fn default_observations_file() -> PathBuf {
+    PathBuf::from("inputs/observations.json")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FreshnessSettings {
+    #[serde(default = "default_trend_freshness")]
+    pub trend: i64,
+    #[serde(default = "default_news_freshness")]
+    pub news: i64,
+    #[serde(default = "default_observation_freshness")]
+    pub observation: i64,
+}
+impl Default for FreshnessSettings {
+    fn default() -> Self {
+        Self {
+            trend: default_trend_freshness(),
+            news: default_news_freshness(),
+            observation: default_observation_freshness(),
+        }
+    }
+}
+
+/// Research Engine settings (design Appendix B). Every field defaults.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResearchSettings {
+    #[serde(default)]
+    pub freshness_hours: FreshnessSettings,
+    #[serde(default = "default_briefs_min")]
+    pub briefs_min: usize,
+    #[serde(default = "default_briefs_max")]
+    pub briefs_max: usize,
+    #[serde(default = "default_saturation_days")]
+    pub saturation_days: i64,
+    #[serde(default = "default_reddit_subs")]
+    pub reddit_subs: Vec<String>,
+    #[serde(default = "default_news_feeds")]
+    pub news_feeds: Vec<String>,
+    #[serde(default = "default_trends_file")]
+    pub trends_file: PathBuf,
+    #[serde(default = "default_observations_file")]
+    pub observations_file: PathBuf,
+}
+impl Default for ResearchSettings {
+    fn default() -> Self {
+        Self {
+            freshness_hours: FreshnessSettings::default(),
+            briefs_min: default_briefs_min(),
+            briefs_max: default_briefs_max(),
+            saturation_days: default_saturation_days(),
+            reddit_subs: default_reddit_subs(),
+            news_feeds: default_news_feeds(),
+            trends_file: default_trends_file(),
+            observations_file: default_observations_file(),
+        }
+    }
+}
+
+fn default_candidates_min() -> usize {
+    5
+}
+fn default_candidates_max() -> usize {
+    8
+}
+fn default_context_gate() -> i32 {
+    7
+}
+fn default_similarity_threshold() -> f64 {
+    0.80
+}
+fn default_memory_posts() -> usize {
+    30
+}
+fn default_true() -> bool {
+    true
+}
+
+/// Persona Engine settings (design Appendix B). Every field defaults.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonaSettings {
+    #[serde(default = "default_candidates_min")]
+    pub candidates_min: usize,
+    #[serde(default = "default_candidates_max")]
+    pub candidates_max: usize,
+    #[serde(default = "default_context_gate")]
+    pub context_gate: i32,
+    #[serde(default = "default_similarity_threshold")]
+    pub similarity_threshold: f64,
+    #[serde(default = "default_memory_posts")]
+    pub memory_posts: usize,
+    #[serde(default = "default_true")]
+    pub memory_enabled: bool,
+}
+impl Default for PersonaSettings {
+    fn default() -> Self {
+        Self {
+            candidates_min: default_candidates_min(),
+            candidates_max: default_candidates_max(),
+            context_gate: default_context_gate(),
+            similarity_threshold: default_similarity_threshold(),
+            memory_posts: default_memory_posts(),
+            memory_enabled: true,
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -255,18 +417,70 @@ impl Settings {
         if self.timezone.offset_minutes != 420 || self.timezone.label != "WIB" {
             return Err(invalid("V1 requires fixed UTC+07:00 labeled WIB."));
         }
-        let slots = &self.schedule.market_short;
-        if slots.is_empty()
-            || slots.len() > 24
-            || slots.iter().collect::<HashSet<_>>().len() != slots.len()
-            || slots
-                .iter()
-                .chain(std::iter::once(&self.schedule.market_article.time))
-                .any(|t| t.hour > 23 || t.minute > 59)
+        let cycle = &self.schedule.research_cycle;
+        let legacy = &self.schedule.market_short;
+        let valid_times = |slots: &[TimeOfDay]| {
+            slots.len() <= 24
+                && slots.iter().collect::<HashSet<_>>().len() == slots.len()
+                && slots.iter().all(|t| t.hour <= 23 && t.minute <= 59)
+        };
+        if cycle.is_empty()
+            || !valid_times(cycle)
+            || !valid_times(legacy)
+            || self
+                .schedule
+                .market_article
+                .as_ref()
+                .is_some_and(|slot| slot.time.hour > 23 || slot.time.minute > 59)
         {
             return Err(invalid(
                 "Schedule times must be distinct valid hours/minutes.",
             ));
+        }
+        let r = &self.research;
+        if !(1..=720).contains(&r.freshness_hours.trend)
+            || !(1..=720).contains(&r.freshness_hours.news)
+            || !(1..=720).contains(&r.freshness_hours.observation)
+            || !(1..=12).contains(&r.briefs_min)
+            || !(1..=12).contains(&r.briefs_max)
+            || r.briefs_min > r.briefs_max
+            || !(1..=90).contains(&r.saturation_days)
+            || r.reddit_subs.len() > 20
+            || r.reddit_subs.iter().any(|sub| {
+                sub.is_empty()
+                    || sub.len() > 50
+                    || !sub.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
+            || r.reddit_subs.iter().collect::<HashSet<_>>().len() != r.reddit_subs.len()
+            || r.news_feeds.len() > 20
+            || r.news_feeds.iter().any(|feed| {
+                feed.len() > 512
+                    || !feed.starts_with("https://")
+                    || feed
+                        .bytes()
+                        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+            })
+            || r.news_feeds.iter().collect::<HashSet<_>>().len() != r.news_feeds.len()
+            || r.trends_file.as_os_str().is_empty()
+            || r.trends_file.as_os_str().as_encoded_bytes().contains(&0)
+            || r.observations_file.as_os_str().is_empty()
+            || r.observations_file
+                .as_os_str()
+                .as_encoded_bytes()
+                .contains(&0)
+        {
+            return Err(invalid("Research settings are out of range."));
+        }
+        let p = &self.persona;
+        if !(5..=8).contains(&p.candidates_min)
+            || !(5..=8).contains(&p.candidates_max)
+            || p.candidates_min > p.candidates_max
+            || !(1..=10).contains(&p.context_gate)
+            || !p.similarity_threshold.is_finite()
+            || !(0.0..=1.0).contains(&p.similarity_threshold)
+            || p.memory_posts > 200
+        {
+            return Err(invalid("Persona settings are out of range."));
         }
         let g = &self.generation;
         if !(6..=3600).contains(&g.model_spacing_seconds)
@@ -321,6 +535,25 @@ impl Settings {
             return Err(invalid("Storage settings are out of range."));
         }
         Ok(())
+    }
+
+    /// Map operator settings onto the Research Engine's config. Saturation
+    /// similarity stays at the Phase A default (0.80); it is not an
+    /// operator setting in v1.
+    pub fn research_config(&self) -> crate::research::ResearchConfig {
+        crate::research::ResearchConfig {
+            trend_freshness_hours: self.research.freshness_hours.trend,
+            news_freshness_hours: self.research.freshness_hours.news,
+            observation_freshness_hours: self.research.freshness_hours.observation,
+            briefs_min: self.research.briefs_min,
+            briefs_max: self.research.briefs_max,
+            saturation_days: self.research.saturation_days,
+            reddit_subs: self.research.reddit_subs.clone(),
+            news_feeds: self.research.news_feeds.clone(),
+            trends_path: self.research.trends_file.clone(),
+            observations_path: self.research.observations_file.clone(),
+            ..Default::default()
+        }
     }
 }
 
@@ -699,11 +932,10 @@ mod tests {
             ("/market/symbols", serde_json::json!([])),
             ("/market/symbols", serde_json::json!(["btcusdt"])),
             ("/market/symbols", serde_json::json!(["BTCUSD"])),
-            ("/schedule/market_short/0/hour", serde_json::json!(24)),
-            (
-                "/schedule/market_article/time/minute",
-                serde_json::json!(60),
-            ),
+            ("/schedule/research_cycle/0/hour", serde_json::json!(24)),
+            ("/persona/context_gate", serde_json::json!(11)),
+            ("/persona/candidates_min", serde_json::json!(4)),
+            ("/research/briefs_max", serde_json::json!(13)),
             ("/generation/input_max_bytes", serde_json::json!(24577)),
             ("/generation/undecided_draft_cap", serde_json::json!(21)),
             ("/http/model_content_max_bytes", serde_json::json!(65537)),

@@ -376,6 +376,50 @@ pub fn render_frame(snapshot: &EvidenceSnapshot, id: &str) -> Option<String> {
     }
 }
 
+/// English whole-frame rendering for the Persona Engine. Renderer-owned and
+/// deterministic, like `render_frame`; the model never writes these bytes.
+/// Covers the market frames (price, change, quote volume). Opportunity
+/// frames have no English rendering in Phase A: opportunity briefs are
+/// commentary-only plus the renderer-owned official URL, so this returns
+/// `None` for them. The Indonesian `render_frame` is unchanged.
+pub fn render_frame_en(snapshot: &EvidenceSnapshot, id: &str) -> Option<String> {
+    let frame = snapshot.ledger().frames.get(id)?;
+    match (&frame.kind, snapshot.data()) {
+        (FrameKind::Price(symbol), EvidenceData::Market(observations)) => {
+            let o = observations.iter().find(|o| &o.pair().symbol == symbol)?;
+            Some(format!(
+                "{} on Binance was recorded at {} {} at {}.",
+                o.pair().label,
+                o.fields().last_price.exact(),
+                o.pair().quote,
+                timestamp(o.close_time())
+            ))
+        }
+        (FrameKind::Change(symbol), EvidenceData::Market(observations)) => {
+            let o = observations.iter().find(|o| &o.pair().symbol == symbol)?;
+            Some(format!(
+                "The change for {} on Binance was {}% over the 24 hour window from {} to {}.",
+                o.pair().label,
+                o.fields().price_change_percent.exact(),
+                timestamp(o.open_time()),
+                timestamp(o.close_time())
+            ))
+        }
+        (FrameKind::QuoteVolume(symbol), EvidenceData::Market(observations)) => {
+            let o = observations.iter().find(|o| &o.pair().symbol == symbol)?;
+            Some(format!(
+                "The volume for {} on Binance was {} {} over the 24 hour window from {} to {}.",
+                o.pair().label,
+                o.fields().quote_volume.exact(),
+                o.pair().quote,
+                timestamp(o.open_time()),
+                timestamp(o.close_time())
+            ))
+        }
+        _ => None,
+    }
+}
+
 pub fn source_references(snapshot: &EvidenceSnapshot) -> Vec<String> {
     match snapshot.data() {
         EvidenceData::Market(observations) => {

@@ -6,7 +6,10 @@ use crate::{
         evidence::{EvidenceData, EvidenceSnapshot},
         ids::content_hash,
     },
-    editorial::journal::{ReceivedAttempt, RevisionRecord},
+    editorial::{
+        journal::{ReceivedAttempt, RevisionRecord},
+        memory::SharedCopy,
+    },
     scheduler::ScheduleDefinition,
     sources::{binance, market::Pair, opportunities},
 };
@@ -23,6 +26,11 @@ pub enum Command {
         format: String,
         lane: String,
         opportunity: Option<String>,
+    },
+    /// Admit one two-engines research cycle job (short/market storage
+    /// shape, `kind: research_cycle` in the job context).
+    ResearchCycle {
+        cycle_id: String,
     },
     Import {
         raw: String,
@@ -85,6 +93,7 @@ pub fn enqueue(
 fn command_name(command: &Command) -> &'static str {
     match command {
         Command::Draft { .. } => "draft",
+        Command::ResearchCycle { .. } => "research_cycle",
         Command::Import { .. } => "import",
         Command::Pause => "pause",
         Command::Resume => "resume",
@@ -157,6 +166,46 @@ pub(crate) fn admit(
         "job_admitted",
         Some(job),
         &json!({"format":format,"lane":lane,"command":command,"slot":slot,"expires_at":expires}),
+    )?;
+    Ok(job)
+}
+/// Admit a two-engines research cycle job. Storage shape is
+/// format='short', lane='market' (the schema CHECKs forbid new values
+/// without a migration); the cycle identity lives in `context_json`.
+/// Expiry is now + 24h: briefs, the Persona call, delivery, and human
+/// review all share that cycle window.
+pub(crate) fn admit_cycle(
+    tx: &Transaction<'_>,
+    now: i64,
+    cycle_id: &str,
+    command: Option<i64>,
+    slot: Option<i64>,
+    parent: Option<(i64, u32)>,
+) -> Result<i64, StoreError> {
+    if cycle_id.is_empty() || cycle_id.len() > 128 || cycle_id.chars().any(char::is_control) {
+        return Err(StoreError::Input);
+    }
+    let expires = now.saturating_add(86_400_000);
+    let mut context = json!({
+        "schema_version": 1,
+        "kind": "research_cycle",
+        "cycle_id": cycle_id,
+    });
+    if let Some((draft, revision)) = parent {
+        context["parent_draft"] = json!(draft);
+        context["parent_revision"] = json!(revision);
+    }
+    tx.execute(
+        "INSERT INTO jobs(format,lane,opportunity_id,command_id,slot_id,stage,not_before,expires_at,created_at,context_json) VALUES('short','market',NULL,?1,?2,'queued',?3,?4,?3,?5)",
+        params![command, slot, now, expires, context.to_string()],
+    )?;
+    let job = tx.last_insert_rowid();
+    event(
+        tx,
+        now,
+        "job_admitted",
+        Some(job),
+        &json!({"format":"short","lane":"market","kind":"research_cycle","cycle_id":cycle_id,"command":command,"slot":slot,"expires_at":expires}),
     )?;
     Ok(job)
 }
@@ -342,7 +391,12 @@ impl Store {
             let clock_blocked: bool =
                 self.read()
                     .query_row("SELECT clock_blocked FROM service_state", [], |r| r.get(0))?;
-            if clock_blocked && matches!(command, Command::Draft { .. } | Command::Import { .. }) {
+            if clock_blocked
+                && matches!(
+                    command,
+                    Command::Draft { .. } | Command::ResearchCycle { .. } | Command::Import { .. }
+                )
+            {
                 continue;
             }
             let result=self.write(now,"command_processed",Some(*id),json!({"command":command_name(&command)}),|tx| {
@@ -350,6 +404,10 @@ impl Store {
                     Command::Draft{format,lane,opportunity}=>{
                         if !capacity(tx,job_cap,draft_cap)? {return Err(StoreError::QueueFull);}
                         json!({"job_id":admit(tx,now,format,lane,opportunity.as_deref(),Some(*id),None)?})
+                    },
+                    Command::ResearchCycle{cycle_id}=>{
+                        if !capacity(tx,job_cap,draft_cap)? {return Err(StoreError::QueueFull);}
+                        json!({"job_id":admit_cycle(tx,now,cycle_id,Some(*id),None,None)?,"cycle_id":cycle_id})
                     },
                     Command::Import{raw}=>{import_catalog(tx,raw.as_bytes(),now)?;json!({"catalog":"replaced"})},
                     Command::Pause=>{tx.execute("UPDATE service_state SET generation_paused=1,pause_reason='operator'",[])?;json!({"paused":true})},
@@ -370,10 +428,18 @@ impl Store {
                     Command::Resend{part}=>crate::telegram::review::resend(tx,*part,"cli",now)?,
                     Command::Retry{job}=>{
                         if !capacity(tx,job_cap,draft_cap)?{return Err(StoreError::QueueFull);}
-                        let previous:Option<(String,String,Option<String>,String)>=tx.query_row("SELECT format,lane,opportunity_id,stage FROM jobs WHERE id=?1",[job],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?;
-                        let (format,lane,opportunity,stage)=previous.ok_or(StoreError::Input)?;
+                        let previous:Option<(String,String,Option<String>,String,String)>=tx.query_row("SELECT format,lane,opportunity_id,stage,context_json FROM jobs WHERE id=?1",[job],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
+                        let (format,lane,opportunity,stage,context)=previous.ok_or(StoreError::Input)?;
                         if !matches!(stage.as_str(),"quality_failed"|"input_failed"|"expired"|"canceled"|"blocked"){return Err(StoreError::Blocked);}
-                        let replacement=admit(tx,now,&format,&lane,opportunity.as_deref(),Some(*id),None)?;
+                        let context:Value=serde_json::from_str(&context)?;
+                        let replacement=if context["kind"]=="research_cycle"{
+                            // A retried cycle is a fresh cycle (new research),
+                            // never a legacy market job.
+                            let parent=match (context["parent_draft"].as_i64(),context["parent_revision"].as_u64()){(Some(d),Some(r))=>Some((d,r as u32)),_=>None};
+                            admit_cycle(tx,now,&format!("cycle-{now}"),Some(*id),None,parent)?
+                        }else{
+                            admit(tx,now,&format,&lane,opportunity.as_deref(),Some(*id),None)?
+                        };
                         tx.execute("UPDATE jobs SET parent_job=?1 WHERE id=?2",params![job,replacement])?;
                         json!({"job_id":replacement,"parent_job":job})
                     },
@@ -548,4 +614,61 @@ impl Store {
             counter(tx,"x_alpha_jobs_completed_total","",1)?;Ok(draft)
         })
     }
+
+    /// Editorial-memory read path (two-engines design section 8.3): the
+    /// most recent shared copies, newest first, from existing tables only.
+    /// `copy` is the exact approved text of the current revision;
+    /// `shared_asserted_at` comes from the shared review action's result.
+    pub fn recent_shared_copies(&self, limit: usize) -> Result<Vec<SharedCopy>, StoreError> {
+        shared_copies(&self.connection, limit)
+    }
+}
+
+/// Connection-level editorial-memory read, usable inside a review
+/// transaction as well as from the controller.
+pub(crate) fn shared_copies(
+    connection: &Connection,
+    limit: usize,
+) -> Result<Vec<SharedCopy>, StoreError> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit = limit.min(200) as i64;
+    let rows: Vec<(i64, String, String, String, Option<String>)> = connection
+        .prepare(
+            "SELECT d.id, r.copy, r.plan_json, r.content_hash, \
+                 (SELECT ra.result FROM review_actions ra WHERE ra.draft_id = d.id \
+                  AND ra.action = 'shared' ORDER BY ra.id DESC LIMIT 1) \
+                 FROM drafts d \
+                 JOIN short_revisions r ON r.draft_id = d.id AND r.revision = d.current_revision \
+                 WHERE d.lifecycle = 'shared_reported' \
+                 ORDER BY d.created_at DESC, d.id DESC LIMIT ?1",
+        )?
+        .query_map([limit], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(rows
+        .into_iter()
+        .map(|(draft_id, copy, plan_json, content_hash, result)| {
+            let shared_asserted_at = result
+                .as_deref()
+                .and_then(|result| serde_json::from_str::<Value>(result).ok())
+                .and_then(|value| value["asserted_at"].as_i64())
+                .and_then(DateTime::from_timestamp_millis);
+            SharedCopy {
+                draft_id,
+                copy,
+                plan_json,
+                content_hash,
+                shared_asserted_at,
+            }
+        })
+        .collect())
 }

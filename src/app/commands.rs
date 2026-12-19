@@ -108,6 +108,41 @@ pub enum Command {
         #[command(subcommand)]
         command: ScheduleCommand,
     },
+    /// Research Engine: run a cycle now, inspect a cycle, or feed the
+    /// manual intake files (X trends, everyday observations).
+    Research {
+        #[command(subcommand)]
+        command: ResearchCommand,
+    },
+    /// Read-only editorial analytics (never invents engagement).
+    Analytics,
+    /// Promote a stored PersonaPlan alternate to the current revision.
+    Promote {
+        draft_id: i64,
+        candidate_id: String,
+        #[arg(long)]
+        revision: Option<u32>,
+    },
+}
+#[derive(Debug, Subcommand)]
+pub enum ResearchCommand {
+    /// Enqueue a research cycle now (briefs -> Persona candidates -> review).
+    Cycle,
+    /// Show one cycle's radar, briefs, and rejections from the audit log.
+    Show { cycle_id: String },
+    /// Validate a trends file strictly and install it atomically as the
+    /// configured trends intake (inputs/trends.json by default).
+    Import {
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Append a human-attested everyday observation.
+    Observe {
+        #[arg(long)]
+        text: String,
+        #[arg(long)]
+        observed_at: Option<chrono::DateTime<chrono::FixedOffset>>,
+    },
 }
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum Format {
@@ -151,6 +186,9 @@ pub struct ReviewArgs {
     pub reason: Option<String>,
     #[arg(long, requires = "shared")]
     pub shared_at: Option<chrono::DateTime<chrono::FixedOffset>>,
+    /// Published-post URL recorded with the shared report (HTTPS).
+    #[arg(long, requires = "shared")]
+    pub url: Option<String>,
 }
 #[derive(Debug, Subcommand)]
 pub enum AuditCommand {
@@ -184,6 +222,10 @@ pub enum ScheduleCommand {
     List,
     Set {
         id: String,
+        /// legacy (old short/article generation) or research_cycle
+        /// (two-engines; requires --format short --lane market).
+        #[arg(long, value_enum, default_value_t = ScheduleKind::Legacy)]
+        kind: ScheduleKind,
         #[arg(long, value_enum)]
         format: Format,
         #[arg(long, value_enum)]
@@ -202,6 +244,11 @@ pub enum ScheduleCommand {
     Disable {
         id: String,
     },
+}
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ScheduleKind {
+    Legacy,
+    ResearchCycle,
 }
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum ScheduleWeekday {
@@ -281,15 +328,18 @@ fn execute_stored(
     let directory = paths.resolve(&settings.storage.directory);
     let now = chrono::Utc::now().timestamp_millis();
     let pending = match command {
-        Command::Draft {
-            format,
-            lane,
-            opportunity,
-        } => Some(StoredCommand::Draft {
-            format: format_name(format),
-            lane: lane_name(lane),
-            opportunity,
-        }),
+        Command::Draft { format, .. } => {
+            // Two-engines retirement: new drafts come from research
+            // cycles. The article pipeline is parked (code retained,
+            // never scheduled; existing article drafts still reviewable).
+            return Err(AppError::new(
+                ErrorCode::NotReady,
+                match format {
+                    Format::Article => "The article pipeline is parked: articles are never scheduled and manual article drafts are blocked. Existing article drafts can still be reviewed and edited. Use `research cycle` for new drafts.",
+                    Format::Short => "Manual short drafts are superseded by the two-engines research cycle. Run `research cycle` instead: it researches briefs and generates Persona candidates for human review.",
+                },
+            ));
+        }
         Command::Review(args) => Some(review_command(
             &directory,
             args.draft_id,
@@ -309,6 +359,16 @@ fn execute_stored(
             } else {
                 crate::telegram::review::Action::Shared {
                     at: args.shared_at.map(|at| at.timestamp_millis()),
+                    url: match args.url {
+                        Some(url) if super::two_engines::valid_shared_url(&url) => Some(url),
+                        Some(_) => {
+                            return Err(AppError::new(
+                                ErrorCode::ConfigInvalid,
+                                "The shared URL must be an HTTPS URL of at most 512 bytes.",
+                            ))
+                        }
+                        None => None,
+                    },
                 }
             },
         )?),
@@ -410,6 +470,7 @@ fn execute_stored(
             command:
                 ScheduleCommand::Set {
                     id,
+                    kind,
                     format,
                     lane,
                     opportunity,
@@ -437,6 +498,10 @@ fn execute_stored(
             };
             let definition = crate::scheduler::ScheduleDefinition {
                 id,
+                kind: match kind {
+                    ScheduleKind::Legacy => "legacy".into(),
+                    ScheduleKind::ResearchCycle => "research_cycle".into(),
+                },
                 format: format_name(format),
                 lane: lane_name(lane),
                 opportunity,
@@ -477,6 +542,9 @@ fn execute_stored(
                 .map_err(StoreError::from)?;
             println!("Draft {draft_id}: {state}");
             if let Some(revision) = revision {
+                if let Some(line) = persona_summary(&c, draft_id, revision)? {
+                    println!("{line}");
+                }
                 let value = storage::export::draft(&directory, draft_id, revision)?;
                 println!(
                     "{}",
@@ -560,6 +628,104 @@ fn execute_stored(
             println!("Restore completed. Generation is paused; review namespace rotated; post-backup outcomes require reconciliation.");
             None
         }
+        Command::Research { command } => match command {
+            ResearchCommand::Cycle => Some(StoredCommand::ResearchCycle {
+                cycle_id: format!("cycle-{now}"),
+            }),
+            ResearchCommand::Show { cycle_id } => {
+                print_cycle(&directory, &cycle_id)?;
+                None
+            }
+            ResearchCommand::Import { file } => {
+                let raw = bounded_input(&paths.resolve(&file), 256 * 1024)?;
+                let count =
+                    crate::research::sources::x::validate_trends_bytes(&raw).map_err(|detail| {
+                        eprintln!("research import: {detail}");
+                        AppError::new(
+                            ErrorCode::ConfigInvalid,
+                            "The trends file is invalid; the installed intake was not changed.",
+                        )
+                    })?;
+                let target = paths.resolve(&settings.research.trends_file);
+                atomic_write(&target, &raw)?;
+                println!(
+                    "Installed {count} attested trend(s) as {}.",
+                    target.display()
+                );
+                None
+            }
+            ResearchCommand::Observe { text, observed_at } => {
+                if text.trim().is_empty() || text.chars().count() > 500 {
+                    return Err(AppError::new(
+                        ErrorCode::ConfigInvalid,
+                        "An observation must be 1 to 500 characters.",
+                    ));
+                }
+                let target = paths.resolve(&settings.research.observations_file);
+                let mut value = match fs::read(&target) {
+                    Ok(raw) => {
+                        crate::research::sources::observations::validate_observations_bytes(&raw)
+                            .map_err(|detail| {
+                            eprintln!("research observe: existing file: {detail}");
+                            AppError::new(
+                                ErrorCode::ConfigInvalid,
+                                "The existing observations file is invalid; it was not changed.",
+                            )
+                        })?;
+                        serde_json::from_slice::<serde_json::Value>(&raw)
+                            .map_err(StoreError::from)?
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        json!({"schema_version": 1, "observations": []})
+                    }
+                    Err(_) => {
+                        return Err(AppError::new(
+                            ErrorCode::IoFailed,
+                            "Cannot read the observations file.",
+                        ))
+                    }
+                };
+                let observed = observed_at
+                    .map(|at| at.with_timezone(&chrono::Utc))
+                    .unwrap_or_else(chrono::Utc::now);
+                value["observations"]
+                    .as_array_mut()
+                    .ok_or(StoreError::Input)?
+                    .push(json!({
+                        "text": text,
+                        "observed_at": observed.to_rfc3339(),
+                        "attested_by": "zyel-cli",
+                    }));
+                let raw = serde_json::to_vec_pretty(&value).map_err(StoreError::from)?;
+                crate::research::sources::observations::validate_observations_bytes(&raw).map_err(
+                    |detail| {
+                        eprintln!("research observe: {detail}");
+                        AppError::new(
+                            ErrorCode::ConfigInvalid,
+                            "The observation was not recorded.",
+                        )
+                    },
+                )?;
+                atomic_write(&target, &raw)?;
+                println!("Observation recorded in {}.", target.display());
+                None
+            }
+        },
+        Command::Analytics => {
+            let c = sqlite::reader(&directory)?;
+            print!("{}", super::analytics::render(&c)?);
+            None
+        }
+        Command::Promote {
+            draft_id,
+            candidate_id,
+            revision,
+        } => Some(review_command(
+            &directory,
+            draft_id,
+            revision,
+            crate::telegram::review::Action::Promote { candidate_id },
+        )?),
         Command::Init | Command::Doctor | Command::Run { .. } => Err(AppError::new(
             ErrorCode::NotImplemented,
             "This command requires its dedicated entry point.",
@@ -599,7 +765,12 @@ fn execute_stored(
     Ok(())
 }
 fn run(paths: &ProjectPaths, once: bool) -> Result<(), AppError> {
-    let settings = Settings::load(&paths.settings)?;
+    let mut settings = Settings::load(&paths.settings)?;
+    // Research intake files are project-relative in settings; the worker
+    // reads them from whatever cwd the controller runs in, so resolve
+    // them against the project directory once here.
+    settings.research.trends_file = paths.resolve(&settings.research.trends_file);
+    settings.research.observations_file = paths.resolve(&settings.research.observations_file);
     let directory = paths.resolve(&settings.storage.directory);
     let clock: std::sync::Arc<dyn crate::clock::Clock> =
         std::sync::Arc::new(crate::clock::SystemClock::default());
@@ -702,6 +873,30 @@ fn print_queue(directory: &std::path::Path) -> Result<(), AppError> {
             "Job {id}: {format}/{lane} {stage}; due {due}; expires {expires}; {}",
             reason.unwrap_or_default()
         );
+    }
+    {
+        let mut s = c
+            .prepare("SELECT id,current_revision,lifecycle FROM drafts WHERE lifecycle IN ('awaiting_delivery','awaiting_review','ready') ORDER BY id")
+            .map_err(StoreError::from)?;
+        let drafts = s
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<u32>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(StoreError::from)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)?;
+        for (draft, revision, lifecycle) in drafts {
+            println!("Draft {draft}: {lifecycle}");
+            if let Some(revision) = revision {
+                if let Some(line) = persona_summary(&c, draft, revision)? {
+                    println!("  {line}");
+                }
+            }
+        }
     }
     let pending: i64 = c
         .query_row(
@@ -920,4 +1115,184 @@ fn review_command(
         revision,
         action,
     })
+}
+
+/// Write `bytes` to `target` atomically: temp file in the same
+/// directory, fsync, rename. A failure leaves the previous file intact.
+fn atomic_write(target: &std::path::Path, bytes: &[u8]) -> Result<(), AppError> {
+    let parent = target.parent().ok_or_else(|| {
+        AppError::new(
+            ErrorCode::ConfigInvalid,
+            "The target path needs a parent directory.",
+        )
+    })?;
+    fs::create_dir_all(parent)
+        .map_err(|_| AppError::new(ErrorCode::IoFailed, "Cannot create the target directory."))?;
+    let temp = parent.join(format!(
+        ".tmp-{}-{}",
+        std::process::id(),
+        sqlite::random_hex(8)?
+    ));
+    let write = (|| -> std::io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, target)
+    })();
+    if write.is_err() {
+        let _ = fs::remove_file(&temp);
+        return Err(AppError::new(
+            ErrorCode::IoFailed,
+            "Cannot write the target file atomically.",
+        ));
+    }
+    Ok(())
+}
+
+/// `research show <cycle-id>`: radar, briefs, and rejections from audit.
+fn print_cycle(directory: &std::path::Path, cycle_id: &str) -> Result<(), AppError> {
+    let c = sqlite::reader(directory)?;
+    let mut statement = c
+        .prepare(
+            "SELECT event_type,details FROM audit_events \
+             WHERE event_type IN ('research.cycle_completed','research.brief_emitted') \
+             ORDER BY id",
+        )
+        .map_err(StoreError::from)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .map_err(StoreError::from)?;
+    let mut summary = None;
+    let mut briefs = Vec::new();
+    for row in rows {
+        let (kind, details) = row.map_err(StoreError::from)?;
+        let value: serde_json::Value = serde_json::from_str(&details).map_err(StoreError::from)?;
+        let data = &value["data"];
+        if data["cycle_id"].as_str() != Some(cycle_id) {
+            continue;
+        }
+        if kind == "research.cycle_completed" {
+            summary = Some(data.clone());
+        } else {
+            briefs.push(data["brief"].clone());
+        }
+    }
+    let Some(summary) = summary else {
+        eprintln!("research show: no completed cycle with id {cycle_id}");
+        return Err(AppError::new(
+            ErrorCode::ConfigInvalid,
+            "Unknown cycle id; cycles are named cycle-<milliseconds>.",
+        ));
+    };
+    println!(
+        "Cycle {cycle_id}: status {}; candidates collected {}; briefs emitted {}.",
+        summary["status"].as_str().unwrap_or("?"),
+        summary["candidates_collected"],
+        briefs.len()
+    );
+    if let Some(market_error) = summary["market_error"].as_str() {
+        println!("Market fetch degraded: {market_error}");
+    }
+    println!("Radar:");
+    if let Some(radar) = summary["radar"].as_array() {
+        if radar.is_empty() {
+            println!("  (empty)");
+        }
+        for entry in radar {
+            println!(
+                "  - {} — angle: {}",
+                entry["topic"].as_str().unwrap_or("?"),
+                entry["zyel_angle"].as_str().unwrap_or("?")
+            );
+        }
+    }
+    println!("Briefs:");
+    for brief in &briefs {
+        println!(
+            "  - [{}] {} ({}, {}) deadline {}",
+            brief["brief_id"].as_str().unwrap_or("?"),
+            brief["topic"].as_str().unwrap_or("?"),
+            brief["source_kind"].as_str().unwrap_or("?"),
+            brief["source_name"].as_str().unwrap_or("?"),
+            brief["freshness_deadline"].as_str().unwrap_or("?")
+        );
+    }
+    println!("Rejections:");
+    if let Some(rejections) = summary["rejections"].as_array() {
+        if rejections.is_empty() {
+            println!("  (none)");
+        }
+        for rejection in rejections {
+            println!(
+                "  - {}: {} ({})",
+                rejection["title"].as_str().unwrap_or("?"),
+                rejection["reason_code"].as_str().unwrap_or("?"),
+                rejection["detail"].as_str().unwrap_or("")
+            );
+        }
+    }
+    if let Some(errors) = summary["source_errors"].as_array() {
+        for error in errors {
+            println!(
+                "Source error {}: {}",
+                error["source"].as_str().unwrap_or("?"),
+                error["message"].as_str().unwrap_or("")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// One-line PersonaPlan summary for queue/show: topic, category, scores,
+/// alternates, warning count. `None` for legacy drafts.
+fn persona_summary(
+    c: &rusqlite::Connection,
+    draft: i64,
+    revision: u32,
+) -> Result<Option<String>, AppError> {
+    let Some(persona) = super::two_engines::persona_revision(c, draft, revision)? else {
+        return Ok(None);
+    };
+    let warnings: Option<String> = {
+        use rusqlite::OptionalExtension;
+        c.query_row(
+            "SELECT report_json FROM validation_reports WHERE draft_id=?1 AND revision=?2 ORDER BY id DESC LIMIT 1",
+            rusqlite::params![draft, revision],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(StoreError::from)?
+    };
+    let warning_count = warnings
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|value| value["warnings"].as_array().map(Vec::len))
+        .unwrap_or(0);
+    let alternates = persona.plan.as_ref().map_or_else(String::new, |plan| {
+        plan.candidates
+            .iter()
+            .map(|candidate| candidate.candidate_id.as_str())
+            .filter(|id| *id != persona.candidate.candidate_id)
+            .collect::<Vec<_>>()
+            .join(", ")
+    });
+    Ok(Some(format!(
+        "Persona: topic {:?} ({}); category {}; candidate {}; scores r{} o{} p{} e{} c{}; alternates [{}]; warnings {}",
+        persona.brief.topic,
+        persona.brief.source_name,
+        persona.candidate.category.letter(),
+        persona.candidate.candidate_id,
+        persona.candidate.scores.relevance,
+        persona.candidate.scores.originality,
+        persona.candidate.scores.personality,
+        persona.candidate.scores.entertainment,
+        persona.candidate.scores.context,
+        alternates,
+        warning_count
+    )))
 }

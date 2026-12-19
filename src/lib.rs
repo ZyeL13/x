@@ -6,6 +6,7 @@ pub mod domain;
 pub mod editorial;
 pub mod observability;
 pub mod providers;
+pub mod research;
 pub mod retry;
 pub mod scheduler;
 pub mod sources;

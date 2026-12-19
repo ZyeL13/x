@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, ops::Range};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum Severity {
     Blocking,
+    Warning,
 }
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Violation {
@@ -27,6 +28,10 @@ pub struct ValidationReport {
     pub passed: bool,
     pub measured: BTreeMap<String, usize>,
     pub violations: Vec<Violation>,
+    /// Advisory findings (e.g. editorial-memory repetition). Warnings never
+    /// flip `passed`; the human decides. Serialization-additive: older
+    /// stored reports simply have no `warnings` key when read as JSON.
+    pub warnings: Vec<Violation>,
 }
 impl ValidationReport {
     pub fn new(
@@ -47,6 +52,7 @@ impl ValidationReport {
             passed: true,
             measured: BTreeMap::new(),
             violations: Vec::new(),
+            warnings: Vec::new(),
         }
     }
     pub fn reject(
@@ -60,6 +66,23 @@ impl ValidationReport {
         self.violations.push(Violation {
             rule_id,
             severity: Severity::Blocking,
+            field: field.into(),
+            byte_range,
+            explanation: explanation.into(),
+        });
+    }
+    /// Attach an advisory warning. Unlike `reject`, this never changes
+    /// `passed`: repetition detection is advisory only by design.
+    pub fn warn(
+        &mut self,
+        rule_id: &'static str,
+        field: impl Into<String>,
+        byte_range: Range<usize>,
+        explanation: impl Into<String>,
+    ) {
+        self.warnings.push(Violation {
+            rule_id,
+            severity: Severity::Warning,
             field: field.into(),
             byte_range,
             explanation: explanation.into(),

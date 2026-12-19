@@ -83,6 +83,9 @@ pub struct PackageInput<'a> {
     pub hash: &'a str,
     pub provenance: &'a str,
     pub current_until: i64,
+    /// Optional extra review-card lines (two-engines radar line, verdict
+    /// reason, advisory repetition warnings). Empty for legacy drafts.
+    pub extra_lines: &'a [String],
 }
 
 pub fn build(input: &PackageInput<'_>) -> Result<Vec<Part>, &'static str> {
@@ -97,12 +100,17 @@ pub fn build(input: &PackageInput<'_>) -> Result<Vec<Part>, &'static str> {
     let reserve = header(input.namespace, input.draft, input.revision, 999, 999).len();
     let ranges = split_copy(input.copy, ENVELOPE_UNITS - reserve)?;
     let total = ranges.len() + 2;
+    let extra = if input.extra_lines.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", input.extra_lines.join("\n"))
+    };
     let mut parts = vec![Part {
         purpose: "review_card",
         payload: format!(
-            "{}Draft for human review: {}/{}.\n{}\nDelivery currentness limit (UTC milliseconds): {}.\nReview the following copy parts, then reply to the final controls. Approval asserts the displayed checklist. Manually copy the body below each header.\n",
+            "{}Draft for human review: {}/{}.\n{}{}\nDelivery currentness limit (UTC milliseconds): {}.\nReview the following copy parts, then reply to the final controls. Approval asserts the displayed checklist. Manually copy the body below each header.\n",
             header(input.namespace, input.draft, input.revision, 1, total),
-            input.format, input.lane, input.provenance, input.current_until
+            input.format, input.lane, extra, input.provenance, input.current_until
         ),
         body: None,
     }];
@@ -165,6 +173,7 @@ mod tests {
                 hash: "synthetic_hash",
                 provenance: "Binance evidence",
                 current_until: 123,
+                extra_lines: &[],
             })
             .unwrap();
             let reconstructed = parts

@@ -1,8 +1,8 @@
 # x-alpha — panduan operator
 
-x-alpha bantu lo memantau data market dan peluang airdrop/free mint, lalu bikin draft X berupa Short Post atau Article yang lebih panjang.
-Data market diambil saat ada pekerjaan draft; peluang berasal dari file yang lo verifikasi sendiri.
-Draft yang lolos pengecekan dikirim ke Telegram pribadi buat review, lalu lo sendiri yang copy ke X; aplikasi tidak pernah posting ke X.
+x-alpha punya dua mesin. **Research** mencari dan mengecek topik nyata yang lagi jalan: Reddit, berita RSS, tren X yang lo masukkan sendiri, observasi sehari-hari, data market Binance, dan peluang yang lo verifikasi. **Persona** (model) menulis 5–8 kandidat post pendek berbahasa Inggris dengan suara kultivator kuno Zyel, memberi skor, lalu memilih yang terbaik.
+Alurnya: research → candidates → Telegram review → lo sendiri yang copy ke X. Aplikasi tidak pernah posting ke X, tidak punya klien X, dan tidak scraping x.com.
+Satu siklus jalan otomatis tiap hari pukul **09:00 WIB**, atau kapan pun lewat `research cycle`. Article diparkir: kodenya tetap ada, tidak pernah dijadwalkan, dan draft Article manual diblokir; draft Article lama tetap bisa direview dan diedit.
 
 ## 1. Siapkan akses
 
@@ -10,7 +10,7 @@ Draft yang lolos pengecekan dikirim ke Telegram pribadi buat review, lalu lo sen
 | --- | --- | --- |
 | Telegram bot token, kunci akses bot | Buka akun resmi `@BotFather` di Telegram, kirim `/newbot`, ikuti instruksinya, simpan token bot. | `.env`: `TELEGRAM_BOT_TOKEN` |
 | Chat ID pribadi lo | Buka `@userinfobot`, tekan Start, ambil angka `Id` akun sendiri. Buka juga bot buatan lo dan tekan Start. | `.env`: `TELEGRAM_CHAT_ID` |
-| Coarena API key, kunci akses model | Daftar/login akun biasa di [coarena.ai](https://coarena.ai), lalu buat API key dari dashboard akun. Model aplikasi tetap `gpt-6-luna`. | `.env`: `COARENA_API_KEY` |
+| API key model | Provider dipilih di `config/settings.json` (`provider.name`): `coarena` (model `gpt-6-luna`, key dari dashboard [coarena.ai](https://coarena.ai)) atau `inferway` (Qwen4, dengan batas token harian lokal). | `.env`: `COARENA_API_KEY` atau key Inferway sesuai provider |
 
 Buat `/home/hatch/workspace/x/.env` sendiri lewat editor, mengikuti `.env.example`.
 Ganti semua placeholder di bawah; chat ID harus angka positif, bukan username atau ID grup.
@@ -74,10 +74,10 @@ Terminal kedua, setelah mendefinisikan shortcut `sq`, pakai perintah sesuai kebu
 
 ```sh
 sq doctor
-sq draft --format short --lane market
-sq draft --format article --lane market
+sq research cycle
 sq queue
 sq show 1
+sq analytics
 ```
 
 Job adalah pekerjaan di antrean; draft adalah hasilnya; revision adalah nomor versi teks.
@@ -95,21 +95,52 @@ sq run --once
 Jalankan hanya saat `run` lain sudah berhenti. Mode ini tidak membuat slot jadwal berulang atau menunggu retry/pemeriksaan yang waktunya masih di depan.
 Pesan `No immediately executable work remains. Future backoff and blocked delivery work remain queued.` berarti masih mungkin ada antrean tertahan; cek `queue`.
 
-Default saat `init`: market Short Post pukul 09:00 dan 17:00 WIB, market Article Sabtu 10:00 WIB; pair BTCUSDT, ETHUSDT, SOLUSDT.
-Jadwal menghasilkan draft untuk review. Semua waktu jadwal tetap WIB (UTC+07:00), sementara pencatatan waktu dan batas harian lokal memakai UTC.
-Lihat jadwal, lalu pilih perubahan yang dibutuhkan; contoh set dan disable berikut adalah aksi terpisah:
+Default saat `init` di database baru: satu siklus research pukul 09:00 WIB; pair BTCUSDT, ETHUSDT, SOLUSDT.
+Siklus menghasilkan brief terverifikasi, kandidat Persona, lalu satu draft terbaik untuk review. Semua waktu jadwal tetap WIB (UTC+07:00), sementara pencatatan waktu dan batas harian lokal memakai UTC.
+Lihat jadwal, lalu pilih perubahan yang dibutuhkan:
 
 ```sh
 sq schedule list
-sq schedule set market-short-1 --format short --lane market --hour 9 --minute 0 --weekdays monday,tuesday,wednesday,thursday,friday --offset-minutes 420
-sq schedule disable market-short-1
+sq schedule set research-cycle --kind research_cycle --format short --lane market --hour 9 --minute 0
+sq schedule disable research-cycle
 ```
+
+**Migrasi jadwal untuk database lama (deploy):** database yang sudah ada tidak otomatis berubah. Slot lama (`market-short-1`, `market-short-2`, `market-article`) tetap bisa membuat job legacy sampai dimatikan. Setelah deploy binary baru, jalankan sekali:
+
+```sh
+sq schedule disable market-short-1
+sq schedule disable market-short-2
+sq schedule disable market-article
+sq schedule set research-cycle --kind research_cycle --format short --lane market --hour 9 --minute 0
+sq schedule list
+```
+
+Settings lama tetap bisa dibaca: `market_short`/`market_article` boleh tetap ada di JSON, tapi diabaikan untuk seeding selama `schedule.research_cycle` ada. Grup `research` dan `persona` di settings punya default semua, jadi file lama tetap valid; restart `run` setelah mengubah settings.
 
 Jadwal disimpan di database; ubah jadwal yang sudah ada lewat `schedule set`, bukan hanya mengedit JSON.
 `sq generation pause` menghentikan generate baru sambil tetap memproses review/pengiriman yang memenuhi syarat; `sq generation resume` membuka pause setelah penyebabnya dibereskan.
 Batas lokal: maksimal 8 request model per hari UTC, termasuk repair (perbaikan otomatis) dan percobaan gagal; maksimal 20 draft belum diputuskan dan 100 job yang belum selesai (di tahap apa pun yang belum tuntas).
 
-## 4. Masukkan peluang yang sudah dicek
+## 4. Input manual: tren X, observasi, peluang
+
+Research tidak bisa mengambil x.com (login-gated, dan aplikasi memang tidak scraping). Tren X masuk lewat file yang lo attested sendiri. Contoh format ada di `inputs/trends.example.json` — semua entrinya bertanda **EXAMPLE** dan tidak boleh dipasang sebagai tren asli. Buat file tren asli, lalu pasang dengan validasi ketat (file rusak ditolak seluruhnya, intake lama tidak berubah):
+
+```sh
+sq research import --file inputs/trends-saya.json
+```
+
+Formatnya: root `schema_version: 1` dan array `trends`; tiap entri butuh `url` HTTPS, `topic`, `what_happened`, `published_at` RFC3339, dan `attested_by`; `why_it_matters` dan `note` opsional. Kalau `inputs/trends.json` tidak ada, itu berarti nol kandidat tren — memang begitu desainnya, bukan error.
+
+Observasi sehari-hari bisa ditambah lewat CLI (tercatat `attested_by: zyel-cli`) atau file `inputs/observations.json` (contoh: `inputs/observations.example.json`, juga bertanda EXAMPLE):
+
+```sh
+sq research observe --text "Scanner gudang bunyi sendiri lagi"
+sq research show cycle-1735689600000
+```
+
+`research show <cycle-id>` menampilkan radar, brief, penolakan, dan error sumber dari satu siklus. Cycle ID terlihat di `queue`/audit, formatnya `cycle-<milidetik>`.
+
+### Peluang yang sudah dicek
 
 `inputs/opportunities.json` bawaan masih kosong. Isi daftar dari sumber resmi; aplikasi tidak mencari peluang, membuka URL, mengecek kontrak, atau mint otomatis.
 Root JSON berisi `schema_version: 1` dan array `opportunities`. Setiap entri butuh ID unik, project, `kind` (`airdrop`/`free_mint`), `what_is_free`, dan `costs` (`fully_free`/`gas_only`).
@@ -125,21 +156,17 @@ sq opportunities import --file inputs/opportunities.json
 ```
 
 `check` tidak mengubah katalog. `import` mengganti seluruh katalog setelah diproses oleh `run`; ID yang hilang dari file ikut dicabut.
-File invalid ditolak seluruhnya. Import tidak otomatis membuat draft.
-Setelah import berhasil, ganti `contoh-peluang` dengan ID aktif pilihan lo dan pilih format:
+File invalid ditolak seluruhnya. Import tidak otomatis membuat draft; peluang aktif masuk ke siklus research berikutnya sebagai brief, dan URL resminya ditempel renderer di akhir post.
 
-```sh
-sq draft --format short --lane opportunity --opportunity contoh-peluang
-sq draft --format article --lane opportunity --opportunity contoh-peluang
-```
+Perintah draft manual lama sudah pensiun: `draft --format short ...` menolak dengan pesan yang menunjuk ke `research cycle`, dan `draft --format article ...` menolak karena Article diparkir.
 
 ## 5. Review, edit, dan copy ke X
 
-Di Telegram, baca kartu sumber, seluruh bagian teks, dan checklist pada pesan terakhir. Article bisa datang dalam beberapa bagian.
-Reply ke pesan bot yang sesuai, memakai salah satu aksi: `approve`, `reject <alasan>`, `edit` diikuti seluruh teks pengganti, atau `regenerate`.
-Approve menyatakan empat hal: suaranya terasa seperti lo, maknanya cocok dengan sumber, bebas hype/prediksi/nasihat finansial, dan masih relevan waktunya.
-Approve baru diterima setelah paket terkirim lengkap dan sumber masih berlaku. Status `ready` berarti siap lo salin sendiri.
-Salin body teks sesuai urutan bagian, lepaskan header review, lalu paste ke X. Setelah lo membagikannya, reply `shared` untuk mencatat tindakan itu.
+Di Telegram, kartu review draft Persona menampilkan baris radar (topik + sumber), alasan verdict, kategori/skor/kandidat alternatif, dan baris peringatan repetisi kalau ada (peringatan itu saran saja, tidak memblokir). Baca kartu, teksnya, dan checklist pada pesan terakhir.
+Reply ke pesan bot yang sesuai, memakai salah satu aksi: `approve`, `reject <alasan>`, `edit` diikuti seluruh teks pengganti, `regenerate` (membuat siklus research baru), atau `promote <candidate-id>` untuk menaikkan kandidat alternatif.
+Approve menyatakan: suaranya terasa seperti lo, referensi kultivasinya natural, maknanya cocok dengan sumber, bebas hype/prediksi/nasihat finansial, dan masih relevan waktunya.
+Approve baru diterima setelah paket terkirim lengkap dan brief masih segar. Status `ready` berarti siap lo salin sendiri.
+Salin body teksnya, lepaskan header review, lalu paste ke X. Setelah lo membagikannya, reply `shared` — boleh sekalian URL post-nya, misalnya `shared https://x.com/.../status/...`, supaya tercatat.
 
 Alternatif lewat CLI, pilih **satu aksi** sesuai keputusan; gunakan revision terbaru dari `show`:
 
@@ -149,7 +176,8 @@ Alternatif lewat CLI, pilih **satu aksi** sesuai keputusan; gunakan revision ter
 | Tolak | `sq review 1 --revision 1 --reject --reason "Sudah tidak relevan"` |
 | Edit dengan teks lengkap | `sq review 1 --revision 1 --edit "<seluruh-teks-pengganti>"` |
 | Regenerate | `sq review 1 --revision 1 --regenerate` |
-| Catat sudah dibagikan sendiri | `sq review 1 --revision 1 --shared` |
+| Catat sudah dibagikan sendiri | `sq review 1 --revision 1 --shared --url https://x.com/contoh/status/1` |
+| Naikkan kandidat alternatif | `sq promote 1 c2` |
 
 Edit yang lebih panjang lebih enak lewat file:
 
@@ -167,7 +195,9 @@ Pertahankan kalimat/paragraf fakta persis, termasuk angka, pair, unit, waktu, da
 Untuk Article, pertahankan struktur `#` judul, bagian `##`, dan `## Penutup` dari editable export; referensi dirakit ulang oleh aplikasi.
 Edit gagal tetap tercatat dan tidak mengganti revision aktif. Edit lolos membuat revision baru yang perlu direview ulang.
 Alternatif edit singkat: `sq edit 1 --revision 1 --text "<seluruh-teks-pengganti>"`.
-Alternatif regenerate: `sq regenerate 1 --revision 1`; ini memakai bukti lama yang sama dan jatah model biasa. Kalau buktinya kedaluwarsa, buat `draft` baru.
+Alternatif regenerate: `sq regenerate 1 --revision 1`; untuk draft Persona ini menjalankan siklus research baru (brief dan kandidat baru), bukan memakai bukti lama. Edit draft Persona divalidasi sebagai komentar saja (tanpa frame fakta) terhadap brief aslinya.
+
+Kandidat alternatif yang tidak terpilih tetap tersimpan di plan. `sq promote 1 c2` memvalidasi kandidat `c2` sendiri; kalau lolos dia jadi revision aktif dengan paket baru, kalau gagal revision aktif tidak berubah. `sq analytics` menampilkan ringkasan editorial (draft dibuat, tingkat approve/reject, kategori terbit, rata-rata skor, metafora teratas, peringatan repetisi, brief vs topik terbit). Engagement tidak dicatat aplikasi dan tidak pernah dikarang.
 
 Untuk menyimpan teks yang siap disalin beserta jejak sumber terpisah:
 
@@ -227,9 +257,11 @@ Rekonsiliasi berarti mencocokkan kiriman/review setelah waktu backup agar hasil 
 ## 9. Isi repo, singkatnya
 
 - `config/settings.json` dan `src/config.rs`: settings nonsecret, batas operasional, dan pembacaan akses integrasi.
-- `src/providers/`: komunikasi Coarena, pemeriksaan model/jatah, dan respons model yang dibatasi.
-- `src/editorial/short/`: menyusun dan mengecek Short Post sampai batas 280 karakter/budget X.
-- `src/editorial/article/`: menyusun dan mengecek Article dengan target 300–700 kata.
+- `src/providers/`: komunikasi Coarena/Inferway, pemeriksaan model/jatah, dan respons model yang dibatasi. Persona satu-satunya pemanggil model.
+- `src/research/`: Research Engine — adapter sumber (Reddit, RSS, tren manual, observasi, market, peluang), verifikasi, klasifikasi, brief. Nol panggilan model.
+- `src/editorial/persona/`: Persona Engine — prompt, plan 5–8 kandidat + verdict, renderer, validator PE-*.
+- `src/editorial/memory.rs`: memori editorial dari post yang sudah dibagikan; peringatan repetisi bersifat saran.
+- `src/editorial/short/` dan `src/editorial/article/`: pipeline legacy; Article diparkir, keduanya dipertahankan untuk draft lama.
 - `src/sources/`: mengambil data publik Binance, membaca katalog peluang, dan menjaga fakta serta angka sesuai sumber.
 - `src/storage/`: database SQLite, antrean, revision, audit, export, backup, dan restore.
 - `src/scheduler.rs` dan `src/retry.rs`: jadwal WIB, batas percobaan, serta waktu tunggu sebelum mencoba lagi.
@@ -239,7 +271,9 @@ Rekonsiliasi berarti mencocokkan kiriman/review setelah waktu backup agar hasil 
 
 ## 10. Batas isi dan tindakan
 
-- Tidak ada auto-post ke X, sekarang maupun lewat approve/jadwal; `shared` hanya catatan laporan lo sendiri.
+- Tidak ada auto-post ke X, sekarang maupun lewat approve/jadwal; `shared` hanya catatan laporan lo sendiri, URL-nya pun hanya dicatat.
+- Research satu-satunya sumber fakta; Persona tidak boleh menambah fakta. Brief non-market hanya komentar; frame fakta hanya dari brief market dan dirender dalam bahasa Inggris.
+- Kategori kandidat A/B/C/D dengan target distribusi jangka panjang 40/30/20/10, bukan kuota per siklus. Skor konteks di bawah gate ditolak keras.
 - Tidak membuat prediksi harga, nasihat finansial, hype, atau jaminan profit/eligibility.
 - Harga, perubahan, dan volume hanya dari data Binance yang diambil: selalu terkait pair, waktu pengamatan, dan unit USDT; bukan harga USD atau volume global.
 - Angka opportunity mengikuti file terverifikasi; supply total bukan sisa supply. Nilai yang tidak diketahui tetap tidak diketahui, dan angka tidak dikarang model.

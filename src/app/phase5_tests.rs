@@ -496,6 +496,7 @@ fn schedule_catchup_capacity_edit_versions_and_midnight_are_durable() {
     let mut store = Store::open(&dir.path().join("state"), now()).unwrap();
     let definition = ScheduleDefinition {
         id: "daily".into(),
+        kind: "legacy".into(),
         format: "short".into(),
         lane: "market".into(),
         opportunity: None,

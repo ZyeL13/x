@@ -10,8 +10,29 @@
   "market": { "symbols": ["BTCUSDT", "ETHUSDT", "SOLUSDT"] },
   "timezone": { "offset_minutes": 420, "label": "WIB" },
   "schedule": {
-    "market_short": [{ "hour": 9, "minute": 0 }, { "hour": 17, "minute": 0 }],
-    "market_article": { "weekday": "saturday", "time": { "hour": 10, "minute": 0 } }
+    "research_cycle": [{ "hour": 9, "minute": 0 }]
+  },
+  "research": {
+    "freshness_hours": { "trend": 48, "news": 72, "observation": 168 },
+    "briefs_min": 3,
+    "briefs_max": 6,
+    "saturation_days": 14,
+    "reddit_subs": ["technology", "LocalLLaMA", "CryptoCurrency", "artificial"],
+    "news_feeds": [
+      "https://feeds.arstechnica.com/arstechnica/technology-lab",
+      "https://www.coindesk.com/arc/outboundfeeds/rss/",
+      "https://techcrunch.com/feed/"
+    ],
+    "trends_file": "inputs/trends.json",
+    "observations_file": "inputs/observations.json"
+  },
+  "persona": {
+    "candidates_min": 5,
+    "candidates_max": 8,
+    "context_gate": 7,
+    "similarity_threshold": 0.8,
+    "memory_posts": 30,
+    "memory_enabled": true
   },
   "generation": {
     "model_spacing_seconds": 6,

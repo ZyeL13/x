@@ -73,6 +73,9 @@ fn all_commands_expose_help_and_review_is_durably_admitted() {
         "restore",
         "generation",
         "schedule",
+        "research",
+        "analytics",
+        "promote",
     ] {
         let output = binary().args([command, "--help"]).output().unwrap();
         assert!(
@@ -240,15 +243,7 @@ fn queued_cli_work_schedule_pause_backup_metrics_and_audit_use_the_real_store() 
     };
     invoke(&["init"]);
     for _ in 0..2 {
-        invoke(&[
-            "--request-id",
-            "one-market-request",
-            "draft",
-            "--format",
-            "short",
-            "--lane",
-            "market",
-        ]);
+        invoke(&["--request-id", "one-cycle-request", "research", "cycle"]);
     }
     invoke(&["generation", "pause"]);
     invoke(&[

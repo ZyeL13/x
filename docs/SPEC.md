@@ -7,12 +7,12 @@
 - `docs/ARCHITECTURE.md` is the source of truth. It holds the design decisions, the rationale for them, the system boundaries, the data flow, and the trade-offs. This document does not repeat any of that.
 - This document is the execution contract: what to build, in what order, against which interfaces, with which dependencies, and how to tell when a phase is done.
 - Wherever a design question arises, this doc points at the architecture instead of answering it: `[ARCH §x.y]`. If a paragraph here restates architecture reasoning, that is a defect — cut it and replace it with the reference.
-- Every module, dependency, interface, and test count in this doc was verified against the real repository (`/home/hatch/workspace/x`) on 2026-12-07. Anything that could not be verified is marked as such.
+- Every module, dependency, interface, and test count in this doc was verified against the real repository (`/home/hatch/workspace/x`); two-engines update 2026-12-19. Anything that could not be verified is marked as such.
 - Status words: **done** means implemented and passing its phase verification at the time of writing; **in progress** means another lane owns it now; **open** means not started.
 
 ## 1. Module inventory
 
-All 71 Rust source files under `src/`. Status is **done** for every file unless noted. One-line responsibility only; design rationale lives in [ARCH §3.2].
+Rust source files under `src/`, including the two-engines modules. Status is **done** for every file unless noted. One-line responsibility only; design rationale lives in [ARCH §3.2].
 
 ### Top level
 
@@ -46,6 +46,9 @@ All 71 Rust source files under `src/`. Status is **done** for every file unless 
 | `src/app/recovery.rs` | Startup preserves unknown external outcomes, resumes saved deterministic work | done |
 | `src/app/workers.rs` | Bounded blocking workers; only the controller owns live domain writes | done |
 | `src/app/phase5_tests.rs` | Phase 5 controller / recovery / worker tests | done |
+| `src/app/two_engines.rs` | Cycle/persona wiring helpers (context, briefs, delivered hashes, shared persona drafts) | done |
+| `src/app/analytics.rs` | Read-only editorial analytics (M5); never invents engagement | done |
+| `src/app/two_engines_tests.rs` | Two-engines integration tests (scripted provider, loopback RSS) | done |
 
 ### `src/sources/`
 
@@ -67,6 +70,23 @@ All 71 Rust source files under `src/`. Status is **done** for every file unless 
 | `src/providers/coarena.rs` | Coarena chat-completions adapter; single attempts, callers own retries | done |
 | `src/providers/tests.rs` | Provider tests, incl. `InMemoryProvider` / `ScriptedProvider` fakes | done |
 | `src/providers/coarena/tests.rs` | Coarena adapter tests | done |
+| `src/providers/inferway.rs` | Inferway adapter; local daily token budget, never-spend guard | done |
+
+### `src/research/`
+
+| File | Responsibility | Status |
+| --- | --- | --- |
+| `src/research/mod.rs` | Research Engine declarations and re-exports | done |
+| `src/research/brief.rs` | `ResearchBrief`, categories, source kinds, radar entries | done |
+| `src/research/cycle.rs` | `run_cycle`, `default_adapters`, cycle outcome | done |
+| `src/research/verify.rs` | Verification gates and rejection reason codes | done |
+| `src/research/classify.rs` | Fact/speculation split, saturation, brief construction | done |
+| `src/research/sources.rs` | `ResearchConfig`, source candidate/adapter contracts, bounded fetch | done |
+| `src/research/sources/reddit.rs` | Reddit public JSON adapter | done |
+| `src/research/sources/news.rs` | News RSS adapter | done |
+| `src/research/sources/x.rs` | Manual X trends intake; strict trends validation; no X client | done |
+| `src/research/sources/observations.rs` | Human observations intake; strict validation | done |
+| `src/research/tests.rs` | Research suite (loopback HTTP, no live network) | done |
 
 ### `src/editorial/`
 
@@ -97,6 +117,15 @@ All 71 Rust source files under `src/`. Status is **done** for every file unless 
 | `src/editorial/article/validate.rs` | `ArticleValidator` | done |
 | `src/editorial/article/pipeline.rs` | Article-only stage ordering and bounded repair | done |
 | `src/editorial/article/tests.rs` | Article pipeline / validator tests | done |
+| `src/editorial/persona/mod.rs` | Persona evaluation, re-rank, verdict correction | done |
+| `src/editorial/persona/prompt.rs` | Persona prompt builder (24 KiB bound, memory summary) | done |
+| `src/editorial/persona/plan.rs` | Strict `PersonaPlan` parsing (5–8 candidates + verdict) | done |
+| `src/editorial/persona/render.rs` | Candidate rendering (English market frames, commentary, URL) | done |
+| `src/editorial/persona/validate.rs` | `PersonaValidator` PE-* rules, advisory warnings | done |
+| `src/editorial/persona/verdict.rs` | Verdict checks | done |
+| `src/editorial/persona/tests.rs` | Persona golden-brief suite | done |
+| `src/editorial/memory.rs` | Editorial memory: shared copies, similarity, advisory warnings | done |
+| `src/editorial/memory_tests.rs` | Memory suite | done |
 
 ### `src/storage/`
 
@@ -112,7 +141,8 @@ All 71 Rust source files under `src/`. Status is **done** for every file unless 
 | `src/storage/tests.rs` | Storage tests | done |
 | `src/storage/schema/001.sql` | Migration 1 (schema, service state, core tables) | done |
 | `src/storage/schema/002.sql` | Migration 2 (Phase 5 tables) | done |
-| `src/storage/schema/003.sql` | Migration 3 (Phase 6 Telegram fields) — schema version 3 is current | done |
+| `src/storage/schema/003.sql` | Migration 3 (Phase 6 Telegram fields) | done |
+| `src/storage/schema/004.sql` | Migration 4 (provider token usage) — schema version 4 is current; two-engines adds no migration and no new tables | done |
 
 ### `src/telegram/`
 
@@ -180,9 +210,11 @@ fn complete(&mut self, request: &CompletionRequest)
 
 Supporting types in `src/providers/mod.rs`: `ProviderIdentity` :22, `Support` :28, `ProviderCapabilities` :35 (`structured_output` :40), `FreeEligibility` :44, `QuotaStatus` :51 (`unknown()` :69, `generation_ready()` :86), `PrivateBytes` :109, `CompletionRequest` :125, `LogicalSchema` :144, `FinishCategory` :150, `TokenUsage` :159, `ResponseMetadata` :167, `BodyCapture` :187, `CompletionResponse` :195, `ProviderCategory` :221, `DeliveryCertainty` :235, `ProviderCode` :242, `ProviderError` :303.
 
-`CompletionRequest` fields (:125): `attempt_id`, `selected_model`, `system_instruction`, `user_evidence`, `expected_schema` (`LogicalSchema`, name + version), `max_output_tokens: u32`, `deadline: DateTime<Utc>`. See [ARCH §6.1] for semantics and [ARCH §6.2] for the Coarena wire contract (model `gpt-6-luna`, base `https://coarena.ai/api/v1`).
+`CompletionRequest` fields (:125): `attempt_id`, `selected_model`, `system_instruction`, `user_evidence`, `expected_schema` (`LogicalSchema`, name + version), `max_output_tokens: u32`, `deadline: DateTime<Utc>`. See [ARCH §6.1] for semantics and [ARCH §6.2] for the Coarena wire contract (model `gpt-6-luna`, base `https://coarena.ai/api/v1`). Inferway is the second adapter (`src/providers/inferway.rs`, Qwen4) with a persisted local daily token budget; Persona is the only `complete()` caller.
 
 ### 3.2 Plan schemas
+
+**`PersonaPlan`** — `src/editorial/persona/plan.rs` (`#[serde(deny_unknown_fields)]`): `schema_version` 1; `cycle_id`; `candidates` 5–8 (`candidate_id`, `brief_id`, `category` A–D, `factual_frame_id` or null, `commentary` 1–2 sentences, `emoji`, `angle_explanation`, `scores` relevance/originality/personality/entertainment/context 1–10, `metaphor`, `writing_pattern`); `verdict` (`best_candidate_id`, `reason`, `rejected` covering every other candidate). The whole plan is stored in the revision `plan_json`; alternates are promotable. Human edits store a `{"human_edit": true, "candidate": ...}` wrapper.
 
 **`ShortPlan`** — `src/editorial/short/plan.rs:31` (`#[serde(deny_unknown_fields)]`):
 
@@ -207,7 +239,8 @@ Plan envelopes and field rules: [ARCH §7.1]. Pipeline entry points: `ShortPostP
 
 - `ShortPostValidator` — `src/editorial/short/validate.rs:17`; `validate()` :42. Rule IDs, all present in code: `SP-SCHEMA`, `SP-CHARSET`, `SP-LENGTH`, `SP-SENTENCES`, `SP-VOICE`, `SP-EMOJI`, `SP-FACTS`, `SP-NUMBERS`, `SP-LINKS`, `SP-CURRENT`, `SP-DUPLICATE`.
 - `ArticleValidator` — `src/editorial/article/validate.rs:18`; `validate()` :43. Rule IDs, all present in code: `AR-SCHEMA`, `AR-STRUCTURE`, `AR-VOICE`, `AR-CHARSET`, `AR-EMOJI`, `AR-COVERAGE`, `AR-PROVENANCE`, `AR-NUMBERS`, `AR-REFERENCES`, `AR-CURRENT`, `AR-REPETITION`, `AR-DUPLICATE`.
-- `ValidationReport` — `src/domain/draft.rs:19`; `AutomatedState` :95; `ReviewChecklist` :104 (the four human assertions).
+- `PersonaValidator` — `src/editorial/persona/validate.rs`. Rule IDs: `PE-SCHEMA`, `PE-CHARSET`, `PE-LENGTH`, `PE-SENTENCES`, `PE-VOICE` (phrase-v2), `PE-FACTS`, `PE-NUMBERS`, `PE-LINKS`, `PE-CURRENT`, `PE-DUPLICATE`, `PE-CATEGORY`, `PE-CONTEXT`, `PE-ORIGINALITY`, `PE-VERDICT`. Advisory repetition warnings are non-blocking report `warnings`.
+- `ValidationReport` — `src/domain/draft.rs:19` (now with non-blocking `warnings`); `AutomatedState` :95; `ReviewChecklist` :104 (the four human assertions).
 - Exact checks per rule: [ARCH §8.2] (short), [ARCH §8.3] (article), [ARCH §8.1] (text policy), [ARCH §8.4] (phrase policy and the human semantic gate).
 
 ### 3.4 Storage / repository
@@ -216,7 +249,7 @@ Plan envelopes and field rules: [ARCH §7.1]. Pipeline entry points: `ShortPostP
 
 `src/storage/sqlite.rs`: `StoreError` :13, `StateLock::acquire` :84, `verify_settings` :159, `integrity` :179, `Store` :225, `Store::open` :235, `read` :269, `initialize` :384, `inspect` :389.
 
-Schema: migrations 1–3 in `src/storage/schema/001.sql`–`003.sql`; schema version 3 is current. Transaction and lifecycle rules: [ARCH §10.1]–[ARCH §10.6].
+Schema: migrations 1–4 in `src/storage/schema/001.sql`–`004.sql`; schema version 4 is current. Two-engines reuses existing tables: briefs in `audit_events`, cycle state in `jobs.context_json` under `format='short'`/`lane='market'`, shared URL in `review_actions.result.url`. Transaction and lifecycle rules: [ARCH §10.1]–[ARCH §10.6].
 
 ### 3.5 Telegram package / review protocol
 
@@ -227,7 +260,7 @@ Schema: migrations 1–3 in `src/storage/schema/001.sql`–`003.sql`; schema ver
 - Receiver: `receive::telegram_batch` `src/telegram/receive.rs:112`, `telegram_cursor` :143.
 - Edit reconstruction: `edit::short` `src/telegram/edit.rs:34`, `edit::article` :107, `edit::editable` :229.
 - Runtime: `runtime::start` `src/telegram/runtime.rs:22`, `drain` :62.
-- Review commands are plain-text replies — `approve`, `reject <reason>`, `edit` + replacement text, `regenerate` (slash forms name draft + revision). This is an intentional Phase 6 deviation from [ARCH §13] (inline callback buttons were not implemented). Review namespace: 8-byte random, rendered as 16 hex characters; old namespaces are rejected.
+- Review commands are plain-text replies — `approve`, `reject <reason>`, `edit` + replacement text, `regenerate`, `promote <candidate-id>`, `shared [RFC3339] [https-url]` (slash forms name draft + revision). Persona review cards carry radar, verdict, category/scores/alternates, and warning lines via package extra lines. This is an intentional Phase 6 deviation from [ARCH §13] (inline callback buttons were not implemented). Review namespace: 8-byte random, rendered as 16 hex characters; old namespaces are rejected.
 - Delivery / review rules: [ARCH §13.1]–[ARCH §13.3]. Human adjustment and revision semantics: [ARCH §9].
 
 ### 3.6 CLI commands — `src/app/commands.rs`
@@ -239,13 +272,19 @@ Schema: migrations 1–3 in `src/storage/schema/001.sql`–`003.sql`; schema ver
 | `init` | Create private local state, schema, installation / review namespace, non-secret settings skeleton |
 | `doctor` | Inspect settings and integration readiness; no generation |
 | `run [--once]` | Run the durable controller; `--once` processes queued / due work only |
-| `draft --format short\|article --lane market\|opportunity [--opportunity <id>]` | Enqueue one explicitly requested draft |
+| `research cycle` | Enqueue one research cycle (briefs → Persona candidates → review) |
+| `research show <cycle-id>` | Radar, briefs, rejections, source errors from audit |
+| `research import --file <path>` | Strictly validate and atomically install the trends intake |
+| `research observe --text <text> [--observed-at <RFC3339>]` | Append a human-attested observation |
+| `analytics` | Read-only editorial analytics; engagement never estimated |
+| `promote <draft-id> <candidate-id> [--revision <n>]` | Promote a PersonaPlan alternate after its own validation |
+| `draft --format short\|article ...` | Retired: short superseded by `research cycle`; article parked (clear error) |
 | `opportunities check --file <path>` | Validate the complete file without changing the active catalog |
 | `opportunities import --file <path>` | Enqueue an authoritative atomic catalog replacement |
-| `queue` / `show <draft-id>` | Show current state, due times, copy, sources, revision, blockers |
+| `queue` / `show <draft-id>` | Show current state, due times, copy, sources, revision, blockers; Persona topic/category/scores/alternates/warnings |
 | `edit <draft-id> [--revision <n>] --file <path> \| --text <text>` | Submit a human replacement revision with expected-version check |
 | `regenerate <draft-id> [--revision <n>]` | Create a linked new generation job |
-| `review <draft-id> --revision <n> --ready \| --reject [--reason] \| --shared [--shared-at] \| --edit <text> \| --regenerate` | Record a human review action (exactly one disposition) |
+| `review <draft-id> --revision <n> --ready \| --reject [--reason] \| --shared [--shared-at] [--url <https-url>] \| --edit <text> \| --regenerate` | Record a human review action (exactly one disposition); shared URL stored in result |
 | `delivery <part-id> --resend` | Explicitly requeue an uncertain part |
 | `retry <job-id>` | Create a linked replacement job for a terminal failure |
 | `metrics` | Print basic metrics in Prometheus text format |
@@ -253,9 +292,11 @@ Schema: migrations 1–3 in `src/storage/schema/001.sql`–`003.sql`; schema ver
 | `export <draft-id> [--revision <n>] [--file <path>] [--editable] [--provenance-file <path>]` | Export exact copy text and optionally provenance JSON |
 | `backup` / `restore --file <path>` | Create a consistent backup / offline explicit restore |
 | `generation pause \| resume \| reconcile [--confirm-sent <id> \| --confirm-unsent <id> \| --requeue <id> \| --discard <id>]` | Pause / resume generation; `reconcile` lists and resolves restore items (Lane K, D10) |
-| `schedule list \| set <id> ... \| disable <id>` | Inspect or version schedules (fixed WIB offset 420 minutes) |
+| `schedule list \| set <id> --kind legacy\|research_cycle ... \| disable <id>` | Inspect or version schedules (fixed WIB offset 420 minutes); research_cycle requires short/market |
 
 Exit codes: 0 success / admitted, 2 invalid input / configuration, 3 operationally blocked / failed, 4 version conflict. Global flags: `--project-dir` (default `.`), `--settings` (default `config/settings.json`), `--env-file`, `--request-id`.
+
+Settings: `schedule.research_cycle` (default daily 09:00 WIB) replaces `market_short`/`market_article` for seeding; legacy fields still parse. `research.*` (freshness hours, briefs bounds, saturation days, Reddit subs, news feeds, intake files) and `persona.*` (candidates 5–8, context gate, similarity threshold, memory posts/enabled) are serde-defaulted and bounded-validated, so old settings files parse. Fresh databases seed only `research-cycle`; existing databases need the README schedule migration.
 
 ### 3.7 Observability — `src/observability.rs`
 
@@ -312,7 +353,7 @@ Never run repo-wide `cargo fmt` while other lanes are writing concurrently; form
 
 These are required by [ARCH §16.3] and have not been met yet. Do not report them as done.
 
-1. **Live quality sample:** 20 Short Posts + 10 Articles spanning both lanes over multiple free-budget days; ≥90% first-candidate automated pass and ≥95% pass within the bounded repair allowance; every delivered sample passes its dedicated validator; human review finds no numeric provenance violations or accepted advice / forecasts. Partial evidence only — see §4.9.
+1. **Acceptance sample (two-engines):** 5 research cycles over ≥5 days, 3–6 briefs and 5–8 candidates per cycle; zero unverified briefs reach Persona; ≥90% first-attempt PE pass and ≥95% within repair; every delivered candidate passes; memory retrieval every cycle, warnings advisory-only; human review finds no provenance violations, fabricated trends, or accepted generic voice; budgets respected. The scripted dry run (`examples/two-engines-dry-run.md`) is evidence for the Persona path only — live Qwen4 PersonaPlan conformance is part of this sample. Partial evidence only — see §4.9.
 2. **Outage / kill / restore demos:** one provider outage, one Telegram outage / ambiguous send, one forced process kill, and one independent backup restore, demonstrated end to end; the review loop resumes and no stale / unknown outcome is falsely labeled completed.
 3. **Beginner walkthrough:** a person who knows no Rust follows the README from setup through opportunity import, generation, Telegram edit / reject / ready, manual copy to X, optional shared reporting, and recovery, without editing Rust source.
 4. **d01 regression test (Lane O):** `src/storage/sqlite.rs:422`, `d01_received_service_bodies_preserve_the_candidate_budget` — transport failures must not consume the candidate budget. **Verified passing** 2026-12-07 ~22:10 WIB by direct run: `cargo test --locked --lib storage::sqlite::medium_tests::d01_received_service_bodies_preserve_the_candidate_budget` (isolated `CARGO_TARGET_DIR`, 1 passed, 0 failed). The brief for this lane stated it was failing; that is no longer true at the time of writing. Caveat: Lane O is editing `src/storage/sqlite.rs` concurrently (the file grew ~20 lines during this lane), so re-run before citing this again. The test lives in `mod medium_tests` (`src/storage/sqlite.rs:394`), not `mod tests`.
@@ -345,6 +386,7 @@ Phases in order. A phase's dependencies are the phases it builds on; do not star
 | 7 Observability | 5–6 (stored Telegram readiness / outcomes, inbox / outbox, review history, audit references, counters) | done |
 | 8 Test proof | 5–6 (failure / recovery behavior to prove); tests only, no production fixes | done |
 | 9 Operator README | 2–6 (real CLI surface, real commands) | done |
+| Two-engines Phase A/B | Research/Persona/memory modules, wiring, CLI, Telegram card, analytics, docs, integration tests, dry-run artifact | done locally 2026-12-19: 381 tests passing all-targets (286 lib + 51 failure_sim + 7 integration + 6 medium_fixes + 31 phase8), fmt and clippy clean; one pre-existing flake (`daily_model_reservations...AlreadyRunning`) confirmed by isolated rerun. Push/deploy and schedule migration are operator steps |
 | Cross-phase gates (§4.8) | 7–9 + live credentials and a private test chat | open |
 
 In-flight work at the time of writing (not phases; lanes own these):

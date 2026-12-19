@@ -1,7 +1,10 @@
 //! One domain writer, deterministic editorial stages, and bounded I/O dispatch.
 use super::{
-    recovery,
-    workers::{ContentEvent, ContentOperation, ContentWorker, Dispatch, Outcome},
+    recovery, two_engines,
+    workers::{
+        ContentEvent, ContentOperation, ContentWorker, Dispatch, Outcome, ResearchOutcome,
+        ResearchRequest,
+    },
 };
 use crate::{
     clock::Clock,
@@ -11,7 +14,8 @@ use crate::{
             AutomatedState, CurrentnessStage, ReviewChecklist, ValidationContext, ValidationReport,
         },
         errors::{AppError, ErrorCode},
-        evidence::{EvidenceData, EvidenceSnapshot},
+        evidence::{EvidenceData, EvidenceSnapshot, Lane},
+        ids::content_hash,
     },
     editorial::{
         article::{
@@ -19,6 +23,10 @@ use crate::{
             render::ARTICLE_RENDERER_VERSION, validate::ArticleValidator,
         },
         journal::{prompt_hash, ReceivedAttempt, RevisionRecord},
+        persona::{
+            self, prompt as persona_prompt, validate::PersonaValidator, PersonaEvaluation,
+            PERSONA_RENDERER_VERSION,
+        },
         short::{
             brief::ShortBrief, pipeline::ShortPostPipeline, prompt as short_prompt,
             render::SHORT_RENDERER_VERSION, validate::ShortPostValidator,
@@ -505,6 +513,195 @@ impl Controller {
                 .is_empty(),
         })
     }
+    /// Dispatch one research collection for a cycle job. Prior briefs
+    /// (saturation) and active opportunities are database reads done here;
+    /// all fetching happens in the worker under the MarketGet attempt.
+    fn dispatch_research(&mut self, job: &Job, now: i64) -> Result<bool, StoreError> {
+        let cycle_id =
+            two_engines::cycle_id(&job.context).unwrap_or_else(|| format!("cycle-{now}"));
+        let pairs: Vec<Pair> = self
+            .settings
+            .market
+            .symbols
+            .iter()
+            .map(|symbol| Pair {
+                symbol: symbol.clone(),
+                label: symbol.clone(),
+                quote: "USDT".into(),
+            })
+            .collect();
+        let prior_briefs = two_engines::prior_briefs(
+            self.store.read(),
+            now,
+            self.settings.research.saturation_days,
+            &cycle_id,
+        )?;
+        let opportunities = two_engines::active_opportunities(self.store.read())?;
+        match self.store.reserve_operation(
+            Some(job),
+            Operation::MarketGet,
+            json!({"kind":"research_cycle","cycle_id":cycle_id,"pairs":pairs}),
+            now,
+            self.settings.generation.daily_attempt_cap,
+            6000,
+        ) {
+            Ok(attempt) => {
+                let current = self.store.job(job.id)?;
+                tracing::info!(engine = "research", cycle_id = %cycle_id, job = job.id, "research cycle dispatched");
+                self.dispatch(Dispatch {
+                    job: Some(job.id),
+                    attempt,
+                    expected_version: current.version,
+                    operation: ContentOperation::Research(Box::new(ResearchRequest {
+                        config: self.settings.research_config(),
+                        cycle_id,
+                        pairs,
+                        prior_briefs,
+                        opportunities,
+                        now,
+                    })),
+                })?;
+                Ok(true)
+            }
+            Err(StoreError::Blocked) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+    /// Persona settings for a cycle job: the snapshot stored in its
+    /// context at brief emission, else current operator settings.
+    fn job_persona_settings(&self, job: &Job) -> crate::config::PersonaSettings {
+        if job.context["persona"].is_object() {
+            two_engines::persona_settings(&job.context)
+        } else {
+            self.settings.persona.clone()
+        }
+    }
+    /// Evaluate a received PersonaPlan response for a cycle job. Pure
+    /// apart from database reads (delivered hashes, memory window,
+    /// category distribution).
+    fn persona_evaluation(
+        &self,
+        job: &Job,
+        snapshot: Arc<EvidenceSnapshot>,
+        received: &ReceivedAttempt,
+        now: i64,
+    ) -> Result<
+        (
+            PersonaEvaluation,
+            Vec<crate::research::brief::ResearchBrief>,
+            crate::config::PersonaSettings,
+        ),
+        StoreError,
+    > {
+        let briefs = two_engines::briefs_from_context(&job.context, Some(snapshot))?;
+        let settings = self.job_persona_settings(job);
+        let context = two_engines::persona_context(
+            self.store.read(),
+            &settings,
+            now,
+            CurrentnessStage::Generation,
+            None,
+        )?;
+        let distribution = two_engines::category_distribution(self.store.read())?;
+        let raw: &[u8] = received.content().map(str::as_bytes).unwrap_or(&[]);
+        let evaluation = persona::evaluate(raw, &briefs, &context, &distribution);
+        Ok((evaluation, briefs, settings))
+    }
+    /// Wiring-level plan checks Phase A cannot know: the plan must name
+    /// this cycle and respect the configured candidate bounds.
+    fn persona_plan_errors(
+        &self,
+        job: &Job,
+        evaluation: &PersonaEvaluation,
+        settings: &crate::config::PersonaSettings,
+    ) -> Vec<String> {
+        let mut errors = Vec::new();
+        if let Some(plan) = &evaluation.plan {
+            if let Some(cycle_id) = two_engines::cycle_id(&job.context) {
+                if plan.cycle_id != cycle_id {
+                    errors.push(format!(
+                        "PE-SCHEMA: cycle_id {:?} does not name this research cycle.",
+                        plan.cycle_id
+                    ));
+                }
+            }
+            if !(settings.candidates_min..=settings.candidates_max).contains(&plan.candidates.len())
+            {
+                errors.push(format!(
+                    "PE-SCHEMA: PersonaPlan needs {} to {} candidates, got {}.",
+                    settings.candidates_min,
+                    settings.candidates_max,
+                    plan.candidates.len()
+                ));
+            }
+        }
+        errors
+    }
+    /// Build the Persona completion request for a cycle job. Briefs past
+    /// their freshness deadline are dropped; when none remain the job
+    /// ends `input_failed`/`briefs_stale` and this returns `None`.
+    /// Persona is never invoked on an empty brief set.
+    fn persona_request(
+        &mut self,
+        job: &Job,
+        snapshot: Arc<EvidenceSnapshot>,
+        now: i64,
+    ) -> Result<Option<CompletionRequest>, StoreError> {
+        let mut briefs = two_engines::briefs_from_context(&job.context, Some(snapshot))?;
+        let at = utc(now)?;
+        briefs.retain(|brief| brief.freshness_deadline > at);
+        if briefs.is_empty() {
+            tracing::info!(
+                engine = "persona",
+                job = job.id,
+                "all briefs stale; Persona not invoked"
+            );
+            self.store
+                .transition(job, "input_failed", "briefs_stale", now, now)?;
+            return Ok(None);
+        }
+        let settings = self.job_persona_settings(job);
+        let memory = if settings.memory_enabled {
+            self.store.recent_shared_copies(settings.memory_posts)?
+        } else {
+            Vec::new()
+        };
+        let repair_errors = if job.stage == "repair_queued" {
+            let attempt = job.context["repair_attempt"]
+                .as_i64()
+                .or(job.attempt)
+                .ok_or(StoreError::Input)?;
+            let received = self.store.received(attempt)?;
+            let snapshot = Arc::new(load_snapshot(
+                self.store.read(),
+                job.snapshot.ok_or(StoreError::Input)?,
+            )?);
+            let (evaluation, _, _) = self.persona_evaluation(job, snapshot, &received, now)?;
+            let mut errors = evaluation.repair_errors.clone();
+            errors.extend(self.persona_plan_errors(job, &evaluation, &settings));
+            Some(errors)
+        } else {
+            None
+        };
+        let cycle_id =
+            two_engines::cycle_id(&job.context).unwrap_or_else(|| format!("cycle-{now}"));
+        match persona_prompt::build(
+            &cycle_id,
+            &briefs,
+            &memory,
+            repair_errors.as_deref(),
+            job.id.to_string(),
+            &self.settings.provider.model,
+            utc(job.expires)?,
+        ) {
+            Ok(request) => Ok(Some(request)),
+            Err(_) => {
+                self.store
+                    .transition(job, "input_failed", "brief_or_prompt_invalid", now, now)?;
+                Ok(None)
+            }
+        }
+    }
     fn advance(&mut self, id: i64, now: i64) -> Result<bool, StoreError> {
         let job = self.store.job(id)?;
         let undecided:u32=self.store.read().query_row("SELECT count(*) FROM drafts WHERE lifecycle IN('awaiting_delivery','delivery_uncertain','awaiting_review','ready')",[],|r|r.get(0))?;
@@ -525,6 +722,9 @@ impl Controller {
             return Ok(true);
         }
         if job.snapshot.is_none() {
+            if two_engines::is_research_cycle(&job.context) {
+                return self.dispatch_research(&job, now);
+            }
             if job.lane == "opportunity" {
                 let snapshot: Option<i64> = self
                     .store
@@ -600,7 +800,11 @@ impl Controller {
             }
         }
         let snapshot = Arc::new(load_snapshot(self.store.read(), job.snapshot.unwrap())?);
-        if !self.source_current(&snapshot, now)? {
+        let research = two_engines::is_research_cycle(&job.context);
+        // A cycle job's anchor snapshot may be the latest stored market
+        // snapshot (market fetch failed); legacy market currentness does
+        // not gate it. Brief freshness gates the Persona prompt below.
+        if !research && !self.source_current(&snapshot, now)? {
             self.store
                 .transition(&job, "input_failed", "evidence_not_current", now, now)?;
             return Ok(true);
@@ -610,7 +814,13 @@ impl Controller {
         } else {
             None
         };
-        let request = if job.format == "short" {
+        let request = if research {
+            match self.persona_request(&job, snapshot.clone(), now)? {
+                Some(request) => Ok(request),
+                // persona_request already transitioned the job terminally.
+                None => return Ok(true),
+            }
+        } else if job.format == "short" {
             let brief = if job.lane == "market" {
                 ShortBrief::market(snapshot, &BTreeMap::new())
             } else {
@@ -720,8 +930,168 @@ impl Controller {
             Err(e) => Err(e),
         }
     }
+    /// Evaluate a PersonaPlan response for a cycle job: chosen candidate
+    /// becomes the revision record (alternates stay in plan_json),
+    /// verdict corrections are audited, and persona/memory counters are
+    /// recorded once per evaluated attempt (not on repair recompute).
+    fn evaluate_persona(
+        &mut self,
+        job: &Job,
+        snapshot: Arc<EvidenceSnapshot>,
+        received: &ReceivedAttempt,
+        request: &CompletionRequest,
+        now: i64,
+    ) -> Result<(ValidationReport, Option<RevisionRecord>, bool), StoreError> {
+        let (evaluation, briefs, settings) =
+            self.persona_evaluation(job, snapshot.clone(), received, now)?;
+        if briefs.is_empty() {
+            return Err(StoreError::Input);
+        }
+        let plan_errors = self.persona_plan_errors(job, &evaluation, &settings);
+        let anchor_hash = snapshot.hash().to_string();
+        // commit_revision requires report.snapshot_hash == the bound
+        // snapshot hash. A brief's own snapshot_hash is the market
+        // snapshot hash (market briefs) or absent (commentary briefs,
+        // where the validator falls back to brief_id), so the wiring
+        // layer rebinds every report to the cycle anchor. Candidate hash
+        // already equals the copy hash in Phase A validation; it is set
+        // explicitly for the chosen record below.
+        let rebind = |mut report: ValidationReport| {
+            report.snapshot_hash = anchor_hash.clone();
+            report
+        };
+        if job.stage != "repair_queued" {
+            let cycle_id = two_engines::cycle_id(&job.context).unwrap_or_default();
+            let categories: Vec<String> = evaluation
+                .candidates
+                .iter()
+                .map(|c| c.candidate.category.letter().to_string())
+                .collect();
+            let warnings: i64 = evaluation
+                .candidates
+                .iter()
+                .map(|c| c.report.warnings.len() as i64)
+                .sum();
+            let corrected = evaluation.verdict_corrected;
+            let chosen = evaluation.chosen_candidate_id.clone();
+            let model_best = evaluation
+                .plan
+                .as_ref()
+                .map(|plan| plan.verdict.best_candidate_id.clone());
+            self.store.write(
+                now,
+                if corrected {
+                    "persona.verdict_corrected"
+                } else {
+                    "persona.evaluated"
+                },
+                Some(job.id),
+                json!({"cycle_id":cycle_id,"chosen_candidate_id":chosen,"model_best_candidate_id":model_best,"verdict_corrected":corrected,"candidates":categories.len(),"memory_warnings":warnings}),
+                |tx| {
+                    for category in &categories {
+                        counter(tx, "persona_candidates_total", &format!("category=\"{category}\""), 1)?;
+                    }
+                    if corrected {
+                        counter(tx, "persona_verdict_corrected_total", "", 1)?;
+                    }
+                    if warnings > 0 {
+                        counter(tx, "memory_warnings_total", "", warnings)?;
+                    }
+                    Ok(())
+                },
+            )?;
+            tracing::info!(engine = "persona", job = job.id, chosen = ?evaluation.chosen_candidate_id, verdict_corrected = corrected, "persona plan evaluated");
+        }
+        let repairable = evaluation.repairable || !plan_errors.is_empty();
+        // A plan-level failure (wrong cycle, candidate bounds, incomplete
+        // verdict) never commits, even when a candidate passed: one
+        // bounded repair gets the chance to fix the envelope.
+        if !plan_errors.is_empty() || !evaluation.verdict_errors.is_empty() {
+            let mut report = evaluation
+                .candidates
+                .first()
+                .map(|c| c.report.clone())
+                .unwrap_or_else(|| {
+                    PersonaValidator::schema_failure(
+                        received.content().map(str::as_bytes).unwrap_or(&[]),
+                        briefs.first().expect("cycle job has briefs"),
+                        &two_engines::persona_context(
+                            self.store.read(),
+                            &settings,
+                            now,
+                            CurrentnessStage::Generation,
+                            None,
+                        )
+                        .expect("persona context"),
+                        "PersonaPlan envelope is invalid.",
+                    )
+                });
+            for error in plan_errors.iter().chain(evaluation.verdict_errors.iter()) {
+                report.reject("PE-VERDICT", "verdict", 0..0, error.clone());
+            }
+            return Ok((rebind(report), None, true));
+        }
+        match &evaluation.chosen_candidate_id {
+            Some(chosen_id) => {
+                let chosen = evaluation
+                    .candidates
+                    .iter()
+                    .find(|c| &c.candidate.candidate_id == chosen_id)
+                    .ok_or(StoreError::Input)?;
+                let rendered = chosen.rendered.as_ref().ok_or(StoreError::Input)?;
+                let mut report = rebind(chosen.report.clone());
+                report.candidate_hash = content_hash(rendered.text.as_bytes());
+                let record = RevisionRecord {
+                    job_id: job.id.to_string(),
+                    expected_version: job.version as u32,
+                    format: "short",
+                    lane: Lane::Market,
+                    snapshot_hash: anchor_hash,
+                    copy: rendered.text.clone(),
+                    segments: rendered.segments.clone(),
+                    report: report.clone(),
+                    state: AutomatedState::Validated,
+                    checklist: ReviewChecklist::default(),
+                    prompt_hash: prompt_hash(request),
+                    renderer_version: PERSONA_RENDERER_VERSION,
+                };
+                Ok((report, Some(record), false))
+            }
+            None => {
+                let report = evaluation
+                    .candidates
+                    .iter()
+                    .find(|c| {
+                        evaluation.plan.as_ref().is_some_and(|plan| {
+                            plan.verdict.best_candidate_id == c.candidate.candidate_id
+                        })
+                    })
+                    .or_else(|| evaluation.candidates.first())
+                    .map(|c| c.report.clone())
+                    .unwrap_or_else(|| {
+                        PersonaValidator::schema_failure(
+                            received.content().map(str::as_bytes).unwrap_or(&[]),
+                            briefs.first().expect("cycle job has briefs"),
+                            &two_engines::persona_context(
+                                self.store.read(),
+                                &settings,
+                                now,
+                                CurrentnessStage::Generation,
+                                None,
+                            )
+                            .expect("persona context"),
+                            evaluation
+                                .schema_error
+                                .as_deref()
+                                .unwrap_or("PersonaPlan could not be evaluated."),
+                        )
+                    });
+                Ok((rebind(report), None, repairable))
+            }
+        }
+    }
     pub(super) fn evaluate_report(
-        &self,
+        &mut self,
         job: &Job,
         snapshot: Arc<EvidenceSnapshot>,
         now: i64,
@@ -741,6 +1111,9 @@ impl Controller {
         )?;
         let value: Value = serde_json::from_str(&request)?;
         let request: CompletionRequest = serde_json::from_value(value["request"].clone())?;
+        if two_engines::is_research_cycle(&job.context) {
+            return self.evaluate_persona(job, snapshot, &received, &request, now);
+        }
         if job.format == "short" {
             let brief = if job.lane == "market" {
                 ShortBrief::market(snapshot, &BTreeMap::new())
@@ -950,6 +1323,169 @@ impl Controller {
             tx.execute("UPDATE jobs SET stage=?1,resume_stage=?2,not_before=?3,state_version=state_version+1,terminal_reason=?4 WHERE id=?5 AND state_version=?6",params![stage,if operation==Operation::ModelPost{if job.repairs>0{"repair_queued"}else{"evidence_ready"}}else{"preparing"},due,format!("{:?}",failure.kind),job.id,job.version])?;Ok(())
         })
     }
+    /// Persist one research cycle outcome: bind the anchor snapshot,
+    /// store briefs/radar/rejections in the job context, emit
+    /// `research.brief_emitted` per brief (brief nested under "brief" so
+    /// no promoted audit FK keys appear at the top level) plus one
+    /// `research.cycle_completed` summary, and record research counters.
+    /// An empty cycle ends `input_failed`/`cycle_empty` and Persona is
+    /// never invoked; briefs without any anchor snapshot end
+    /// `input_failed`/`no_anchor_snapshot`.
+    fn handle_research(
+        &mut self,
+        job_id: Option<i64>,
+        attempt: i64,
+        expected: i64,
+        outcome: ResearchOutcome,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let job = self.store.job(job_id.ok_or(StoreError::Input)?)?;
+        let ResearchOutcome {
+            cycle,
+            market_snapshot,
+            market_error,
+            market_failure,
+        } = outcome;
+        let cycle_id = cycle.cycle_id.clone();
+        let briefs_json: Vec<Value> = cycle
+            .briefs
+            .iter()
+            .map(|brief| serde_json::to_value(brief).unwrap_or(Value::Null))
+            .collect();
+        let radar_json = serde_json::to_value(&cycle.radar).unwrap_or(Value::Null);
+        // Bound the stored rejection log; counters still count every one.
+        let rejections_json: Vec<Value> = cycle
+            .rejections
+            .iter()
+            .take(200)
+            .map(|rejection| {
+                let mut value = serde_json::to_value(rejection).unwrap_or(Value::Null);
+                if let Some(detail) = value["detail"].as_str() {
+                    value["detail"] = json!(crate::research::sources::truncate_chars(detail, 500));
+                }
+                value
+            })
+            .collect();
+        let source_errors_json: Vec<Value> = cycle
+            .source_errors
+            .iter()
+            .map(|error| json!({"source": error.source, "message": error.message}))
+            .collect();
+        let brief_kinds: Vec<String> = cycle
+            .briefs
+            .iter()
+            .map(|brief| brief.source_kind.as_str().to_string())
+            .collect();
+        let rejection_reasons: Vec<String> = cycle
+            .rejections
+            .iter()
+            .map(|rejection| rejection.reason_code.as_str().to_string())
+            .collect();
+        let status = if cycle.briefs.is_empty() {
+            "cycle_empty"
+        } else if market_snapshot.is_none()
+            && two_engines::latest_market_snapshot(self.store.read())?.is_none()
+        {
+            "no_anchor_snapshot"
+        } else {
+            "briefs_emitted"
+        };
+        let persona_json = two_engines::persona_settings_json(&self.settings.persona);
+        let parent_draft = job.context["parent_draft"].clone();
+        let parent_revision = job.context["parent_revision"].clone();
+        let job_id = job.id;
+        let candidates_collected = cycle.candidates_collected;
+        let brief_count = cycle.briefs.len();
+        self.store.write(
+            now,
+            "research.cycle_completed",
+            Some(job_id),
+            json!({
+                "cycle_id": cycle_id,
+                "status": status,
+                "candidates_collected": candidates_collected,
+                "briefs": brief_count,
+                "radar": radar_json,
+                "rejections": rejections_json,
+                "source_errors": source_errors_json,
+                "market_error": market_error,
+            }),
+            |tx| {
+                tx.execute(
+                    "UPDATE attempts SET outcome='complete',certainty='response_received',finished_at=?1,raw=?2 WHERE id=?3",
+                    params![now, market_snapshot.as_ref().map(|s| s.raw().as_bytes()), attempt],
+                )?;
+                for brief in &briefs_json {
+                    crate::storage::sqlite::event(
+                        tx,
+                        now,
+                        "research.brief_emitted",
+                        Some(job_id),
+                        &json!({"cycle_id": cycle_id, "brief": brief}),
+                    )?;
+                }
+                counter(tx, "research_cycles_total", &format!("status=\"{status}\""), 1)?;
+                for kind in &brief_kinds {
+                    counter(tx, "research_briefs_total", &format!("source_kind=\"{kind}\""), 1)?;
+                }
+                for reason in &rejection_reasons {
+                    counter(tx, "research_rejections_total", &format!("reason=\"{reason}\""), 1)?;
+                }
+                if job.version != expected {
+                    // The job moved on while research ran; the audit
+                    // record above stands, the job is not resurrected.
+                    return Ok(());
+                }
+                let mut context = json!({
+                    "schema_version": 1,
+                    "kind": "research_cycle",
+                    "cycle_id": cycle_id,
+                    "briefs": briefs_json,
+                    "radar": radar_json,
+                    "rejections": rejections_json,
+                    "persona": persona_json,
+                });
+                if !parent_draft.is_null() {
+                    context["parent_draft"] = parent_draft.clone();
+                    context["parent_revision"] = parent_revision.clone();
+                }
+                match status {
+                    "briefs_emitted" => {
+                        let anchor = match &market_snapshot {
+                            Some(snapshot) => insert_snapshot(tx, snapshot)?,
+                            None => tx.query_row(
+                                "SELECT id FROM source_snapshots WHERE lane='market' ORDER BY id DESC LIMIT 1",
+                                [],
+                                |row| row.get::<_, i64>(0),
+                            )?,
+                        };
+                        tx.execute(
+                            "UPDATE jobs SET snapshot_id=?1,stage='evidence_ready',context_json=?2,state_version=state_version+1 WHERE id=?3 AND state_version=?4",
+                            params![anchor, context.to_string(), job_id, expected],
+                        )?;
+                        crate::storage::sqlite::event(
+                            tx,
+                            now,
+                            "evidence_bound",
+                            Some(job_id),
+                            &json!({"snapshot": anchor}),
+                        )?;
+                    }
+                    terminal => {
+                        tx.execute(
+                            "UPDATE jobs SET stage='input_failed',terminal_reason=?1,context_json=?2,state_version=state_version+1 WHERE id=?3 AND state_version=?4",
+                            params![terminal, context.to_string(), job_id, expected],
+                        )?;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        self.store
+            .service_outcome(Operation::MarketGet, market_failure, now)?;
+        tracing::info!(engine = "research", cycle_id = %cycle_id, status, briefs = brief_count, candidates = candidates_collected, "research cycle completed");
+        Ok(())
+    }
     pub(super) fn handle(&mut self, event: ContentEvent, now: i64) -> Result<(), AppError> {
         if self.flight != Some((event.attempt, event.job)) {
             return Err(AppError::new(
@@ -985,6 +1521,11 @@ impl Controller {
                         }
                     }
                 }
+            }
+            Outcome::Research(outcome) => {
+                let (job_id, attempt, expected) =
+                    (event.job, event.attempt, event.expected_version);
+                self.handle_research(job_id, attempt, expected, *outcome, now)?;
             }
             Outcome::Model(received) => {
                 let job = self.store.job(event.job.ok_or(StoreError::Input)?)?;

@@ -22,7 +22,7 @@ These rules bind every agent working on the x-alpha repository (`/home/hatch/wor
 ## 3. Architecture freeze
 
 - The decisions in `docs/ARCHITECTURE.md` are frozen. A deviation needs zyel's explicit approval first — before the code is written, not after.
-- Record every approved deviation in `NOTES.md` (or in the lane's handoff if the brief says so), with the date, the decision, and why. Known approved deviations already on record: long polling defaults 50 s / 60 s instead of the document's 10 s / 20 s; every copy message carries a separated review header; review uses plain-text reply commands instead of inline callback buttons; `chrono` and `rust_decimal` gained `serde` features in Phase 5 with no new crate added.
+- Record every approved deviation in `NOTES.md` (or in the lane's handoff if the brief says so), with the date, the decision, and why. Known approved deviations already on record: long polling defaults 50 s / 60 s instead of the document's 10 s / 20 s; every copy message carries a separated review header; review uses plain-text reply commands instead of inline callback buttons; `chrono` and `rust_decimal` gained `serde` features in Phase 5 with no new crate added; two-engines cycle jobs reuse the `format='short'`/`lane='market'` storage shape with cycle state in `jobs.context_json` (no migration, schema stays v4); non-market briefs are commentary-only and market frames render in English; market commentary PE-CURRENT uses the cycle window (brief deadline + 24h) while market-frame candidates keep stage windows; legacy short/article generation code is retained for in-flight jobs and existing drafts until legacy schedule slots are disabled on the deployed database.
 - If the architecture and the code disagree, stop and report it. Do not silently "fix" the architecture to match the code, and do not silently change the code to match the architecture when the change is a design decision. The disagreement itself is the finding.
 - `docs/SPEC.md` is the implementation contract. If SPEC and ARCHITECTURE disagree, ARCHITECTURE wins and SPEC must be corrected — never the other way around.
 
@@ -66,7 +66,17 @@ Keep reports short and direct. Name the file and line for every claim that can b
 - Burn workers never run `cargo build` (or any cargo command that writes to a shared target dir).
 - Burn output is research notes only. Nothing a burn worker writes is a deliverable until a build lane adopts it.
 
-## 8. Secrets and hygiene
+## 8. Two-engines rules
+
+- Research makes zero model calls and never writes copy; Persona never fetches or verifies sources. The only object crossing the boundary is `ResearchBrief`. A wrong fact names Research; a wrong voice/category/score/verdict names Persona.
+- No X client, X auth, or x.com scraping anywhere. X trends enter only through the human-attested trends file; observations through the human-attested observations file/CLI. Example intake files are EXAMPLE-marked and must never be installed as real entries; a missing trends file means zero candidates by design.
+- No schema migration and no new tables for two-engines work without zyel's explicit approval; schema version stays 4. Briefs live in audit events, cycle state in job context, shared URLs in review-action results.
+- Articles are parked: code retained, never scheduled, manual article drafts blocked. Do not delete the article/short modules; legacy drafts must keep reviewing/editing/exporting.
+- Human-in-the-loop is unchanged: approval changes internal state only, the person copies to X manually, and engagement metrics are never invented (analytics reports only recorded facts).
+- Advisory repetition warnings never block a candidate. Similarity is not a duplicate outcome; exact delivered-copy duplication is.
+- Live Qwen4 PersonaPlan conformance is acceptance-sample territory (five real cycles). Scripted plans and loopback fixtures prove wiring and validation, not live model conformance — never report them as live evidence.
+
+## 9. Secrets and hygiene
 
 - Secrets live in `.env` (untracked) and in the secure credential flow. They are never pasted into chat, files, prompts, logs, or test fixtures. Test fixtures use placeholder values (`TEST_TOKEN`, synthetic IDs) and redacted diagnostics.
 - Logs, metrics, and diagnostic exports must not contain API keys, token URLs, raw chat IDs, prompts, or copy bodies. Chat destinations are referenced by a short SHA-256 fingerprint. A redaction regression test with recognizable secret sentinels guards this; if a sentinel escapes, that blocks release.

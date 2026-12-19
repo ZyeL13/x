@@ -4,7 +4,10 @@ use super::{
     package::{self, PackageInput},
 };
 use crate::{
-    app::workers::{dispatch_channel, event_channel},
+    app::{
+        two_engines,
+        workers::{dispatch_channel, event_channel},
+    },
     domain::{
         evidence::EvidenceData,
         ids::{content_hash, ordered_hash},
@@ -73,6 +76,16 @@ pub fn current(
     if current != Some(revision) || reconcile || clock {
         return Ok(false);
     }
+    // Two-engines commentary drafts are bound by brief freshness, not the
+    // legacy market snapshot age; market-frame candidates fall through to
+    // the stage windows below.
+    if format == "short" {
+        if let Some(persona) = two_engines::persona_revision(c, draft, revision)? {
+            if persona.candidate.factual_frame_id.is_none() {
+                return Ok(now <= two_engines::persona_deadline(&persona));
+            }
+        }
+    }
     let table = if format == "short" {
         "short_revisions"
     } else {
@@ -126,6 +139,13 @@ fn effective_deadline(
         return Ok(expires);
     }
     let (format,snapshot):(String,i64)=c.query_row("SELECT f.format,r.snapshot_id FROM drafts f JOIN (SELECT draft_id,revision,snapshot_id FROM short_revisions UNION ALL SELECT draft_id,revision,snapshot_id FROM article_revisions) r ON r.draft_id=f.id AND r.revision=?2 WHERE f.id=?1",params![draft,revision],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    if format == "short" {
+        if let Some(persona) = two_engines::persona_revision(c, draft, revision)? {
+            if persona.candidate.factual_frame_id.is_none() {
+                return Ok(expires.min(two_engines::persona_deadline(&persona)));
+            }
+        }
+    }
     let evidence = load_snapshot(c, snapshot)?;
     match evidence.data() {
         EvidenceData::Market(rows) => {
@@ -157,6 +177,67 @@ fn delivered_duplicate(c: &Connection, delivery: i64) -> Result<Option<i64>, Sto
     c.query_row("SELECT other.draft_id FROM outbox_deliveries target JOIN drafts own ON own.id=target.draft_id JOIN (SELECT draft_id,revision,content_hash FROM short_revisions WHERE valid=1 UNION ALL SELECT draft_id,revision,content_hash FROM article_revisions WHERE valid=1) content ON content.draft_id=target.draft_id AND content.revision=target.revision JOIN (SELECT draft_id,revision,content_hash FROM short_revisions WHERE valid=1 UNION ALL SELECT draft_id,revision,content_hash FROM article_revisions WHERE valid=1) other ON other.content_hash=content.content_hash JOIN drafts previous ON previous.id=other.draft_id AND previous.format=own.format AND previous.lane=own.lane JOIN outbox_deliveries sent ON sent.draft_id=other.draft_id AND sent.revision=other.revision AND sent.state='delivered' AND sent.package_purpose='review' WHERE target.id=?1 AND target.resend_generation=0 AND target.actor_ref IS NULL AND sent.id!=target.id ORDER BY sent.id LIMIT 1",[delivery],|r|r.get(0)).optional().map_err(Into::into)
 }
 
+/// Review-card extra lines for a persona draft: radar line (topic +
+/// source), verdict reason + category/scores/alternates, and advisory
+/// repetition warnings from the revision's validation report. Empty for
+/// legacy drafts. Lines are truncated so the card stays bounded.
+fn persona_card_lines(
+    c: &Connection,
+    draft: i64,
+    revision: u32,
+) -> Result<Vec<String>, StoreError> {
+    let Some(persona) = two_engines::persona_revision(c, draft, revision)? else {
+        return Ok(Vec::new());
+    };
+    let cap = |text: &str, max: usize| crate::research::sources::truncate_chars(text, max);
+    let mut lines = vec![format!(
+        "Radar: {} ({})",
+        cap(&persona.brief.topic, 160),
+        cap(&persona.brief.source_name, 80)
+    )];
+    if let Some(plan) = &persona.plan {
+        let alternates: Vec<&str> = plan
+            .candidates
+            .iter()
+            .map(|candidate| candidate.candidate_id.as_str())
+            .filter(|id| *id != persona.candidate.candidate_id)
+            .collect();
+        lines.push(format!("Verdict: {}", cap(&plan.verdict.reason, 240)));
+        lines.push(format!(
+            "Category {}; candidate {}; scores relevance {} originality {} personality {} entertainment {} context {}; alternates: {} (promote <draft> <candidate> via CLI).",
+            persona.candidate.category.letter(),
+            persona.candidate.candidate_id,
+            persona.candidate.scores.relevance,
+            persona.candidate.scores.originality,
+            persona.candidate.scores.personality,
+            persona.candidate.scores.entertainment,
+            persona.candidate.scores.context,
+            alternates.join(", ")
+        ));
+    } else if persona.human_edit {
+        lines.push("Human edit of a persona draft (commentary-only).".into());
+    }
+    let report: Option<String> = c
+        .query_row(
+            "SELECT report_json FROM validation_reports WHERE draft_id=?1 AND revision=?2 ORDER BY id DESC LIMIT 1",
+            params![draft, revision],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(report) = report {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&report) {
+            if let Some(warnings) = value["warnings"].as_array() {
+                for warning in warnings.iter().take(3) {
+                    if let Some(explanation) = warning["explanation"].as_str() {
+                        lines.push(format!("Warning: {}", cap(explanation, 240)));
+                    }
+                }
+            }
+        }
+    }
+    Ok(lines)
+}
+
 /// Called in the passing-revision transaction, including when delivery is unconfigured.
 pub(crate) fn enqueue_package(
     tx: &Transaction<'_>,
@@ -184,6 +265,11 @@ pub(crate) fn enqueue_new_package(
         .identity
         .as_ref()
         .map_or("unconfigured", |i| i.destination.as_str());
+    let extra_lines = if format == "short" {
+        persona_card_lines(tx, draft, revision)?
+    } else {
+        Vec::new()
+    };
     let parts = package::build(&PackageInput {
         namespace: &ns,
         draft,
@@ -194,6 +280,7 @@ pub(crate) fn enqueue_new_package(
         hash: &hash,
         provenance: &crate::sources::facts::source_references(&evidence).join("\n"),
         current_until: expires,
+        extra_lines: &extra_lines,
     })
     .map_err(|_| StoreError::Input)?;
     let package_hash = ordered_hash(parts.iter().map(|p| p.payload.clone()));

@@ -1,30 +1,31 @@
 # x-alpha Architecture
 
-Status: design specification; no application has been implemented or tested by this document.
+Status: implemented. Two-engines direction (Research + Persona) applied 2026-12-19; schema version 4; providers Coarena and Inferway.
 
-Design date: 2026-12-07. This document was prepared from the supplied requirements and external documentation obtained through web search. It does not depend on the original sq-alpha implementation. All paths in the proposed module tree are future project paths, not files created during this design phase.
+Design date: 2026-12-07; two-engines amendment applied 2026-12-19 from `~/workspace/x-build/two-engines-design.md`. This document does not depend on the original sq-alpha implementation.
 
 ## 1. Purpose and binding boundaries
 
-x-alpha prepares editorial drafts for one person. It obtains public crypto market observations or reads a file of opportunities that the person has verified, generates either a Short Post or an Article, validates the result, and delivers a review package to a private Telegram chat. The person reviews and adjusts the draft, then manually copies it into X.
+x-alpha prepares editorial drafts for one person. A Research Engine collects and verifies real current topics; a Persona Engine writes short-post candidates in the Zyel cultivator voice from verified briefs only; the person reviews the best candidate in a private Telegram chat and manually copies it into X.
 
 There is no X client, X authentication, posting endpoint, browser automation, compose-intent link, publication worker, or scheduled publication action. A human approval changes an internal review state only. An optional “shared” action records the person's report of something they did themselves; the system cannot verify what appeared on X or edits made outside this application.
 
 The application, scheduler, editorial pipelines, retry logic, storage adapter, and Telegram integration are Rust. SQLite is an embedded database accessed through Rust, with its native engine bundled at build time. There are no Python/Node sidecars or external queue services. Application code uses blocking HTTP and ordinary standard-library threads.
 
-The two content dimensions are independent:
+The two content dimensions are:
 
 | Dimension | Values | Meaning |
 | --- | --- | --- |
-| Editorial format | Short Post; Article | Determines the dedicated pipeline, output type, renderer, and validator. |
-| Content lane | Market; Opportunity | Determines the evidence acquisition and permissible factual material. |
+| Engine | Research; Persona | Research is deterministic (fetch/verify/classify, zero model calls); Persona is the only model caller (write/score/verdict). |
+| Content category | A Cultivator Shitpost; B Trending Commentary; C AI/Crypto/Technology; D Cultivator Wisdom | The Persona candidate's editorial category, with a long-term 40/30/20/10 distribution target, not a per-cycle quota. |
 
-All four combinations are supported. A format enum may route a job to an entry point; it must not select a mode inside one shared editorial pipeline or one shared validator.
+Format is short post only for new content. The Article pipeline is parked: code retained, never scheduled, manual article drafts blocked; existing article drafts remain reviewable and editable. Legacy short/article generation code is retained for in-flight jobs and existing drafts until legacy schedule slots are disabled on the deployed database (see README deploy steps).
 
 Nonnegotiable output rules:
 
-- Short Posts have at most 280 Unicode scalar values **and** an X character-budget upper bound of at most 280. They contain 1–3 short sentences, casual Indonesian with “gue,” and at most one allowed emoji.
-- Articles use the same voice and factual discipline, with separate structure and length rules. The provisional target is 300–700 words.
+- Short Posts have at most 280 Unicode scalar values **and** an X character-budget upper bound of at most 280. They contain 1–3 short sentences of natural conversational English in the cultivator voice, at most one allowed emoji, and at most two cultivation terms per candidate from a fixed allowlist.
+- Research is the only fact source downstream. Persona may not add facts. A wrong fact names Research; a wrong voice, category, score, or verdict names Persona.
+- Articles (parked) retain their separate structure and length rules for existing drafts only.
 - Neither format may contain hype, price predictions, financial advice, invented numbers, or claims of guaranteed eligibility, profit, or remaining supply.
 - Numeric facts come from stored evidence and deterministic rendering. A model does not calculate or invent numeric literals for publication.
 - Only drafts passing their own format's automated validation can enter the Telegram delivery queue. They still require human editorial review.
@@ -52,6 +53,8 @@ Candidate A can satisfy separation with independent functions, but grows into a 
 
 Choose B. There is no generic `generate(format, ...)` editorial implementation and no `validate(format, ...)` validator. Shared code may parse a decimal, inspect a source reference, scan a prohibited phrase, or count a budget; it may not own the format's stage ordering or acceptance decision.
 
+The engine split follows the same separation principle. There is no generic `generate()` and no shared acceptance function across engines. Research never writes copy; Persona never fetches or verifies sources. The only object that crosses the boundary is the typed `ResearchBrief`. Shared code may normalize text, compute a hash, or compare shingles; it may not own either engine's acceptance decision.
+
 ### 2.3 Scheduler
 
 Candidate A's cron is familiar but does not by itself solve missed slots, duplicate starts, retry state, or coordination with a resident Telegram reviewer. Candidate B persists slots and due times in the same database as jobs, enabling transactional deduplication and clock-controlled tests. Candidate C adds infrastructure for distribution that is unnecessary at the stated load.
@@ -74,7 +77,13 @@ The requirement permits a free keyless source such as CoinGecko; it does not req
 
 Use **Binance's public market-data-only REST host** in v1 [S6, S7]. It needs no account key and exposes the small rolling-24-hour ticker request this system needs. Only its public market-data endpoints are in scope. The design has no exchange account, order, wallet, or trading functionality.
 
-Every market fact must say that it is an observation of a named pair on Binance. USDT is labeled USDT, never substituted with USD. Volume is exchange volume, never “global volume.” Market-wide claims, market capitalization, news explanations, or cross-exchange conclusions cannot be generated from this source. A later `MarketSource` adapter can supply different evidence without changing the editorial contracts. V1 implements only this one market adapter.
+Every market fact must say that it is an observation of a named pair on Binance. USDT is labeled USDT, never substituted with USD. Volume is exchange volume, never “global volume.” Market-wide claims, market capitalization, news explanations, or cross-exchange conclusions cannot be generated from this source.
+
+Binance is now one Research source adapter (`source_kind: market`), wrapped unchanged; the verified opportunity file is another (`source_kind: opportunity`), also unchanged.
+
+### 2.6 Research-source decision
+
+Reddit is read via public JSON endpoints (keyless, no auth); news via RSS; everyday observations via a human-supplied file/CLI; X trends via a human-supplied trend file in v1 (x.com is login-gated and not fetchable by this application — no scraping, no browser automation, no X auth). A web-search API for X-trend discovery is a Phase 2 addition requiring a vendor and credential decision; it is not selected here. Non-market briefs are commentary-only: only a market brief carries renderable factual frames, and market frames render in English.
 
 ## 3. Runtime and module layout
 
@@ -86,7 +95,10 @@ Every market fact must say that it is an observation of a named pair on Binance.
                    SQLite command inbox
                             |
 Telegram getUpdates -> controller / scheduler -> content I/O worker
-       receiver             |                  (market GET or model POST)
+       receiver             |                  (research fetch or model POST)
+                            |                  research cycle: discover -> fetch
+                            |                  -> verify -> classify -> briefs;
+                            |                  memory read before the Persona call
                             |
                     SQLite state + audit
                             |
@@ -101,7 +113,7 @@ Telegram getUpdates -> controller / scheduler -> content I/O worker
 
 The controller is the only writer of domain state. It owns a SQLite connection, scheduling, state transitions, validation, audit insertion, and metric updates. It performs no HTTP requests. In healthy operation it checks incoming events and due work at least once per second; a storage fault is an explicit degraded condition, not a guaranteed-latency case.
 
-The content worker executes one I/O operation at a time: fetch market evidence, query provider metadata, request a completion, or create a backup during an idle content slot. A workflow's next operation is dispatched only after the preceding result has been persisted. It has no live-state write connection and holds no live transaction across HTTP. Its sole database exception is a dedicated read connection plus a backup-destination connection while running SQLite's online backup API; it cannot mutate live domain state. Both editorial pipelines run their deterministic stages under controller ownership; the worker only performs their I/O requests. There is at most one model request in flight.
+The content worker executes one I/O operation at a time: run a research cycle's fetches, fetch market evidence, query provider metadata, request a completion, or create a backup during an idle content slot. Research fetches ride the existing market-acquisition attempt record; the worker's model POSTs belong to Persona only. A memory read (recent published copies) runs once per cycle before the Persona call. A workflow's next operation is dispatched only after the preceding result has been persisted. It has no live-state write connection and holds no live transaction across HTTP. Its sole database exception is a dedicated read connection plus a backup-destination connection while running SQLite's online backup API; it cannot mutate live domain state. Both editorial pipelines run their deterministic stages under controller ownership; the worker only performs their I/O requests. There is at most one model request in flight.
 
 The receiver performs blocking Telegram long polling and waits for a controller acknowledgment that a received batch is durably stored before advancing the server offset. The sender performs one persisted delivery-part attempt at a time. It cannot poll the database or decide what is eligible for sending.
 
@@ -126,6 +138,8 @@ src/
   app/
     controller.rs                 event loop, dispatch, state transitions
     commands.rs                   command admission and idempotent handling
+    two_engines.rs                cycle/persona wiring helpers
+    analytics.rs                  read-only editorial analytics
     recovery.rs                   startup and restore reconciliation
     workers.rs                    bounded channels and worker supervision
   sources/
@@ -136,7 +150,14 @@ src/
   providers/
     mod.rs                        ModelProvider contract and neutral DTOs
     coarena.rs                    blocking chat-completions adapter
+    inferway.rs                   Inferway adapter with local token budget
+  research/
+    mod.rs brief.rs cycle.rs verify.rs classify.rs tests.rs
+    sources.rs sources/{reddit,news,x,observations}.rs
   editorial/
+    persona/
+      mod.rs prompt.rs plan.rs render.rs validate.rs verdict.rs tests.rs
+    memory.rs                     recent published copies, similarity, warnings
     short/
       pipeline.rs                 Short Post stage ordering
       brief.rs                    short market/opportunity briefs
@@ -182,7 +203,7 @@ inputs/opportunities.json          human-maintained verified opportunities
 state/                            database, lock, and backups; untracked
 ```
 
-Prompt and policy text is versioned with the binary in Rust constants to avoid a template-engine dependency. No build-time code generation is needed. Future source paths in this tree are a layout specification only.
+Prompt and policy text is versioned with the binary in Rust constants to avoid a template-engine dependency. No build-time code generation is needed. The legacy short brief constructors and Indonesian prompt are retired from production paths (manual short drafts are superseded by `research cycle`); the short/article modules are retained for legacy draft review, edit, export, and tests, and are not deleted.
 
 ## 4. Configuration, defaults, and operator contracts
 
@@ -196,14 +217,15 @@ Provisional defaults, all configurable within bounded ranges:
 
 | Setting | Default and meaning |
 | --- | --- |
-| Provider/model | Coarena, exactly `gpt-6-luna`; no automatic model fallback. |
+| Provider/model | Coarena `gpt-6-luna` (repo default) or Inferway (Qwen4, local daily token budget); no automatic model fallback. Persona is the only caller of `complete()`; Research makes zero model calls. |
 | Market symbols | BTCUSDT, ETHUSDT, SOLUSDT; a maximum of 10 explicitly configured pairs. |
 | Display/schedule timezone | Fixed UTC+07:00, labeled WIB; store all instants in UTC. No named-timezone/DST support in v1. |
-| Market Short Post slots | Daily 09:00 and 17:00 WIB. Each slot admits one draft, not one per symbol. |
-| Market Article slot | Saturday 10:00 WIB; one article using the fetched snapshot. |
-| Opportunity generation | Manual enqueue of a selected imported opportunity; no implicit generation on import and no discovery. A schedule may explicitly name an existing opportunity ID. |
+| Research cycle slot | `schedule.research_cycle`, daily 09:00 WIB by default. Each slot admits one research cycle, not one draft per symbol. Legacy `market_short`/`market_article` settings still parse but are ignored for seeding when a research cycle is present. |
+| Research settings | `research.*`: freshness hours (trend 48 / news 72 / observation 168), briefs per cycle 3–6, saturation window 14 days, Reddit subs, news feeds, trends/observations intake files. All bounded and validated. |
+| Persona settings | `persona.*`: candidates per cycle 5–8, context gate 7 (1–10), similarity threshold 0.80, memory posts 30, memory enabled. All bounded and validated. |
+| Opportunity generation | Active catalog opportunities enter cycles as Research briefs; no implicit generation on import. |
 | Model request spacing | At least 6 seconds between model POST starts; one concurrent POST; obey stricter live limits. |
-| Local model-attempt budget | At most 8 completion POST attempts per UTC day across all jobs, including repair, failed, and outcome-unknown attempts. Metadata GETs are separately rate limited. |
+| Local model-attempt budget | At most 8 completion POST attempts per UTC day across all jobs, including repair, failed, and outcome-unknown attempts. One cycle is 1 Persona call plus at most 1 bounded repair. Metadata GETs are separately rate limited. |
 | Short/Article requested output allowance | 4,096 / 8,192 tokens, explicitly sent; subject to advertised model/account caps. |
 | Input prompt bounds | At most 24 KiB of UTF-8 after construction; no conversation history or unrelated drafts. |
 | Undecided valid drafts | At most 20 across queued delivery, uncertain delivery, awaiting review, and ready states; pause new generation at this bound. |
@@ -222,14 +244,19 @@ CLI behavior to implement:
 | `x-alpha doctor` | Read local settings and inspect enabled integrations; report readiness, model availability/limits, storage health, and webhook conflicts with redacted diagnostics. It does not generate a completion. |
 | `x-alpha run` | Reconcile durable state, start workers, process human commands, and admit scheduled generation. |
 | `x-alpha run --once` | Process already queued commands and due jobs/outbox work until no immediately executable work remains; do not materialize recurring schedule slots or wait through future backoff. Report blocked/pending work. |
-| `x-alpha draft --format short\|article --lane market` | Enqueue one explicitly requested market draft with a unique command ID. |
+| `x-alpha research cycle` | Enqueue one research cycle now: briefs, Persona candidates, review package. |
+| `x-alpha research show <cycle-id>` | Show one cycle's radar, briefs, rejections, and source errors from the audit log. |
+| `x-alpha research import --file <path>` | Strictly validate a trends file and install it atomically as the trends intake. Malformed input changes nothing. |
+| `x-alpha research observe --text <text>` | Append a human-attested everyday observation (`attested_by: zyel-cli`) atomically. |
+| `x-alpha analytics` | Read-only editorial analytics from existing tables. Engagement is not recorded and never estimated. |
+| `x-alpha promote <draft-id> <candidate-id>` | Promote a stored PersonaPlan alternate to the current revision after its own validation. |
+| `x-alpha draft --format short\|article ...` | Retired for new content: short points at `research cycle`; article is parked. Both fail with a clear message. |
 | `x-alpha opportunities check --file <path>` | Validate the complete file without changing the active catalog or contacting its URLs. |
 | `x-alpha opportunities import --file <path>` | Enqueue an authoritative, atomic replacement of the verified opportunity catalog. |
-| `x-alpha draft --format short\|article --lane opportunity --opportunity <id>` | Enqueue for that active opportunity only. |
-| `x-alpha queue` / `x-alpha show <draft-id>` | Show current state, due times, copy text, sources, revision, and blockers in plain language. |
+| `x-alpha queue` / `x-alpha show <draft-id>` | Show current state, due times, copy text, sources, revision, and blockers; Persona drafts also show topic, category, scores, alternates, and warning count. |
 | `x-alpha edit <draft-id> --revision <n> --file <path>` | Submit a human replacement revision with an expected-version check; run its own format validator before delivery. |
-| `x-alpha regenerate <draft-id> --revision <n>` | Create a linked new generation job; keep previous candidates and provenance. This consumes the same model budget as any request. |
-| `x-alpha review <draft-id> --revision <n> --ready\|--reject\|--shared` | Record a human review action. Ready includes the displayed editorial checklist assertion; ordinary shared reporting requires ready. Historical reporting uses explicit `--shared-at <RFC3339>` as defined in section 10. It never contacts X. |
+| `x-alpha regenerate <draft-id> --revision <n>` | Create a linked new generation job; for a Persona draft this admits a fresh research cycle. Keep previous candidates and provenance. |
+| `x-alpha review <draft-id> --revision <n> --ready\|--reject\|--shared [--url <https-url>]` | Record a human review action. Ready includes the displayed editorial checklist assertion; ordinary shared reporting requires ready and may record the published-post URL. Historical reporting uses explicit `--shared-at <RFC3339>`. It never contacts X. |
 | `x-alpha delivery <part-id> --resend` | Explicitly requeue an uncertain part after showing the possibility of a duplicate. Preserve the original attempt. |
 | `x-alpha retry <job-id>` | Create a linked replacement job for a terminal failure after its cause is fixed, rechecking evidence freshness and quotas. Retain the original job/attempt counters and daily usage; never regenerate a successfully delivered draft through this command. |
 | `x-alpha metrics` | Read and print basic metrics in Prometheus text format; no metrics server is required. |
@@ -237,7 +264,7 @@ CLI behavior to implement:
 | `x-alpha export <draft-id> --revision <n> --file <path>` | Export exact copy text and optionally a separate provenance JSON file; `--editable` emits the Article edit-file envelope from section 9. |
 | `x-alpha backup` / `x-alpha restore --file <path>` | Create a consistent backup / perform offline, explicit restore and recovery reconciliation. |
 | `x-alpha generation pause` / `x-alpha generation resume` | Persist a generation-only pause/resume request. Resume reevaluates clock, source, quota, storage, and restore blockers; it cannot override a failed prerequisite. |
-| `x-alpha schedule list` / `x-alpha schedule set <id> ...` / `x-alpha schedule disable <id>` | Inspect or version schedules using the format/lane/time/weekday/offset fields defined above. No arbitrary cron expression is accepted. |
+| `x-alpha schedule list` / `x-alpha schedule set <id> --kind legacy\|research_cycle ...` / `x-alpha schedule disable <id>` | Inspect or version schedules. `research_cycle` requires `--format short --lane market`. No arbitrary cron expression is accepted. |
 
 Mutating commands return the durable command ID immediately, then may poll its result for up to 5 seconds. A timeout means “queued,” not “failed.” Reusing the same supplied `--request-id` returns the existing command result. A stopped daemon can still receive queued commands; `run` or `run --once` processes them later. CLI exit codes: 0 success/admitted, 2 invalid input/configuration, 3 operationally blocked/failed, 4 version conflict. `queue` distinguishes admission from completion.
 
@@ -295,7 +322,15 @@ The import is authoritative: missing IDs revoke previously active opportunities;
 
 Do not fetch opportunity URLs, discover new items, query contracts, connect wallets, sign, mint, or estimate remaining supply. Verification is the person's assertion with a source and timestamp, not an automated safety certification. No deadlines, token rewards, eligibility, allocation, or profit may be inferred beyond the file. Unknown deadlines and supplies stay unknown. Airdrops with possible future rewards cannot be described as guaranteed allocations.
 
-## 6. Provider interface and Coarena adapter
+### 5.4 Research briefs as audit records
+
+A brief persists as `audit_events` rows: `research.brief_emitted` per brief (brief JSON nested under a `brief` key in details) and `research.cycle_completed` for the cycle report (status, radar, rejections, source errors). Facts live in the referenced snapshot's `ledger_json`. Briefs are immutable once emitted. No new table and no schema migration: schema version stays 4. A cycle job reuses the storage shape `format='short'`, `lane='market'` with `jobs.context_json` carrying `kind: research_cycle`, the cycle ID, briefs, radar, and rejections, because the database CHECKs forbid new format/lane values without a migration. The anchor snapshot bound to the job is the fresh market snapshot, or the latest stored market snapshot when the market fetch degrades; briefs with no anchor at all end the job `input_failed` with reason `no_anchor_snapshot`, recorded honestly. A cycle with zero briefs ends `input_failed` with reason `cycle_empty` and Persona is never invoked.
+
+A candidate's `factual_frame_id` resolves only against its brief's frames; only market briefs have frames. A null frame means pure commentary with no verifiable assertions. Opportunity briefs append their official URL in the renderer.
+
+## 6. Provider interface and adapters
+
+Persona is the only caller of `complete()`; Research performs no completions. The per-cycle call budget is enforced by the controller, not the adapter. Adapters: Coarena and Inferway (the latter with a persisted local daily token budget and never-spend guard; its free allowance is console-observed, not API-provable).
 
 ### 6.1 Provider-neutral trait contract
 
@@ -348,17 +383,18 @@ The exact plan envelopes are specified below. All listed fields are required; ex
 
 | Plan | Fields and types |
 | --- | --- |
-| `ShortPlan` version 1 | `schema_version`: integer 1; `factual_frame_id`: a known ID string up to 128 bytes; `commentary`: array of 0–2 nonempty sentence strings, each at most 512 bytes, with the zero-item exception defined below; `emoji`: null or one identifier from `thinking`, `eyes`, `note`, `search`, `seedling`, `smile`. The renderer maps the identifier to its corresponding allowlisted character. |
+| `PersonaPlan` version 1 | `schema_version`: integer 1; `cycle_id`: string naming the research cycle; `candidates`: array of 5–8 candidate objects (`candidate_id`, `brief_id`, `category` A–D, `factual_frame_id` string or null, `commentary` 1–2 sentences, `emoji`, `angle_explanation`, `scores` relevance/originality/personality/entertainment/context each 1–10, `metaphor`, `writing_pattern`); `verdict`: `best_candidate_id`, `reason`, and `rejected` covering every other candidate. The whole plan is stored in the revision's `plan_json`; alternates stay promotable. |
+| `ShortPlan` version 1 (legacy) | `schema_version`: integer 1; `factual_frame_id`: a known ID string up to 128 bytes; `commentary`: array of 0–2 nonempty sentence strings, each at most 512 bytes, with the zero-item exception defined below; `emoji`: null or one identifier from `thinking`, `eyes`, `note`, `search`, `seedling`, `smile`. The renderer maps the identifier to its corresponding allowlisted character. |
 | `ArticlePlan` version 1 | `schema_version`: integer 1; `title`: nonempty string at most 200 bytes; `lead`: nonempty paragraph at most 2 KiB; `sections`: array of 2–4 section objects; `closing`: nonempty paragraph at most 2 KiB. |
 | Article section | `heading`: nonempty string at most 160 bytes; `paragraphs`: array of 1–3 nonempty strings, each at most 2 KiB; `fact_block_ids`: array of 0–3 distinct known ID strings, each at most 128 bytes. Across the whole article, IDs are unique and meet the lane's coverage rules. |
 
 For deterministic Article rendering, emit title, lead, then each section's heading, authored paragraphs in order, and selected factual blocks in order; finish with closing and generated source references. Use a single blank line between blocks, LF line endings, and no trailing whitespace or final extra blank line. Short rendering emits its factual sentence first, followed by commentary sentences separated by one space; an optional emoji follows the last commentary sentence, and the official opportunity URL appears on its own final line. Model prose may not independently include an emoji when the ShortPlan emoji field is used. Article prose may contain one allowlisted emoji under its own validator.
 
-Version the renderer's Indonesian fact-frame catalog. At minimum, it includes a market price sentence naming pair, last price, quote unit, Binance, and close time; a rolling-change sentence naming pair, signed source percentage, 24-hour endpoint window and close time; a quote-volume sentence with its exchange/window/unit; an opportunity summary naming project, free item, cost qualifier and deadline status; and separate Article blocks for opportunity supply/unknown supply and verified notes. Render timestamps as `YYYY-MM-DD HH:mm UTC`. Durations and null-field descriptions are ledger-backed metadata from the documented endpoint or explicit input, not model arithmetic. Ensure the short factual frame itself has at most 32 words and one terminal full stop; descriptions that cannot be framed that way fail short preparation rather than changing the source. Template changes require new renderer/policy versions and golden provenance fixtures.
+Version the renderer's fact-frame catalog (English frames for Persona market candidates; the legacy Indonesian catalog remains for legacy drafts). At minimum, it includes a market price sentence naming pair, last price, quote unit, Binance, and close time; a rolling-change sentence naming pair, signed source percentage, 24-hour endpoint window and close time; a quote-volume sentence with its exchange/window/unit; an opportunity summary naming project, free item, cost qualifier and deadline status; and separate Article blocks for opportunity supply/unknown supply and verified notes. Render timestamps as `YYYY-MM-DD HH:mm UTC`. Durations and null-field descriptions are ledger-backed metadata from the documented endpoint or explicit input, not model arithmetic. Ensure the short factual frame itself has at most 32 words and one terminal full stop; descriptions that cannot be framed that way fail short preparation rather than changing the source. Template changes require new renderer/policy versions and golden provenance fixtures.
 
-### 7.2 Short Post pipeline
+### 7.2 Short Post pipeline (legacy)
 
-Entry points are `ShortPostPipeline.run_market` and `ShortPostPipeline.run_opportunity`. Its stages, checkpoints, and types are independent of Article:
+Retired from production paths: scheduled and manual new drafts come from research cycles (§7.4–§7.5). The pipeline remains for in-flight legacy jobs and existing-draft review/edit/export. Entry points are `ShortPostPipeline.run_market` and `ShortPostPipeline.run_opportunity`. Its stages, checkpoints, and types are independent of Article:
 
 1. **Admit:** record the request and expected draft version; apply queue/budget bounds and select the short policy version.
 2. **Prepare short evidence:** market selects one configured pair and a compact factual frame from a fresh snapshot; opportunity selects one active verified opportunity and builds its summary frame, free-cost qualifier, deadline status, and official link. Prefer the pair least recently used in delivered short drafts, with lexical pair order as a tie breaker. No random market narrative is inferred.
@@ -372,9 +408,9 @@ Entry points are `ShortPostPipeline.run_market` and `ShortPostPipeline.run_oppor
 
 An opportunity summary may combine project, what is free, cost qualifier, deadline, and optionally total supply in one controlled sentence. If required fields/link cannot fit, return `SHORT_REQUIRED_FACTS_TOO_LONG`; the person can supply a faithful shorter display name or choose Article. Do not silently omit a gas cost or alter a deadline.
 
-### 7.3 Article pipeline
+### 7.3 Article pipeline (parked)
 
-Entry points are `ArticlePipeline.run_market` and `ArticlePipeline.run_opportunity`. It does not call the Short Post pipeline or validator:
+Parked, retained, never scheduled: manual article drafts are blocked with a clear message, and review/edit of existing article drafts still works. Entry points are `ArticlePipeline.run_market` and `ArticlePipeline.run_opportunity`. It does not call the Short Post pipeline or validator:
 
 1. **Admit:** record a distinct Article job, article policy, and expected version.
 2. **Prepare article evidence:** market requires at least two configured pairs and enough valid fields for three different factual blocks. Opportunity builds project/free-cost/deadline/supply/verification facts and any verified notes. Unknown fields are explicit. An insufficient evidence set ends with `INSUFFICIENT_ARTICLE_EVIDENCE`.
@@ -388,9 +424,17 @@ Entry points are `ArticlePipeline.run_market` and `ArticlePipeline.run_opportuni
 
 References and review metadata do not count toward the article word target. A factual block may appear only once unless an explicitly different frame adds information. V1 is an observational article generator, not a news reporter or research discovery agent.
 
+### 7.4 Research Engine
+
+Deterministic stages, zero model calls: (1) admit cycle (scheduled slot or `research cycle` command; 24-hour job expiry); (2) discover candidates per source adapter (Reddit, news RSS, manual X trends, observations, market, opportunities); (3) fetch bounded, per source, degrading per source on failure; (4) verify (date/context/fetch gates: stale, wrong-date, fabricated, unverified, out-of-scope, fetch-failed); (5) classify (fact/speculation split, saturation against prior briefs from the audit log); (6) emit briefs plus radar and rejection log as audit events (§5.4). Prior briefs for saturation and active opportunity entries are read by the controller before dispatch and passed to the worker as data. A market-fetch failure degrades the cycle to the other sources with the latest stored market snapshot as anchor. A cycle with zero live briefs ends `cycle_empty` — a Research outcome, never a Persona failure.
+
+### 7.5 Persona Engine
+
+Stages: (1) admit cycle briefs, dropping any past `freshness_deadline` (all dropped ends the job `briefs_stale`); (2) memory read — recent shared copies, bounded by `persona.memory_posts`; (3) build the Persona prompt (briefs plus a bounded memory summary, at most 24 KiB); (4) one `PersonaPlan` request (5–8 candidates plus verdict); (5) persist and parse strictly (`deny_unknown_fields`), including wiring checks that the plan names this cycle and respects configured candidate bounds; (6) render each candidate (market frame in English, commentary, optional emoji, opportunity URL); (7) run PersonaValidator (PE-* rules, §8); (8) one bounded repair with the previous evaluation's errors; (9) pipeline re-rank — the best passing candidate wins, and a corrected verdict is audited as `persona.verdict_corrected`; (10) commit the chosen candidate as the draft's current revision with the whole plan stored, so alternates remain promotable. The chosen report's candidate hash is the rendered copy hash, preserving duplicate semantics against delivered copies.
+
 ## 8. Validators and precise acceptance rules
 
-Each validator returns a `ValidationReport`: validator name/version, candidate/snapshot/policy hashes, UTC time, pass/fail, measured counts, and all violations with stable rule ID, severity, field/byte range, and an actionable explanation. Do not stop at the first error. Every rule below is blocking unless explicitly described as a human-only check.
+Each validator returns a `ValidationReport`: validator name/version, candidate/snapshot/policy hashes, UTC time, pass/fail, measured counts, and all violations with stable rule ID, severity, field/byte range, and an actionable explanation. Do not stop at the first error. Every rule below is blocking unless explicitly described as a human-only check. Reports also carry a non-blocking `warnings` section (advisory repetition warnings from editorial memory); warnings never fail a candidate.
 
 ### 8.1 Text and character policy
 
@@ -406,7 +450,11 @@ For accepted Short Post copy, compute both the Unicode scalar count of the actua
 
 Do not call this a full X parser. X's official Unicode, URL, emoji, and normalization rules are documented in [S8]. The implementation's acceptance corpus must establish that no accepted string exceeds the official budget. Supporting arbitrary Unicode or arbitrary model-written URLs later requires a revised design and conformance-tested parser.
 
-### 8.2 ShortPostValidator
+### 8.2 PersonaValidator and ShortPostValidator (legacy)
+
+Persona candidates are checked by PE-* rules: PE-SCHEMA, PE-CHARSET, PE-LENGTH, PE-SENTENCES, PE-VOICE (English generic-AI/corporate phrase list `phrase-v2`, cultivation-term allowlist with at most two per candidate), PE-FACTS, PE-NUMBERS, PE-LINKS, PE-CURRENT, PE-DUPLICATE (exact normalized match against delivered copies; similarity is advisory only), PE-CATEGORY (Trending Commentary cannot sit on an observation brief; Cultivator Wisdom carries no fact frame), PE-CONTEXT (hard gate at the configured threshold, human-attested briefs capped at 7), PE-ORIGINALITY, and PE-VERDICT. PE-CURRENT uses brief freshness for commentary candidates — market commentary is bound by the cycle window (brief deadline plus 24 hours) because it asserts no market fact — while market-frame candidates keep the stage windows (generation 15 minutes, delivery 30 minutes, ready 2 hours).
+
+The legacy ShortPostValidator below still guards legacy drafts.
 
 | Rule IDs | Exact checks |
 | --- | --- |
@@ -448,11 +496,15 @@ The initial versioned prohibited phrase set covers, case-insensitively with word
 
 The numeric-expression scanner rejects raw digits in authored prose and standalone Indonesian/English cardinal, ordinal, scale, fraction, and count words, including zero/nol, satu through sembilan, puluh, belas, ratus, ribu, juta, miliar, triliun, pertama/kedua-style ordinals, setengah, seperempat, sepasang, and common numeric slang such as cepek/goceng. Compound words and spelled-out English numbers are covered by explicit test fixtures. Digit-bearing verified names are inserted as trusted entity segments, not accepted as an excuse to write digits in commentary.
 
-These deterministic checks can prove byte/length/schema/provenance properties. They cannot prove that every paraphrase is Indonesian, natural, non-hyped, non-advisory, or semantically true. The review card therefore requires the human to assert: the voice sounds like them, the factual meaning matches the sources, no hype/prediction/advice slipped through, and the draft is still timely. Automated passing state is `validated`, never `human_approved`. Semantic failures found by the human are rejected or edited and expand the policy corpus. This limitation is part of the acceptance tests, not a promise of automatic semantic perfection.
+Persona uses `phrase-v2` (English generic-AI/corporate phrasing) in place of the legacy Indonesian `phrase-v1` above, which remains for legacy drafts; the seeding and extension-from-human-rejection rule is unchanged. These deterministic checks can prove byte/length/schema/provenance properties. They cannot prove that every paraphrase is natural, non-hyped, non-advisory, or semantically true. The review card therefore requires the human to assert: the voice sounds like them, the cultivation reference (if any) is natural, the factual meaning matches the sources, no hype/prediction/advice slipped through, and the draft is still timely. Automated passing state is `validated`, never `human_approved`. Semantic failures found by the human are rejected or edited and expand the policy corpus. This limitation is part of the acceptance tests, not a promise of automatic semantic perfection.
 
 ## 9. Human adjustments and revision semantics
 
-The person can reply to the review card with `/edit <draft-id> <revision>` followed by the replacement text. Short edits fit one Telegram message. Articles can be edited through the CLI using a local UTF-8 file; no document-download handler is needed in v1. `/regenerate <id> <revision>` requests a new model attempt instead of a manual edit.
+The person can reply to the review card with `/edit <draft-id> <revision>` followed by the replacement text. Short edits fit one Telegram message. Articles can be edited through the CLI using a local UTF-8 file; no document-download handler is needed in v1. `/regenerate <id> <revision>` requests a new model attempt instead of a manual edit; on a Persona draft it admits a fresh research cycle.
+
+Non-best Persona candidates are stored alternates. `promote <draft-id> <candidate-id>` (CLI, or `promote <candidate-id>` in Telegram) creates a new revision from the stored candidate through the existing revision machinery: own PE validation against the briefs in job context, compare-and-swap current, fresh package. A failed promotion records the proposed revision invalid and leaves the current revision intact. The review card gains a radar line (topic and source), the verdict reason, category/scores/alternates, and one warning line per advisory repetition warning. `review --shared --url <url>` and Telegram `/shared ... [url]` record the published-post URL in `review_actions.result.url` (HTTPS, at most 512 bytes).
+
+A human edit of a Persona draft is validated as a commentary-only candidate (PE rules, no factual frame) against the original candidate's brief; its stored plan is a human-edit wrapper carrying the reconstructed candidate so approval re-renders and re-validates it exactly. Approval of a Persona draft re-renders the chosen candidate from job-context briefs, requires byte equality with the stored copy, and PE-validates at the Ready stage.
 
 Human replacement text goes through the same format's dedicated validator and the original evidence ledger. Parse it into the corresponding output structure, recognize exact renderer-owned factual sentences/paragraphs, and reconstruct the source map. Unrecognized factual/numeric material fails validation. The person may adjust commentary and organization; changing a numeric fact requires corrected verified input or a fresh market snapshot. Explain the offending span and known source values rather than silently rewriting it. Edits made directly in X remain outside the application's knowledge.
 
@@ -465,6 +517,8 @@ Regeneration creates a linked new draft/job and retains the old one. It does not
 For an editable Article export, use a deliberately small line-based input format: one `# ` title line, a lead paragraph, 2–4 `## ` section heading lines with their paragraphs, then a required `## Penutup` closing section. An optional `## Sumber` block is ignored as editorial input and regenerated from the ledger. These markers are an edit-file envelope; the copy renderer removes them. Factual paragraphs must remain byte-exact. `export --editable` emits this template. No Markdown parser is used, and Markdown inside prose remains prohibited. Short edits are plain copy text with an optional trailing official-link line; the parser protects known fact and URL spans before splitting commentary sentences.
 
 ## 10. SQLite, lifecycle, audit, and recovery
+
+The two-engines direction requires **no schema migration and no new tables**; schema version stays 4. Briefs live in `audit_events`; published content lives in `short_revisions` plus `shared_reported`; editorial history lives in `audit_events`, `review_actions`, and revisions; the X URL lives in `review_actions.result.url`; cycle state lives in `jobs.context_json` under the reused short/market storage shape (§5.4). Derived editorial status: RESEARCHED = brief emitted, no draft; GENERATED = `working`; REVIEWED = `awaiting_review`; APPROVED = `ready`; PUBLISHED = `shared_reported` with a shared-report record; REJECTED = `rejected` with a recorded reason; ARCHIVED is deferred (no code; it would cost a future migration).
 
 ### 10.1 Database and transaction rules
 
@@ -575,11 +629,11 @@ On a normal tick or restart:
 4. If the queue/budget/undecided cap is reached, persist `deferred_capacity` for that slot, with the same 30-minute admission cutoff; recheck it without creating a second slot. When the cutoff passes, mark it skipped with the actual reason. It is not a new slot on every tick.
 5. Dispatch admitted jobs by not-before time and stable job ID, with review/delivery processing ahead of generation admission. A retry does not reserve the content worker while waiting.
 
-Persist a deadline for every admitted job. Market Short Post preparation has a 30-minute total job lifetime; Market Article has 6 hours. Opportunity jobs expire at the earlier of 6 hours after admission, verification expiry, or known deadline. A daily provider reset later than a job's lifetime expires the job; the next day's schedule requests fresh content. On-demand work follows the same evidence/deadline bounds.
+Persist a deadline for every admitted job. A research cycle expires 24 hours after admission. Legacy Market Short Post preparation has a 30-minute total job lifetime; Market Article has 6 hours. Opportunity jobs expire at the earlier of 6 hours after admission, verification expiry, or known deadline. A daily provider reset later than a job's lifetime expires the job; the next day's schedule requests fresh content. On-demand work follows the same evidence/deadline bounds. Fresh databases seed only the research-cycle slot(s); an existing database keeps its legacy slots until the operator disables them and sets `research-cycle` (README deploy steps) — until then those slots can still admit legacy jobs.
 
 After each controller turn, process up to 100 inbox/command events and at most one dispatch per worker, then yield to a bounded wait of at most one second. Expiry and retry scans happen each second; health metrics/logs update each minute. Network stalls cannot block the scheduler thread. Worker saturation delays work and is measured rather than spawning more threads.
 
-Schedule edits increment the version and affect only future unconsumed instants. Disable/enable actions are audited. A manual draft command has its own idempotency ID and never mutates a recurring slot's identity.
+Schedule edits increment the version and affect only future unconsumed instants. Disable/enable actions are audited. A manual `research cycle` command has its own idempotency ID and never mutates a recurring slot's identity. A cycle admitted with zero live briefs is recorded `cycle_empty`; it is not retried as a generation job.
 
 ## 12. Retry, deadlines, and resource bounds
 
@@ -599,6 +653,9 @@ Persist attempt counts and `not_before` timestamps before releasing work. Worker
 | Telegram send with timeout/reset, malformed success, HTTP 5xx, or crash after dispatch | Mark the part `uncertain`; no automatic resend. Human reconciliation or explicit resend is required. A returned `ok=false` error can be classified as definitely rejected only when the parsed error is a documented rejection. |
 | Telegram 400 bad payload / 401 bot token / 403 forbidden or blocked | Terminal delivery/configuration blocker. No repeated content regeneration. The stored valid draft remains available locally. |
 | Telegram getUpdates transport/5xx | Safe read retries at 5, 15, then 60 seconds, capped at 60 seconds, with 0–20% jitter. Continue indefinitely while running; retain the durable offset. Auth errors or webhook conflicts block this receiver until corrected. |
+| Research fetch (Reddit/news): timeout, connection failure, 408, 429, 5xx | Degrades that source for this cycle; the cycle continues on other sources and the failure is recorded. Never use stale/unverified data as a success. |
+| Research fetch: 400/403/404, unparseable body, wrong shape | Permanent for that candidate: drop it (`fetch_failed` / `unverified`), do not blind-retry; a malformed trends/observations file fails closed with a recorded source error. Do not evade with alternate hosts/proxies. |
+| Persona model errors | Unchanged model rows below: at most 3 dispatched POSTs per job including repair; daily cap 8; quota/402 blocks generation. |
 | SQLite busy/locked | Let the 5-second busy timeout finish; retry the local transaction up to 3 times with waits of 100 and 300 ms. No remote dispatch until the intent/result transaction succeeds. Other database I/O/integrity/full errors stop external dispatch. |
 
 `Retry-After` accepts delta seconds or an HTTP date; persist the resulting UTC time. Use the maximum of service delay, backoff, request-spacing window, and breaker-open time. A delay beyond the remaining job/delivery lifetime yields an expiry record, not an earlier request. A malformed header uses local backoff and records that parsing failed. Never cap a valid server minimum downward.
@@ -621,7 +678,7 @@ Send/edit/callback requests have a 5-second connect and 10-second overall timeou
 
 Each validated revision creates a stable ordered package:
 
-1. **Review card:** draft ID/revision, format/lane, evidence time, currentness limit, a short provenance summary, delivery/part IDs for reconciliation, and clearly labeled review instructions. No ready button yet. It may include official/evidence links; these are outside the copy body. Reserve part IDs before finalizing the card payload in the package transaction.
+1. **Review card:** draft ID/revision, format/lane, evidence time, currentness limit, a short provenance summary, delivery/part IDs for reconciliation, and clearly labeled review instructions. Persona drafts add a radar line (topic and source), the verdict reason, category/scores/alternates, and advisory warning lines. Alternates are not sent as copy; they are listed on the card and by `show`, and promotable via CLI or Telegram `promote`. No ready button yet. It may include official/evidence links; these are outside the copy body. Reserve part IDs before finalizing the card payload in the package transaction.
 2. **Copy message(s):** Short Post copy is one message containing exactly the validated body with no added label. Articles are split at paragraph boundaries, falling back to whitespace, then Unicode scalar boundaries only if necessary. Each article part has a labeled, non-copy header with draft/revision and part index. Store both envelope and exact body byte ranges.
 3. **Review controls:** only after all required copy parts are acknowledged, send a final card with `Siap disalin`, `Tolak`, and `Revisi` controls, full-copy hash/counts, and the human checklist from section 8.4. Show `Sudah gue bagikan` after the ready assertion. Ready never triggers another external destination.
 
@@ -661,7 +718,7 @@ Use `tracing` and JSON `tracing-subscriber`, emitting one structured record per 
 
 No full prompts, copy bodies, raw updates, API keys, token URLs, environment dumps, or chat IDs in routine logs. Chat destinations use a short SHA-256 fingerprint. Raw HTTP error displays must be translated, since reqwest errors may include the request URL. Do not log headers or even a token's prefix. A redaction regression test injects recognizable secret sentinels into success and failure paths, including Telegram URLs, and searches all captured logs/errors/metrics/exports meant for diagnostics.
 
-The database audit is authoritative when a log line is lost during a crash. A logged “request sent” is never evidence of model completion, delivery acknowledgment, or human approval. Important operator messages use stable codes and plain English; the content draft voice remains casual Indonesian.
+The database audit is authoritative when a log line is lost during a crash. A logged “request sent” is never evidence of model completion, delivery acknowledgment, or human approval. Important operator messages use stable codes and plain English; the content draft voice is the English cultivator voice. New Research/Persona log lines carry an `engine` field (`research` or `persona`).
 
 ### 14.2 Basic metrics without another service
 
@@ -674,6 +731,8 @@ Durable counters and fixed latency buckets are updated with related state transa
 | Provider counters/buckets | Requests by normalized outcome, duration buckets, tokens/reasoning tokens only when reported, local daily attempts/reservations, known reported cost with separate unknown-cost count, quota and breaker changes. |
 | Source quality | Fetch/cache-hit/rejected/stale counts, source age, last successful fetch. |
 | Validation | Candidates passed/failed by validator and stable rule family; scalar/X budget and article word-count observations. |
+| Research | `research_cycles_total{status}`, `research_briefs_total{source_kind}`, `research_rejections_total{reason}`. |
+| Persona/memory | `persona_candidates_total{category}`, `persona_verdict_corrected_total`, `memory_warnings_total`. The read-only `analytics` command is the editorial analytics surface; no metrics server, no dashboard, no invented engagement. |
 | Telegram | Poll/send attempts by normalized outcome, response latency, uncertain outcomes, duplicate inbox updates, authorized/stale/rejected review actions. |
 | Recovery/storage | Reconciled in-flight operations, startup count, last tick/poll/backup timestamps, database/WAL bytes, checkpoint/backup duration and failures. |
 
@@ -731,6 +790,8 @@ Integration tests use a temporary **on-disk** SQLite database with production PR
 | Scenario | Required assertion |
 | --- | --- |
 | Four complete content paths | Market Short, Opportunity Short, Market Article, Opportunity Article each reaches its own validator and a correctly packaged pending-review delivery. No path contacts X. |
+| Two-engines cycle | Loopback RSS plus fixture market/intake sources and a scripted PersonaPlan produce briefs in audit, a committed draft, a package with radar/verdict/warning lines, approval, shared-with-URL storage, and a memory read returning the shared copy. Cycle-empty invokes no model; saturation across cycles rejects via audit prior briefs; promote succeeds and fails safely; analytics renders from the fixture database. |
+| Research/Persona failure scenarios | Stale, wrong-date, fabricated, unverified, saturated, and fetch-failed candidates are rejected with reason codes; Reddit 500 plus news timeout degrade while the market brief still emits; a malformed trends file fails closed while other briefs proceed. Persona schema/category/context/verdict/duplicate failures and advisory warnings are covered on golden fixtures. |
 | Provider independence | Run both editorial formats with two distinct fake `ModelProvider` adapters; provider changes do not change core pipeline code or validation results for equivalent content. |
 | Provider down | Repeated timeout/503 and connection resets persist bounded attempts, open the breaker, obey due times/caps, and leave Telegram receiving responsive. No empty or reasoning-only output becomes a draft. |
 | Model bad output | Empty content, null, invalid/trailing JSON, fenced JSON, wrong plan schema, hallucinated fact IDs, substituted model, length finish, wrong units, number words, unsupported Unicode/emoji, advice/hype, and overlong short copy are all retained with correct failed reports and bounded repair. |
@@ -761,15 +822,15 @@ Required gates before calling the later implementation done:
 
 1. All unit/integration/failure tests above pass with the actual Rust toolchain and a locked dependency graph. Run `$HOME/.cargo/bin/cargo fmt -- --check`, `$HOME/.cargo/bin/cargo clippy --locked --all-targets -- -D warnings`, and `$HOME/.cargo/bin/cargo test --locked --all-targets`.
 2. The assumption checks below have recorded results. Live/power-loss checks that cannot be run must be clearly marked unverified; their affected operational claims are not declared complete.
-3. An opt-in sample set of 20 Short Posts and 10 Articles, spanning both lanes over multiple free-budget days, achieves at least 90% first-candidate automated pass and at least 95% pass within the bounded repair allowance, with **every delivered sample passing** its dedicated validator. Human review must find no numeric provenance violations or accepted advice/forecasts; any such finding blocks acceptance until fixed and added to the corpus. A sample does not prove universal semantic correctness.
+3. The acceptance sample is 5 research cycles over at least 5 days, 3–6 briefs and 5–8 candidates per cycle: zero unverified briefs reach Persona; at least 90% first-attempt PE pass and at least 95% within repair, with **every delivered candidate passing**; memory retrieval runs every cycle with advisory-only warnings; human review finds no provenance violations, no fabricated trend, and no accepted generic voice; budgets are respected. The earlier 20-short/10-article sample is superseded (Articles parked). A sample does not prove universal semantic correctness. The scripted dry run (`examples/two-engines-dry-run.md`) proves the Persona path with a scripted plan and the real validator; live Qwen4 PersonaPlan conformance is acceptance-sample territory.
 4. One provider outage, one Telegram outage/ambiguous send, one forced process kill, and one independent backup restore are demonstrated end to end. The review loop resumes and no stale/unknown outcome is falsely labeled completed.
-5. A beginner can follow the README from setup through opportunity import, generation, Telegram edit/reject/ready, manual copy to X, optional shared reporting, and recovery without editing Rust source.
+5. A beginner can follow the README from setup through research intake, a cycle, Telegram edit/reject/ready, manual copy to X, optional shared reporting with URL, analytics, and recovery without editing Rust source.
 
 The live quality sample may require more days because of the local eight-attempt cap and shared account quota. Do not temporarily bypass caps or silently pay to make it finish. Record model/policy versions, samples, pass rates, failure reasons, and human judgments in private acceptance artifacts; leave all failed attempts in the audit.
 
 ## 17. Assumptions and falsification plan
 
-There are **28 major assumptions**, identified A01–A28. These are hypotheses to verify during implementation/acceptance, not results from this design run. Each row specifies evidence that supports the choice and what breaks it.
+There are **34 major assumptions**, identified A01–A34. A08 also covers the Coarena adapter contract; A10's sample is now 5 cycles; A15's soak applies to each research source adapter; A17 covers trend/observation files as human-verified input boundaries. These are hypotheses to verify during implementation/acceptance, not results from this design run. Each row specifies evidence that supports the choice and what breaks it.
 
 | ID | Assumption and design consequence | Test/experiment and pass condition | What breaks it / required response |
 | --- | --- | --- | --- |
@@ -801,18 +862,24 @@ There are **28 major assumptions**, identified A01–A28. These are hypotheses t
 | A26 | Secrets can stay out of ordinary observability and committed artifacts. | Inject key/token/chat-ID sentinels through HTTP errors, URLs, configuration errors, logs, metrics and diagnostics; scan captured outputs and eventual repository contents. No sentinel escapes its intended private secret/state boundary. | Any leak blocks release and requires fixing the serialization/redaction boundary; tests should include the original leak case. |
 | A27 | SQLite-backed basic metrics and JSON logs are sufficient without a metrics server. | Kill/restart during known operations and compare counters, gauges and audit outcomes; bucket totals match request outcomes, labels stay bounded and `doctor` distinguishes subsystem blockers. | Unexplainable counts or important invisible failures require instrumentation fixes; an exporter is optional only after correct local metrics exist. |
 | A28 | Retaining full provenance is practical within a bounded personal installation. | Measure average/max snapshot, prompt, candidate, audit and WAL growth over 1,000 synthetic jobs plus the live sample; project one year's bytes using measured daily volume. Exercise the 80% soft bound and real storage-fault simulation. | Growth exceeds the chosen disk budget or writes fail without a controlled pause; reduce retained redundant raw data only through a documented archive policy preserving every draft's audit, or provision durable capacity. |
+| A29 | Research can be fully deterministic (fetch, verify, classify) with no model calls, and its angle hint is sufficient for Persona. | Research suite passes on fixtures; the 5-cycle sample shows Persona candidates using contradiction hints without needing more Research creativity. | Persona repeatedly cannot find an angle from briefs alone: add a bounded Research angle call as a design change, not a silent addition. |
+| A30 | A wrong fact is always traceable to exactly one engine via the brief. | Attribution tests pass both directions on fixtures and on one live-cycle audit. | An ambiguous case appears: fix the brief/plan linkage before the next cycle. |
+| A31 | Recent published content is retrievable from existing revision history fast enough to run before every Persona call. | Memory tests plus retrieval timing at 1,000 shared drafts on the deployment host. | Retrieval too slow or ambiguous: add an index or derived read model via a later, explicitly approved migration. |
+| A32 | X trends cannot be fetched keylessly by this application; manual intake plus Reddit/news suffice for v1 cycles. | 5-cycle sample runs with X-sourced briefs via manual intake, or cycles run cleanly with zero X briefs. | Cycles starve for topics: Phase 2 search API with a vendor and credential decision. |
+| A33 | Advisory-only repetition detection is sufficient; the human gate catches what warnings miss. | Sample: no accepted candidate repeats a punchline or structure the warnings flagged and the human missed. | Repeated posts slip through: tighten the threshold or add a blocking rule as a human-approved design change. |
+| A34 | Briefs stored as audit events are queryable enough for saturation checks and cycle reports. | Saturation tests pass on fixture audit rows; cycle report renders from audit quickly. | Queries too slow or awkward: add an index or a briefs table via a later, explicitly approved migration. |
 
 ## 18. README requirements for a person who knows no Rust
 
-The later implementation's README is part of acceptance. Start with the workflow: “data or verified file → draft → Telegram review → you copy to X.” Explain in ordinary language that the provider writes wording, the validators check it, SQLite remembers progress, and the Telegram bot brings drafts to the reviewer. Explain that a ready button records review and sends nothing to X.
+The later implementation's README is part of acceptance. Start with the workflow: “research → candidates → Telegram review → you copy to X.” Explain in ordinary language that Research finds and checks real topics, Persona (the model) writes 5–8 short posts in the English cultivator voice and picks the best, the validators and memory check (past posts, so it does not repeat itself) check them, SQLite remembers progress, and the Telegram bot brings the best one to the reviewer. Explain the 40/30/20/10 category mix as a long-term target, the manual trend/observation input with EXAMPLE-marked formats, the 09:00 WIB cycle, deploy schedule migration steps, analytics/promote commands, and that the X URL is recorded when sharing is reported. Explain that a ready button records review and sends nothing to X.
 
 It must include:
 
 1. What to install, including native build tools if building locally, and the exact explicit-path cargo build command. Give a compiled-binary invocation for daily use and explain which commands only need to run once.
 2. How to obtain a Coarena free key, choose Luna, create/start a Telegram bot, determine the private chat ID, and place the three secret values in an untracked `.env`. Use placeholders only. Explain that the Coarena free allowance is shared/limited and that the application does not purchase anything.
-3. A diagram-free plain-language explanation of Short Post vs Article and Market vs Opportunity, including Binance exchange/USDT scope and why verified opportunities are entered by the human.
+3. A diagram-free plain-language explanation of Research vs Persona and the four categories, including Binance exchange/USDT scope, why trends/observations/opportunities are entered by the human, and that Articles are parked.
 4. A small fake opportunity-file example clearly marked fictional, every field's meaning, explicit timezone/gas/unknown-supply handling, and `check`/`import` commands. Do not present example numbers as a real opportunity.
-5. The default WIB schedule and how to change/disable it; how to request a single draft, read queue state, and see a source/validation error. Explain the difference between queued, generated, delivered, ready, and self-reported shared.
+5. The default 09:00 WIB research cycle and how to change/disable it, including existing-database schedule migration; how to run a cycle now, read queue state, inspect a cycle, and see a source/validation error. Explain the difference between queued, generated, delivered, ready, and self-reported shared.
 6. A Telegram walkthrough for reviewing sources, editing, rejecting, asserting ready, manually copying the body/parts, and optionally reporting that sharing happened. Explain Article edit-file markers and that edited factual numbers must match verified input.
 7. Plain-language recovery examples: provider quota resets, bad input, Telegram unavailable, uncertain send with `/found` or explicit resend, restarting after a crash, and restoring a backup with unknown later activity. Include where private state/backups live and how to keep them durable.
 8. What `doctor`, `metrics`, audit export, and backup do, what may contain private content, and what must stay out of Git. Explain expected waiting from deadlines/backoff without Rust terminology.
@@ -838,12 +905,18 @@ References below were examined through web-search excerpts on 2026-12-07. No aut
 | S12 | [Telegram getUpdates](https://core.telegram.org/bots/api/methods/getUpdates), [Update type](https://core.telegram.org/bots/api/types/update), and [Bot FAQ](https://core.telegram.org/bots/faq) | Offset acknowledgment, long polling/webhook exclusion, update retention, random ID selection after a week of inactivity. |
 | S13 | [rusqlite](https://github.com/rusqlite/rusqlite) and [backup support](https://docs.rs/rusqlite/latest/rusqlite/backup/struct.Backup.html) | Bundled engine and backup feature. |
 | S14 | [Rust File locking](https://doc.rust-lang.org/stable/std/fs/struct.File.html), [reqwest](https://docs.rs/reqwest/latest/reqwest/), and [JSON tracing formatter](https://docs.rs/tracing-subscriber/latest/tracing_subscriber/fmt/format/struct.Json.html) | Standard-library locking and the selected blocking HTTP/structured logging capabilities. |
+| S15 | Reddit public JSON endpoints | Keyless read access and rate limits; verify against Reddit's current documented behavior before relying on it. |
+| S16 | RSS 2.0 specification | Feed parsing for the configured news feeds; verify the feeds actually used. |
+| S17 | Two-engines design (`~/workspace/x-build/two-engines-design.md`) | Governing design for Research/Persona, memory, analytics, and the acceptance sample. |
 
 ## Open questions
 
-There are **4 open questions**; the provisional choices above make implementation possible while these are answered.
+There are **5 open questions**; the provisional choices above make operation possible while these are answered.
 
-1. What posting-draft cadence and timezone does the person actually prefer? Default: two market shorts/day, one market article/week, WIB fixed offset, and opportunity drafts on explicit request.
-2. What length and manual destination does “Article” mean for this user's X account? Default: 300–700 words as a complete editable article; the person chooses the available X feature and copies it manually.
-3. What are the account's current free Luna eligibility, metadata shape, effective token limits, and observed complete-output quality? These cannot be established without the later opt-in authenticated diagnostics and acceptance sample; generation stays paused if necessary account facts are unknown.
-4. Does the chosen keyless market source meet the deployment's availability and the user's intended data-use scope? The sparse-fetch soak and a review of the actual intended use must establish that before claiming reliable operation; v1 otherwise remains capable of verified opportunity drafts while a replacement free source is selected.
+1. What research-cycle cadence and time does the person actually prefer? Default: one cycle per day at 09:00 WIB.
+2. What are the providers' current free eligibility, metadata shape, effective token limits, and observed complete-output quality (including live Qwen4 PersonaPlan conformance)? These are established by opt-in diagnostics and the five-cycle acceptance sample; generation stays paused if necessary account facts are unknown.
+3. Do the research source adapters (Reddit JSON, RSS/news, manual X intake, Binance, opportunities) meet availability and data-use scope? The five-cycle sample must establish that before claiming reliable operation.
+4. Which web-search vendor, if any, for Phase 2 X-trend discovery, and who funds and owns the key?
+5. Is the deferred ARCHIVED editorial state wanted now, or later (cost: a future schema migration)?
+
+Resolved: Articles are parked — code retained, never scheduled, manual article drafts blocked.
