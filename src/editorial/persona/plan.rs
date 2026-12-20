@@ -184,12 +184,43 @@ pub struct PersonaPlan {
     pub candidates: Vec<Candidate>,
     pub verdict: Verdict,
 }
+/// Strip a single outer markdown code fence (``` or ```json), tolerant of
+/// surrounding whitespace/newlines. Anything else is returned unchanged so
+/// strict parsing still rejects it: prose around a fence, a missing closing
+/// fence, an unknown language tag, or a second nested fence all fail as
+/// before (PE-SCHEMA). JSON is never extracted from arbitrary prose.
+fn strip_markdown_fence(bytes: &[u8]) -> &[u8] {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return bytes;
+    };
+    let trimmed = text.trim();
+    let Some(rest) = trimmed.strip_prefix("```") else {
+        return bytes;
+    };
+    let Some(inner) = rest.strip_suffix("```") else {
+        return bytes;
+    };
+    // Opening fence: only an empty tag or `json` (any case), followed by
+    // whitespace/newlines or the JSON object itself.
+    let inner = if inner
+        .get(..4)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case("json"))
+    {
+        &inner[4..]
+    } else if inner.starts_with(|c: char| c.is_whitespace() || c == '{') {
+        inner
+    } else {
+        return bytes;
+    };
+    inner.trim().as_bytes()
+}
+
 impl PersonaPlan {
     pub fn parse(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > 64 * 1024 {
             return Err("PersonaPlan exceeds 64 KiB.".into());
         }
-        let plan: Self = serde_json::from_slice(bytes)
+        let plan: Self = serde_json::from_slice(strip_markdown_fence(bytes))
             .map_err(|e| format!("Return only a strict PersonaPlan v1 JSON object: {e}"))?;
         let errors = plan.schema_errors();
         if errors.is_empty() {

@@ -496,3 +496,52 @@ fn prompt_is_bounded_and_empty_briefs_error() {
     )
     .is_err());
 }
+
+#[test]
+fn fenced_and_unfenced_plans_parse_fenced_garbage_fails() {
+    // Regression (live trial 2026-12-20): Qwen4 returned a complete plan
+    // wrapped in a ```json fence and the strict parser rejected it.
+    let raw = serde_json::to_string(&golden_plan()).unwrap();
+    let unfenced = PersonaPlan::parse(raw.as_bytes()).unwrap();
+    assert_eq!(unfenced, golden_plan());
+    for wrapped in [
+        format!("```json\n{raw}\n```"),
+        format!("```\n{raw}\n```"),
+        format!("  \n```json\n{raw}\n```\n  "),
+        format!("```json{raw}```"),
+    ] {
+        assert_eq!(
+            PersonaPlan::parse(wrapped.as_bytes()).unwrap(),
+            golden_plan(),
+            "{wrapped:.40}"
+        );
+    }
+    // Fenced garbage, prose around a fence, a missing closing fence, an
+    // unknown tag, and a double fence must still fail (PE-SCHEMA upstream).
+    for bad in [
+        "```json\nnot json\n```".to_string(),
+        "```json\n{\"schema_version\":1}\n```".to_string(),
+        format!("Here is the plan:\n```json\n{raw}\n```"),
+        format!("```json\n{raw}"),
+        format!("```python\n{raw}\n```"),
+        format!("```json\n```json\n{raw}\n```\n```"),
+        format!("{raw}\ntrailing prose"),
+    ] {
+        assert!(PersonaPlan::parse(bad.as_bytes()).is_err(), "{bad:.40}");
+    }
+    // The hardened prompt says so explicitly, twice.
+    let request = prompt::build(
+        "20261207",
+        &briefs(),
+        &[],
+        None,
+        "attempt-1".into(),
+        "gpt-6-luna",
+        now() + TimeDelta::minutes(5),
+    )
+    .unwrap();
+    assert!(request.system_instruction.contains("Return raw JSON only"));
+    assert!(request
+        .system_instruction
+        .contains("no markdown code fence"));
+}
