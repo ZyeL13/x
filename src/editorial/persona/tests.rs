@@ -480,7 +480,23 @@ fn prompt_is_bounded_and_empty_briefs_error() {
         now() + TimeDelta::minutes(5),
     )
     .unwrap();
-    assert!(request.system_instruction.contains("persona-prompt-v1"));
+    assert!(request.system_instruction.contains("persona-prompt-v2"));
+    // v2 tuning anchors: specificity tests, decorative-term ban, score
+    // caps for generic lines, and a specificity-argued verdict.
+    for anchor in [
+        "Swap test",
+        "Deletion test",
+        "concrete, specific detail from its own brief",
+        "caps personality at 5",
+        "originality 3, personality 4",
+        "invented for this prompt only",
+        "beats the nearest alternate on specificity",
+    ] {
+        assert!(
+            request.system_instruction.contains(anchor),
+            "missing prompt anchor: {anchor}"
+        );
+    }
     assert!(request.system_instruction.len() + request.user_evidence.len() <= 24 * 1024);
     assert!(request.user_evidence.contains("r-market"));
     assert!(request.user_evidence.contains("BTCUSDT.price"));

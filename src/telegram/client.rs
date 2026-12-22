@@ -254,7 +254,7 @@ impl TelegramClient {
                 .and_then(|c| u16::try_from(c).ok())
                 .unwrap_or(status);
             error.code = "REJECTED";
-            if method == "editMessageText"
+            if matches!(method, "editMessageText" | "editMessageReplyMarkup")
                 && code == 400
                 && value["description"]
                     .as_str()
@@ -328,24 +328,84 @@ impl TelegramClient {
         })
     }
     pub fn send(&self, text: &str) -> Result<SentMessage, TelegramError> {
-        self.send_or_edit(text, None, None)
+        self.send_or_edit(text, None, None, None)
     }
     pub fn edit(&self, text: &str, message: i64) -> Result<SentMessage, TelegramError> {
-        self.send_or_edit(text, Some(message), None)
+        self.send_or_edit(text, Some(message), None, None)
     }
-    pub(crate) fn send_before(
+    /// Send a new message with an inline keyboard (`reply_markup`).
+    pub fn send_with_markup(
+        &self,
+        text: &str,
+        markup: Option<&Value>,
+    ) -> Result<SentMessage, TelegramError> {
+        self.send_or_edit(text, None, None, markup)
+    }
+    /// Edit a known message's text and keyboard in place. A `None`
+    /// markup leaves the keyboard untouched; an empty inline keyboard
+    /// removes the buttons.
+    pub fn edit_with_markup(
+        &self,
+        text: &str,
+        message: i64,
+        markup: Option<&Value>,
+    ) -> Result<SentMessage, TelegramError> {
+        self.send_or_edit(text, Some(message), None, markup)
+    }
+    /// Replace only a known message's keyboard. "Message is not
+    /// modified" is success, like text edits.
+    pub fn edit_reply_markup(&self, message: i64, markup: &Value) -> Result<(), TelegramError> {
+        let body =
+            json!({"chat_id": self.secrets.chat, "message_id": message, "reply_markup": markup});
+        match self.request("editMessageReplyMarkup", body, self.send_timeout, true) {
+            Ok(_) => Ok(()),
+            Err(error) if error.code == "MESSAGE_NOT_MODIFIED" => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+    /// Answer one callback query so the client spinner stops. `None`
+    /// text answers silently (unauthorized or already explained).
+    pub fn answer_callback(
+        &self,
+        callback_id: &str,
+        text: Option<&str>,
+    ) -> Result<(), TelegramError> {
+        if callback_id.is_empty() || callback_id.len() > 128 {
+            return Err(TelegramError::new(
+                "PAYLOAD_INVALID",
+                FailureKind::InvalidInput,
+                DeliveryCertainty::NotDispatched,
+            ));
+        }
+        let mut body = json!({"callback_query_id": callback_id});
+        if let Some(text) = text {
+            body["text"] = json!(text.chars().take(200).collect::<String>());
+        }
+        let value = self.request("answerCallbackQuery", body, self.send_timeout, true)?;
+        if value != true {
+            return Err(TelegramError::new(
+                "UNCONFIRMED_MESSAGE",
+                FailureKind::MalformedResponse,
+                DeliveryCertainty::OutcomeUnknown,
+            ));
+        }
+        Ok(())
+    }
+    pub(crate) fn send_before_with_markup(
         &self,
         text: &str,
         message: Option<i64>,
         expires_at: i64,
+        markup: Option<&Value>,
     ) -> Result<SentMessage, TelegramError> {
-        self.send_or_edit(text, message, Some(expires_at))
+        self.send_or_edit(text, message, Some(expires_at), markup)
     }
     fn send_or_edit(
         &self,
         text: &str,
         message: Option<i64>,
         expires_at: Option<i64>,
+        markup: Option<&Value>,
     ) -> Result<SentMessage, TelegramError> {
         if !super::package::bounded(text) {
             return Err(TelegramError::new(
@@ -357,6 +417,9 @@ impl TelegramClient {
         let mut body = json!({"chat_id": self.secrets.chat, "text": text, "link_preview_options": {"is_disabled": true}, "protect_content": false});
         if let Some(message) = message {
             body["message_id"] = json!(message);
+        }
+        if let Some(markup) = markup {
+            body["reply_markup"] = markup.clone();
         }
         let value = match self.request_until(
             if message.is_some() {
@@ -405,7 +468,7 @@ impl TelegramClient {
         } else {
             self.poll_timeout.as_secs().saturating_sub(10).min(50)
         };
-        let mut body = json!({"timeout": seconds, "limit": 20, "allowed_updates": ["message"]});
+        let mut body = json!({"timeout": seconds, "limit": 20, "allowed_updates": ["message", "callback_query"]});
         if let Some(offset) = offset {
             body["offset"] = json!(offset);
         }

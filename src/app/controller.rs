@@ -208,12 +208,17 @@ impl Controller {
             )?;
         }
         if let Some(roles) = self.telegram.as_mut() {
-            progress |= roles.drain(
-                &mut self.store,
-                now,
-                self.settings.generation.unstarted_job_cap,
-                self.settings.generation.undecided_draft_cap,
-            )?;
+            let bot_ctx = crate::telegram::interactive::BotContext {
+                provider_name: self.settings.provider.name.as_str().to_string(),
+                provider_model: self.settings.provider.model.clone(),
+                provider_available: self.provider_available,
+                metadata_ready: self.metadata.ready(now),
+                daily_token_cap: self.settings.provider.daily_token_cap(),
+                daily_attempt_cap: self.settings.generation.daily_attempt_cap,
+                job_cap: self.settings.generation.unstarted_job_cap,
+                draft_cap: self.settings.generation.undecided_draft_cap,
+            };
+            progress |= roles.drain(&mut self.store, now, &bot_ctx)?;
         }
         if self.shutdown.load(Ordering::Relaxed) {
             if !self.stopping {

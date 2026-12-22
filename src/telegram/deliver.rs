@@ -1,6 +1,7 @@
 //! Controller-owned delivery transactions and the single bounded sender role.
 use super::{
     client::{Identity, SentMessage, TelegramClient, TelegramError},
+    interactive::{self, Outbound, PendingInput},
     package::{self, PackageInput},
 };
 use crate::{
@@ -48,6 +49,10 @@ pub struct TelegramState {
     pub idle_cursor: bool,
     pub authorized_user: Option<i64>,
     pub authorized_chat: Option<i64>,
+    /// Pending Edit/Reject prompt (interactive bot). Lives in this
+    /// existing JSON state: restart-safe until its expiry, no migration.
+    #[serde(default)]
+    pub pending_input: Option<PendingInput>,
 }
 pub fn state(c: &Connection) -> Result<TelegramState, StoreError> {
     let raw: String = c.query_row("SELECT telegram_json FROM service_state", [], |r| r.get(0))?;
@@ -177,18 +182,15 @@ fn delivered_duplicate(c: &Connection, delivery: i64) -> Result<Option<i64>, Sto
     c.query_row("SELECT other.draft_id FROM outbox_deliveries target JOIN drafts own ON own.id=target.draft_id JOIN (SELECT draft_id,revision,content_hash FROM short_revisions WHERE valid=1 UNION ALL SELECT draft_id,revision,content_hash FROM article_revisions WHERE valid=1) content ON content.draft_id=target.draft_id AND content.revision=target.revision JOIN (SELECT draft_id,revision,content_hash FROM short_revisions WHERE valid=1 UNION ALL SELECT draft_id,revision,content_hash FROM article_revisions WHERE valid=1) other ON other.content_hash=content.content_hash JOIN drafts previous ON previous.id=other.draft_id AND previous.format=own.format AND previous.lane=own.lane JOIN outbox_deliveries sent ON sent.draft_id=other.draft_id AND sent.revision=other.revision AND sent.state='delivered' AND sent.package_purpose='review' WHERE target.id=?1 AND target.resend_generation=0 AND target.actor_ref IS NULL AND sent.id!=target.id ORDER BY sent.id LIMIT 1",[delivery],|r|r.get(0)).optional().map_err(Into::into)
 }
 
-/// Review-card extra lines for a persona draft: radar line (topic +
-/// source), verdict reason + category/scores/alternates, and advisory
-/// repetition warnings from the revision's validation report. Empty for
-/// legacy drafts. Lines are truncated so the card stays bounded.
-fn persona_card_lines(
-    c: &Connection,
-    draft: i64,
-    revision: u32,
-) -> Result<Vec<String>, StoreError> {
-    let Some(persona) = two_engines::persona_revision(c, draft, revision)? else {
-        return Ok(Vec::new());
-    };
+/// Pure review-card parts for a persona draft: header format/lane,
+/// winning-brief provenance, and extra lines (radar, verdict,
+/// category/scores/alternates). Shared by delivery and the fixture
+/// dry-run example so the sample card is the real card. Advisory
+/// repetition warnings are appended by the caller from storage.
+/// Lines are truncated so the card stays bounded.
+pub fn persona_card_parts(
+    persona: &two_engines::PersonaRevision,
+) -> (String, String, String, Vec<String>) {
     let cap = |text: &str, max: usize| crate::research::sources::truncate_chars(text, max);
     let mut lines = vec![format!(
         "Radar: {} ({})",
@@ -217,6 +219,23 @@ fn persona_card_lines(
     } else if persona.human_edit {
         lines.push("Human edit of a persona draft (commentary-only).".into());
     }
+    (
+        "persona".to_string(),
+        format!(
+            "category-{}-{}",
+            persona.candidate.category.letter(),
+            persona.brief.source_kind.as_str()
+        ),
+        persona_provenance(persona),
+        lines,
+    )
+}
+
+/// Advisory repetition-warning lines from the revision's validation
+/// report, bounded to three.
+fn warning_lines(c: &Connection, draft: i64, revision: u32) -> Result<Vec<String>, StoreError> {
+    let cap = |text: &str, max: usize| crate::research::sources::truncate_chars(text, max);
+    let mut lines = Vec::new();
     let report: Option<String> = c
         .query_row(
             "SELECT report_json FROM validation_reports WHERE draft_id=?1 AND revision=?2 ORDER BY id DESC LIMIT 1",
@@ -236,6 +255,68 @@ fn persona_card_lines(
         }
     }
     Ok(lines)
+}
+
+/// Source block for a persona card: ONLY the winning brief's attributed
+/// sources. The revision's bound snapshot is the cycle anchor (usually a
+/// Binance market snapshot) and must never be rendered as provenance for
+/// a commentary brief; it is the market brief's own evidence only when
+/// the winning brief is the market brief.
+fn persona_provenance(persona: &two_engines::PersonaRevision) -> String {
+    use crate::research::brief::SourceKind;
+    let brief = &persona.brief;
+    let cap = |text: &str, max: usize| crate::research::sources::truncate_chars(text, max);
+    match brief.source_kind {
+        SourceKind::Market => match brief.market_snapshot.as_deref() {
+            Some(snapshot) if matches!(snapshot.data(), EvidenceData::Market(_)) => {
+                crate::sources::facts::source_references(snapshot).join("\n")
+            }
+            _ => format!(
+                "Source: {} (market snapshot unavailable on this card).",
+                cap(&brief.source_name, 80)
+            ),
+        },
+        SourceKind::Opportunity => {
+            let mut lines = Vec::new();
+            if let Some(url) = &brief.official_url {
+                lines.push(format!("Official source: {}", cap(url, 512)));
+            }
+            if let Some(url) = &brief.source_url {
+                lines.push(format!(
+                    "Verification source: {} {}",
+                    cap(&brief.source_name, 80),
+                    cap(url, 512)
+                ));
+            }
+            if lines.is_empty() {
+                lines.push(format!("Source: {}", cap(&brief.source_name, 80)));
+            }
+            lines.join("\n")
+        }
+        SourceKind::Observation => match &brief.attested_by {
+            Some(by) => format!("Source: human observation attested by {}.", cap(by, 80)),
+            None => "Source: human observation.".into(),
+        },
+        SourceKind::News | SourceKind::XPost | SourceKind::Reddit => match &brief.source_url {
+            Some(url) => format!("Source: {} {}", cap(&brief.source_name, 80), cap(url, 512)),
+            None => format!("Source: {}", cap(&brief.source_name, 80)),
+        },
+    }
+}
+
+/// True when the draft's job is a two-engines research cycle, even if
+/// its persona revision no longer resolves (stored plan/copy drift).
+fn is_research_draft(c: &Connection, draft: i64) -> Result<bool, StoreError> {
+    let context: Option<String> = c
+        .query_row(
+            "SELECT j.context_json FROM drafts d JOIN jobs j ON j.id = d.job_id WHERE d.id = ?1",
+            [draft],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(context
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .is_some_and(|value| two_engines::is_research_cycle(&value)))
 }
 
 /// Called in the passing-revision transaction, including when delivery is unconfigured.
@@ -265,20 +346,48 @@ pub(crate) fn enqueue_new_package(
         .identity
         .as_ref()
         .map_or("unconfigured", |i| i.destination.as_str());
-    let extra_lines = if format == "short" {
-        persona_card_lines(tx, draft, revision)?
+    // Persona drafts are stored as short/market rows bound to the cycle
+    // anchor snapshot, so the stored format/lane and the anchor's source
+    // block describe the cycle plumbing, not the winning brief. Render
+    // the card from the resolved candidate + brief instead; legacy
+    // drafts keep their stored lane and their own snapshot provenance.
+    let persona = if format == "short" {
+        two_engines::persona_revision(tx, draft, revision)?
     } else {
-        Vec::new()
+        None
+    };
+    let (card_format, card_lane, provenance, extra_lines) = match &persona {
+        Some(persona) => {
+            let (format, lane, provenance, mut lines) = persona_card_parts(persona);
+            lines.extend(warning_lines(tx, draft, revision)?);
+            (format, lane, provenance, lines)
+        }
+        None if format == "short" && is_research_draft(tx, draft)? => (
+            // Research-cycle draft whose persona revision no longer
+            // resolves: never fall back to the anchor snapshot's source
+            // block, which would misattribute the draft.
+            "persona".to_string(),
+            "unresolved".to_string(),
+            "Source: persona brief unresolved on this card; do not approve until the radar is restored."
+                .to_string(),
+            Vec::new(),
+        ),
+        None => (
+            format.clone(),
+            lane.clone(),
+            crate::sources::facts::source_references(&evidence).join("\n"),
+            Vec::new(),
+        ),
     };
     let parts = package::build(&PackageInput {
         namespace: &ns,
         draft,
         revision,
-        format: &format,
-        lane: &lane,
+        format: &card_format,
+        lane: &card_lane,
         copy: &copy,
         hash: &hash,
-        provenance: &crate::sources::facts::source_references(&evidence).join("\n"),
+        provenance: &provenance,
         current_until: expires,
         extra_lines: &extra_lines,
     })
@@ -342,6 +451,11 @@ pub struct SendTask {
     pub payload: String,
     pub edit: Option<i64>,
     pub expires_at: i64,
+    /// Inline keyboard derived at reserve time for the review controls
+    /// part; `None` for every other part. Derived, never stored: the
+    /// outbox payload stays the durable record, and the keyboard is a
+    /// pure function of namespace/draft/revision/candidate position.
+    pub markup: Option<serde_json::Value>,
 }
 impl std::fmt::Debug for SendTask {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -357,39 +471,102 @@ pub struct SendEvent {
     pub result: Result<SentMessage, TelegramError>,
     pub panicked: bool,
 }
+/// One unit of sender work: a durable outbox part, or interactive UI
+/// feedback (reply / card edit / callback answer). Both share the one
+/// sender worker and its one-request-at-a-time chat budget.
+pub enum SenderTask {
+    Part(SendTask),
+    Interactive(Outbound),
+}
+pub enum SenderEvent {
+    Part(SendEvent),
+    Interactive {
+        task: Outbound,
+        result: Result<(), TelegramError>,
+        panicked: bool,
+    },
+}
 pub struct Sender {
-    dispatch: Option<SyncSender<SendTask>>,
-    pub events: Receiver<SendEvent>,
+    dispatch: Option<SyncSender<SenderTask>>,
+    pub events: Receiver<SenderEvent>,
     handle: Option<JoinHandle<()>>,
 }
 impl Sender {
     pub fn start(client: TelegramClient) -> Result<Self, StoreError> {
-        let (dispatch, tasks) = dispatch_channel::<SendTask>();
+        let (dispatch, tasks) = dispatch_channel::<SenderTask>();
         let (results, events) = event_channel();
         let handle = std::thread::Builder::new()
             .name("telegram-sender".into())
             .spawn(move || {
                 while let Ok(task) = tasks.recv() {
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        client.send_before(&task.payload, task.edit, task.expires_at)
-                    }));
-                    let panicked = result.is_err();
-                    let result = result.unwrap_or_else(|_| {
-                        Err(TelegramError::new(
-                            "WORKER_PANIC",
-                            crate::retry::FailureKind::Transport,
-                            crate::providers::DeliveryCertainty::OutcomeUnknown,
-                        ))
-                    });
-                    if results
-                        .send(SendEvent {
-                            task,
-                            result,
-                            panicked,
-                        })
-                        .is_err()
-                        || panicked
-                    {
+                    let (event, panicked) = match task {
+                        SenderTask::Part(task) => {
+                            let result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    client.send_before_with_markup(
+                                        &task.payload,
+                                        task.edit,
+                                        task.expires_at,
+                                        task.markup.as_ref(),
+                                    )
+                                }));
+                            let panicked = result.is_err();
+                            let result = result.unwrap_or_else(|_| {
+                                Err(TelegramError::new(
+                                    "WORKER_PANIC",
+                                    crate::retry::FailureKind::Transport,
+                                    crate::providers::DeliveryCertainty::OutcomeUnknown,
+                                ))
+                            });
+                            (
+                                SenderEvent::Part(SendEvent {
+                                    task,
+                                    result,
+                                    panicked,
+                                }),
+                                panicked,
+                            )
+                        }
+                        SenderTask::Interactive(task) => {
+                            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                || match &task {
+                                    Outbound::Reply { text, markup } => {
+                                        client.send_with_markup(text, markup.as_ref()).map(|_| ())
+                                    }
+                                    Outbound::EditText {
+                                        message_id,
+                                        text,
+                                        markup,
+                                    } => client
+                                        .edit_with_markup(text, *message_id, markup.as_ref())
+                                        .map(|_| ()),
+                                    Outbound::EditMarkup { message_id, markup } => {
+                                        client.edit_reply_markup(*message_id, markup)
+                                    }
+                                    Outbound::Answer { callback_id, text } => {
+                                        client.answer_callback(callback_id, text.as_deref())
+                                    }
+                                },
+                            ));
+                            let panicked = result.is_err();
+                            let result = result.unwrap_or_else(|_| {
+                                Err(TelegramError::new(
+                                    "WORKER_PANIC",
+                                    crate::retry::FailureKind::Transport,
+                                    crate::providers::DeliveryCertainty::OutcomeUnknown,
+                                ))
+                            });
+                            (
+                                SenderEvent::Interactive {
+                                    task,
+                                    result,
+                                    panicked,
+                                },
+                                panicked,
+                            )
+                        }
+                    };
+                    if results.send(event).is_err() || panicked {
                         break;
                     }
                 }
@@ -407,10 +584,26 @@ impl Sender {
         self.dispatch
             .as_ref()
             .unwrap()
-            .try_send(task)
+            .try_send(SenderTask::Part(task))
             .map_err(|_| StoreError::Blocked)
     }
-    pub fn try_event(&self) -> Result<Option<SendEvent>, StoreError> {
+    pub fn dispatch_outbound(&self, task: Outbound) -> Result<(), StoreError> {
+        let bounded = match &task {
+            Outbound::Reply { text, .. } | Outbound::EditText { text, .. } => {
+                package::bounded(text)
+            }
+            Outbound::EditMarkup { .. } | Outbound::Answer { .. } => true,
+        };
+        if !bounded {
+            return Err(StoreError::Input);
+        }
+        self.dispatch
+            .as_ref()
+            .unwrap()
+            .try_send(SenderTask::Interactive(task))
+            .map_err(|_| StoreError::Blocked)
+    }
+    pub fn try_event(&self) -> Result<Option<SenderEvent>, StoreError> {
         match self.events.try_recv() {
             Ok(event) => Ok(Some(event)),
             Err(TryRecvError::Empty) => Ok(None),
@@ -535,6 +728,36 @@ impl Store {
         let Some((attempt, expires_at)) = reserved else {
             return Ok(None);
         };
+        // The final controls message carries the inline keyboard. It is
+        // derived here, at reserve time, from stored identity only —
+        // namespace, draft, revision, and the current candidate's
+        // carousel position — so no markup is ever persisted and a
+        // re-reserved part renders the same buttons.
+        let markup = if purpose == "review" {
+            let part_purpose: String = self.read().query_row(
+                "SELECT purpose FROM outbox_parts WHERE id=?1",
+                [part],
+                |r| r.get(0),
+            )?;
+            if part_purpose == "controls" {
+                let namespace: String = self.read().query_row(
+                    "SELECT review_namespace FROM service_state",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let views = interactive::candidate_views(self.read(), draft, revision)?;
+                let viewing = views
+                    .as_ref()
+                    .map(|views| &views[interactive::current_index(views)]);
+                Some(interactive::review_keyboard(
+                    &namespace, draft, revision, viewing,
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         Ok(Some(SendTask {
             part,
             delivery,
@@ -543,6 +766,7 @@ impl Store {
             payload,
             edit,
             expires_at,
+            markup,
         }))
     }
     pub fn finish_send(&mut self, result_event: &SendEvent, now: i64) -> Result<(), StoreError> {
@@ -614,6 +838,25 @@ mod medium_tests {
         sync::{atomic::AtomicUsize, Arc},
         time::Duration,
     };
+
+    #[test]
+    fn legacy_card_keeps_stored_lane_and_snapshot_provenance() {
+        // Regression guard for the persona card fix: a legacy (non
+        // research-cycle) draft must keep its stored lane header and
+        // its own snapshot's source block.
+        let (_root, store, _clock) = crate::telegram::review::medium_tests::ready_store();
+        let payload: String = store
+            .read()
+            .query_row(
+                "SELECT payload FROM outbox_parts WHERE purpose='review_card'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(payload.contains("short/opportunity"), "{payload}");
+        assert!(payload.contains("Sumber resmi:"), "{payload}");
+        assert!(!payload.contains("persona/category-"), "{payload}");
+    }
 
     #[test]
     fn d18_pending_identical_copies_are_deduplicated_before_dispatch() {
@@ -791,6 +1034,9 @@ mod medium_tests {
         let sender = Sender::start(client).unwrap();
         sender.dispatch(task).unwrap();
         let event = sender.events.recv_timeout(Duration::from_secs(3)).unwrap();
+        let SenderEvent::Part(event) = event else {
+            panic!("expected a part event");
+        };
         let error = event.result.as_ref().unwrap_err();
         assert_eq!(error.code, "DELIVERY_EXPIRED");
         assert_eq!(

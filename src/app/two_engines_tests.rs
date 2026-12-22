@@ -491,6 +491,12 @@ fn full_cycle_briefs_draft_package_approve_shared_url() {
         .unwrap();
     assert!(payload.contains("Radar:"), "{payload}");
     assert!(payload.contains("Verdict: The frame lands"), "{payload}");
+    // Winning candidate c1 sits on the market brief, so the card header
+    // names the persona category/source kind and the Binance source
+    // block is correct here (and only here).
+    assert!(payload.contains("persona/category-C-market"), "{payload}");
+    assert!(payload.contains("Sumber: Binance"), "{payload}");
+    assert!(!payload.contains("short/market"), "{payload}");
     assert!(
         payload.contains("Warning:"),
         "memory warning line: {payload}"
@@ -694,6 +700,30 @@ fn promote_alternate_success_and_failure_leaves_current() {
         )
         .unwrap();
     assert_eq!(packages, 1);
+    // Regression (live Draft 2, 2026-12-22): the promoted c2 sits on a
+    // commentary brief, so its card must show only that brief's source
+    // and a persona category header, never the cycle anchor snapshot's
+    // Binance block or the stored short/market lane.
+    let card = |store: &Store, revision: u32| -> String {
+        store
+            .connection
+            .query_row(
+                "SELECT p.payload FROM outbox_parts p JOIN outbox_deliveries d ON d.id=p.delivery_id \
+                 WHERE d.draft_id=?1 AND d.revision=?2 AND p.purpose='review_card'",
+                rusqlite::params![draft, revision],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let promoted_card = card(&store, 2);
+    assert!(
+        promoted_card.contains("persona/category-B-"),
+        "{promoted_card}"
+    );
+    assert!(promoted_card.contains("Source: "), "{promoted_card}");
+    assert!(!promoted_card.contains("Binance"), "{promoted_card}");
+    assert!(!promoted_card.contains("Sumber:"), "{promoted_card}");
+    assert!(!promoted_card.contains("short/market"), "{promoted_card}");
     // Promote c5 (context 3, below the gate): rejected, current intact.
     review(
         &mut store,
@@ -725,6 +755,37 @@ fn promote_alternate_success_and_failure_leaves_current() {
     let result: Value = serde_json::from_str(&result).unwrap();
     assert_eq!(result["status"], "rejected");
     assert_eq!(result["reason"], "VALIDATION_FAILED");
+    // Human edit of the promoted commentary draft: same card rules.
+    review(
+        &mut store,
+        &state,
+        draft,
+        2,
+        Action::Edit {
+            text: "A disciple asked for certainty, so I handed him a chair and left.".into(),
+        },
+        "edit-c2",
+    );
+    let current: u32 = store
+        .connection
+        .query_row(
+            "SELECT current_revision FROM drafts WHERE id=?1",
+            [draft],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        current, 4,
+        "human edit becomes revision 4 (failed promote took 3)"
+    );
+    let edit_card = card(&store, 4);
+    assert!(edit_card.contains("persona/category-B-"), "{edit_card}");
+    assert!(
+        edit_card.contains("Human edit of a persona draft"),
+        "{edit_card}"
+    );
+    assert!(!edit_card.contains("Binance"), "{edit_card}");
+    assert!(!edit_card.contains("short/market"), "{edit_card}");
 }
 
 #[test]

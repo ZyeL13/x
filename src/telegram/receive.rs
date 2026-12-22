@@ -154,8 +154,11 @@ impl Store {
             for update in &batch.updates{
                 let id=update["update_id"].as_i64().filter(|id|*id>=0&&*id<i64::MAX).ok_or(StoreError::Input)?;
                 let ignored=configured && !authorized_update(update,policy.authorized_user,policy.authorized_chat);
-                let raw=if ignored { serde_json::to_vec(&json!({"update_id":id,"ignored":true}))? } else { serde_json::to_vec(update)? };
-                tx.execute("INSERT OR IGNORE INTO telegram_inbox(bot_id,update_id,raw,received_at,handled_at,outcome) VALUES(?1,?2,?3,?4,?5,?6)",params![bot,id,raw,now,if ignored { Some(now) } else { None },if ignored { Some("ignored") } else { None }])?;
+                let raw=if ignored { serde_json::to_vec(&json!({"update_id":id,"ignored":true,"callback_id":callback_id(update)}))? } else { serde_json::to_vec(update)? };
+                // An ignored callback stays unhandled until processing
+                // answers it silently; ignored messages are done here.
+                let answer_pending=ignored && callback_id(update).is_some();
+                tx.execute("INSERT OR IGNORE INTO telegram_inbox(bot_id,update_id,raw,received_at,handled_at,outcome) VALUES(?1,?2,?3,?4,?5,?6)",params![bot,id,raw,now,if ignored && !answer_pending { Some(now) } else { None },if ignored && !answer_pending { Some("ignored") } else { None }])?;
                 if tx.changes()==0{counter(tx,"x_alpha_telegram_inbox_duplicates_total","",1)?;}
                 else if ignored {counter(tx,"x_alpha_telegram_ignored_total","",1)?;}
                 highest=Some(highest.map_or(id,|old:i64|old.max(id)));
@@ -223,13 +226,35 @@ pub(crate) fn authorized_update(
     user: Option<i64>,
     chat: Option<i64>,
 ) -> bool {
+    if user.is_none() || chat.is_none() {
+        return false;
+    }
+    // A callback query carries the tapper in `from` and the card in
+    // `message`; both must be the authorized private user/chat.
+    let callback = &update["callback_query"];
+    if callback.is_object() {
+        let message = &callback["message"];
+        return callback["from"]["id"].as_i64() == user
+            && callback["from"]["is_bot"] != true
+            && message["chat"]["id"].as_i64() == chat
+            && message["chat"]["type"] == "private";
+    }
     let message = &update["message"];
-    user.is_some()
-        && chat.is_some()
-        && message["from"]["id"].as_i64() == user
+    message["from"]["id"].as_i64() == user
         && message["chat"]["id"].as_i64() == chat
         && message["chat"]["type"] == "private"
         && message["from"]["is_bot"] != true
+}
+
+/// The callback-query id of an update, bounded. Retained even for
+/// unauthorized taps so the callback can still be answered silently
+/// (spinner stops, nothing is leaked); the rest of an unauthorized
+/// update is tombstoned as before.
+pub(crate) fn callback_id(update: &serde_json::Value) -> Option<String> {
+    update["callback_query"]["id"]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.len() <= 128)
+        .map(str::to_string)
 }
 
 pub(crate) fn trim_ignored(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {

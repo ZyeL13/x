@@ -140,7 +140,7 @@ pub fn build(input: &PackageInput<'_>) -> Result<Vec<Part>, &'static str> {
     parts.push(Part {
         purpose: "controls",
         payload: format!(
-            "{}Human review checklist:\n{}\nCopy SHA-256: {}\nCharacters: {}\nReply approve (Siap disalin), reject <reason> (Tolak), edit followed by replacement text (Revisi), or regenerate. Approve asserts every checklist item. Ready records review only; manually copy the text yourself.",
+            "{}Human review checklist:\n{}\nCopy SHA-256: {}\nCharacters: {}\nUse the buttons below (Approve/Reject/Edit/Regenerate, plus candidate navigation when alternates exist), or reply approve (Siap disalin), reject <reason> (Tolak), edit followed by replacement text (Revisi), or regenerate. Approve asserts every checklist item. Ready records review only; manually copy the text yourself.",
             header(input.namespace, input.draft, input.revision, total, total), checklist, input.hash, input.copy.chars().count()
         ),
         body: None,

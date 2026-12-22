@@ -1,22 +1,45 @@
 //! Controller-owned coordination. This module dispatches work and performs no HTTP.
 use super::{
     client::TelegramClient,
-    deliver::{self, SendEvent, Sender},
+    deliver::{self, Sender, SenderEvent},
+    interactive::{self, BotContext, Outbound},
     receive::{ReceiveResult, ReceiveTask, Receiver},
 };
 use crate::storage::sqlite::{Store, StoreError};
 use serde_json::json;
+use std::collections::{HashSet, VecDeque};
+
+/// One queued interactive feedback call with its retry budget. Feedback
+/// is in-memory by design (see `interactive::Outbound`): state commits
+/// first, feedback retries a few times, then drops — never replaying a
+/// review transition to recover a toast.
+struct QueuedOutbound {
+    task: Outbound,
+    attempts: u32,
+    not_before: i64,
+}
+
+enum Flight {
+    Part(i64),
+    Interactive(QueuedOutbound),
+}
 
 pub struct TelegramRoles {
     sender: Option<Sender>,
     receiver: Option<Receiver>,
-    send_flight: Option<i64>,
+    flight: Option<Flight>,
     receive_flight: bool,
     verified: bool,
     polled_once: bool,
     destination: String,
     chat: i64,
     authorized: i64,
+    outbound: VecDeque<QueuedOutbound>,
+    /// Controls messages already stripped of buttons by the stale sweep
+    /// in this process; edits are idempotent across restarts.
+    cleaned_controls: HashSet<i64>,
+    /// Shared one-per-second chat budget for interactive feedback.
+    interactive_due: i64,
 }
 impl TelegramRoles {
     pub fn start(
@@ -50,21 +73,23 @@ impl TelegramRoles {
         Ok(Self {
             sender: Some(sender),
             receiver: Some(receiver),
-            send_flight: None,
+            flight: None,
             receive_flight: false,
             verified: false,
             polled_once: false,
             destination,
             chat,
             authorized,
+            outbound: VecDeque::new(),
+            cleaned_controls: HashSet::new(),
+            interactive_due: 0,
         })
     }
     pub fn drain(
         &mut self,
         store: &mut Store,
         now: i64,
-        job_cap: u32,
-        draft_cap: u32,
+        ctx: &BotContext,
     ) -> Result<bool, StoreError> {
         let mut progress = false;
         while let Some(event) = self.sender.as_ref().unwrap().try_event()? {
@@ -75,23 +100,79 @@ impl TelegramRoles {
             self.received(store, event, now)?;
             progress = true;
         }
-        progress |= store.process_telegram(
-            Some(self.authorized),
-            Some(self.chat),
-            now,
-            job_cap,
-            draft_cap,
-        )? > 0;
+        let outcome =
+            store.process_telegram_ctx(Some(self.authorized), Some(self.chat), now, ctx)?;
+        progress |= outcome.handled > 0;
+        // Callback answers jump the queue: the spinner is waiting.
+        for task in outcome.outbound {
+            let queued = QueuedOutbound {
+                task,
+                attempts: 0,
+                not_before: now,
+            };
+            if queued.task.is_answer() {
+                self.outbound.push_front(queued);
+            } else {
+                self.outbound.push_back(queued);
+            }
+        }
+        // Proactively strip buttons from cards whose draft left
+        // awaiting_review through any path (CLI review, expiry, edit).
+        // Bounded per drain; stale taps fail closed in the meantime.
+        if self.verified {
+            let mut queued = 0;
+            for (_draft, _revision, message_id) in interactive::stale_controls(store.read(), 50)? {
+                if queued >= 5 {
+                    break;
+                }
+                if self.cleaned_controls.insert(message_id) {
+                    self.outbound.push_back(QueuedOutbound {
+                        task: Outbound::EditMarkup {
+                            message_id,
+                            markup: interactive::empty_keyboard(),
+                        },
+                        attempts: 0,
+                        not_before: now,
+                    });
+                    queued += 1;
+                }
+            }
+        }
         Ok(progress)
     }
-    fn sent(&mut self, store: &mut Store, event: SendEvent, now: i64) -> Result<(), StoreError> {
-        if self.send_flight != Some(event.task.attempt) {
-            return Err(StoreError::Conflict);
-        }
-        store.finish_send(&event, now)?;
-        self.send_flight = None;
-        if event.panicked {
-            return Err(StoreError::Blocked);
+    fn sent(&mut self, store: &mut Store, event: SenderEvent, now: i64) -> Result<(), StoreError> {
+        match event {
+            SenderEvent::Part(event) => {
+                if !matches!(self.flight, Some(Flight::Part(attempt)) if attempt == event.task.attempt)
+                {
+                    return Err(StoreError::Conflict);
+                }
+                store.finish_send(&event, now)?;
+                self.flight = None;
+                if event.panicked {
+                    return Err(StoreError::Blocked);
+                }
+            }
+            SenderEvent::Interactive {
+                result, panicked, ..
+            } => {
+                let Some(Flight::Interactive(mut queued)) = self.flight.take() else {
+                    return Err(StoreError::Conflict);
+                };
+                if panicked {
+                    return Err(StoreError::Blocked);
+                }
+                if result.is_err() {
+                    queued.attempts += 1;
+                    // Answers expire quickly on Telegram's side; one
+                    // retry. Other feedback gets three attempts total.
+                    let limit = if queued.task.is_answer() { 2 } else { 3 };
+                    if queued.attempts < limit {
+                        queued.not_before = now + if queued.attempts == 1 { 1000 } else { 5000 };
+                        self.outbound.push_back(queued);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -126,7 +207,7 @@ impl TelegramRoles {
     #[cfg(test)]
     pub(crate) fn wait_for_test(&mut self, store: &mut Store, now: i64) -> Result<(), StoreError> {
         // Wait for bounded I/O, never for a retry/backoff deadline.
-        if self.send_flight.is_some() {
+        if self.flight.is_some() {
             let event = self
                 .sender
                 .as_ref()
@@ -179,17 +260,39 @@ impl TelegramRoles {
                 progress = true;
             }
         }
-        if self.verified && self.send_flight.is_none() {
-            if let Some(task) = store.reserve_send(&self.destination, now)? {
-                self.send_flight = Some(task.attempt);
-                self.sender.as_ref().unwrap().dispatch(task)?;
-                progress = true;
+        if self.verified && self.flight.is_none() {
+            // Interactive feedback first (callback answers are waiting on
+            // a spinner), then the durable outbox. Both share the
+            // one-per-second chat budget.
+            let due_index = self
+                .outbound
+                .iter()
+                .position(|queued| queued.not_before <= now);
+            if now >= self.interactive_due {
+                if let Some(index) = due_index {
+                    let queued = self.outbound.remove(index).unwrap();
+                    self.sender
+                        .as_ref()
+                        .unwrap()
+                        .dispatch_outbound(queued.task.clone())?;
+                    self.flight = Some(Flight::Interactive(queued));
+                    self.interactive_due = now + 1000;
+                    progress = true;
+                }
+            }
+            if self.flight.is_none() {
+                if let Some(task) = store.reserve_send(&self.destination, now)? {
+                    let attempt = task.attempt;
+                    self.sender.as_ref().unwrap().dispatch(task)?;
+                    self.flight = Some(Flight::Part(attempt));
+                    progress = true;
+                }
             }
         }
         Ok(progress)
     }
     pub fn in_flight(&self) -> bool {
-        self.send_flight.is_some() || self.receive_flight
+        self.flight.is_some() || self.receive_flight || !self.outbound.is_empty()
     }
     pub fn join(mut self) -> Result<(), StoreError> {
         let receive = self.receiver.take().unwrap().join();

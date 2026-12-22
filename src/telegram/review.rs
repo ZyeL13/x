@@ -697,6 +697,10 @@ pub(crate) fn resend(
 }
 
 impl Store {
+    /// Legacy entry point (tests, CLI-shaped callers): process inbox
+    /// rows with a default bot context and drop interactive feedback.
+    /// The controller uses `process_telegram_ctx` so callback answers,
+    /// replies, and card edits reach the sender worker.
     pub fn process_telegram(
         &mut self,
         authorized: Option<i64>,
@@ -705,72 +709,27 @@ impl Store {
         job_cap: u32,
         draft_cap: u32,
     ) -> Result<usize, StoreError> {
-        let rows:Vec<(i64,i64,Vec<u8>)>=self.read().prepare("SELECT id,bot_id,raw FROM telegram_inbox WHERE handled_at IS NULL ORDER BY id LIMIT 100")?.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?.collect::<Result<_,_>>()?;
-        for (inbox, bot, raw) in &rows {
-            let update: Value = serde_json::from_slice(raw)?;
-            let allowed = super::receive::authorized_update(&update, authorized, chat);
-            self.write(now,"telegram_inbox_handled",Some(*inbox),json!({"ignored_ingress":!allowed}),|tx|{
-                let message=&update["message"];
-                let user=message["from"]["id"].as_i64();
-                let mut draft=None;let mut revision=None;
-                let result=if !allowed{json!({"status":"ignored","reason":"UNAUTHORIZED_OR_IRRELEVANT"})}else{
-                    let text=message["text"].as_str().unwrap_or("");
-                    let reply=&message["reply_to_message"];
-                    let payload=reply["text"].as_str().unwrap_or("");
-                    let anchor:Option<(i64,u32)>=if reply["from"]["id"].as_i64()==Some(*bot)&&reply["from"]["is_bot"]==true{
-                        tx.query_row("SELECT d.draft_id,d.revision FROM outbox_parts p JOIN outbox_deliveries d ON d.id=p.delivery_id WHERE p.payload_hash=?1 AND p.payload=?2 AND (p.telegram_message_id=?3 OR p.state='uncertain') ORDER BY p.id DESC LIMIT 1",params![content_hash(payload.as_bytes()),payload,reply["message_id"].as_i64()],|r|Ok((r.get(0)?,r.get(1)?))).optional()?
-                    }else{None};
-                    if let Some((id,rev))=anchor{
-                        draft=Some(id);revision=Some(rev);
-                        let ns=payload.split_whitespace().nth(1).unwrap_or("");
-                        let reconciliation=text.split_whitespace().next().map(|verb|verb.trim_start_matches('/'));
-                        if matches!(reconciliation,Some("found"|"resend")){
-                            let requested=text.split_whitespace().nth(1).and_then(|value|value.parse::<i64>().ok());
-                            if let Some(part)=requested{
-                                let exact:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM outbox_parts p JOIN outbox_deliveries d ON d.id=p.delivery_id WHERE p.id=?1 AND d.draft_id=?2 AND d.revision=?3 AND p.payload_hash=?4)",params![part,id,rev,content_hash(payload.as_bytes())],|r|r.get(0))?;
-                                let current_ns:String=tx.query_row("SELECT review_namespace FROM service_state",[],|r|r.get(0))?;
-                                if exact&&ns==current_ns{
-                                    if reconciliation==Some("found"){found(tx,part,reply["message_id"].as_i64(),now)?}
-                                    else{match resend(tx,part,"telegram",now){Ok(result)=>result,Err(StoreError::Blocked|StoreError::Input)=>json!({"status":"rejected","reason":"RESEND_BLOCKED"}),Err(error)=>return Err(error)}}
-                                }else{json!({"status":"rejected","reason":"PART_REPLY_MISMATCH"})}
-                            }else{json!({"status":"rejected","reason":"INVALID_PART_ID"})}
-                        }else{match parse_action(text,id,rev){
-                            Ok(action)=>{
-                                let actor=format!("telegram:{}",user.unwrap());
-                                let request_id=format!("update:{}:{}",bot,update["update_id"]);
-                                tx.execute_batch("SAVEPOINT human_review_action")?;
-                                match apply(tx,&ReviewRequest{namespace:ns,draft:id,revision:rev,action:&action,request_id:&request_id,actor:&actor,job_cap,draft_cap,now}){
-                                    Ok(result)=>{tx.execute_batch("RELEASE human_review_action")?;result},
-                                    Err(StoreError::Input|StoreError::Blocked|StoreError::QueueFull|StoreError::Conflict)=>{tx.execute_batch("ROLLBACK TO human_review_action; RELEASE human_review_action")?;json!({"status":"rejected","reason":"REVIEW_PREREQUISITE_BLOCKED"})},
-                                    Err(error)=>return Err(error),
-                                }
-                            }
-                            Err(reason)=>json!({"status":"rejected","reason":reason}),
-                        }}
-                    }else{json!({"status":"rejected","reason":"UNKNOWN_NAMESPACE_OR_REVISION_REPLY"})}
-                };
-                tx.execute("UPDATE telegram_inbox SET handled_at=?1,parsing_result=?2,actor_id=?3,draft_id=?4,revision=?5,outcome=?6 WHERE id=?7",params![now,result.to_string(),user,draft,revision,result["status"].as_str(),inbox])?;
-                if allowed {
-                    event(tx,now,"telegram_review_outcome",draft,&json!({"draft":draft,"revision":revision,"actor":user.map(|id|format!("telegram:{id}")),"outcome":result["status"],"reason":result["reason"]}))?;
-                } else {
-                    tx.execute("UPDATE telegram_inbox SET raw=?1,actor_id=NULL WHERE id=?2",params![serde_json::to_vec(&json!({"update_id":update["update_id"],"ignored":true}))?,inbox])?;
-                    super::receive::trim_ignored(tx)?;
-                    counter(tx,"x_alpha_telegram_ignored_total","",1)?;
-                }
-                if let (Some(draft),Some(revision))=(draft,revision){
-                    let current:u32=tx.query_row("SELECT current_revision FROM drafts WHERE id=?1",[draft],|r|r.get(0))?;
-                    let response=if result["reason"]=="VALIDATION_FAILED"{format!("Edit rejected. Rule report: {}",result["report"])}else{format!("Review response: {}",result)};
-                    let response=if super::package::bounded(&response){response}else{"Edit rejected. The full rule report is saved locally; use show and audit export.".into()};
-                    let _=revision;
-                    status(tx,draft,current,&response,now)?;
-                }
-                Ok(())
-            })?;
-        }
-        Ok(rows.len())
+        let ctx = super::interactive::BotContext {
+            job_cap,
+            draft_cap,
+            ..Default::default()
+        };
+        Ok(self
+            .process_telegram_ctx(authorized, chat, now, &ctx)?
+            .handled)
+    }
+
+    pub fn process_telegram_ctx(
+        &mut self,
+        authorized: Option<i64>,
+        chat: Option<i64>,
+        now: i64,
+        ctx: &super::interactive::BotContext,
+    ) -> Result<super::interactive::ProcessOutcome, StoreError> {
+        super::interactive::process_inbox(self, authorized, chat, now, ctx)
     }
 }
-fn found(
+pub(crate) fn found(
     tx: &Transaction<'_>,
     part: i64,
     message: Option<i64>,
@@ -801,7 +760,7 @@ fn found(
     )?;
     Ok(json!({"status":"applied","part":part,"message_id":message}))
 }
-fn parse_action(text: &str, draft: i64, revision: u32) -> Result<Action, &'static str> {
+pub(crate) fn parse_action(text: &str, draft: i64, revision: u32) -> Result<Action, &'static str> {
     let (verb, rest) = text
         .trim()
         .split_once(char::is_whitespace)
