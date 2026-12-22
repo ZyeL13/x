@@ -317,7 +317,9 @@ impl AuditQuery {
                  OR (a.event_type IN('job_admitted','job_transition','evidence_bound','operation_started',
                      'request_persisted','candidate_saved','validation_started','validation_failed',
                      'validation_passed','revision_current','draft_deduplicated','repair_started',
-                     'retry_decision','source_result','source_failed','operation_unknown','source_retry_reconciled')
+                     'retry_decision','source_result','source_failed','operation_unknown','source_retry_reconciled',
+                     'research.cycle_completed','research.brief_emitted',
+                     'persona.evaluated','persona.verdict_corrected')
                      AND a.entity_id IN(SELECT id FROM target_job))
                  OR (a.event_type IN('draft_expired','legacy_package_prepared','replacement_review_conflict',
                      'human_review','human_new_destination','outbox_enqueued','telegram_review_outcome') AND a.entity_id=?1)
@@ -331,7 +333,7 @@ impl AuditQuery {
                AND (?2 IS NULL OR a.event_type=?2)
                AND (?3 IS NULL OR a.at_utc>=?3)
                AND (?4 IS NULL OR a.at_utc<?4)
-             ORDER BY a.at_utc,a.id",
+             ORDER BY a.at_utc,a.id LIMIT 10000",
         )?;
         let mut rows = statement.query(params![
             self.draft_id,
@@ -354,7 +356,9 @@ pub struct DraftFate {
     /// None means this draft is absent, rather than an inferred terminal fate.
     pub lifecycle: Option<String>,
     pub current_revision: Option<u32>,
-    /// Complete history without event-type/time filters, ordered by UTC then ID.
+    /// History without event-type/time filters, ordered by UTC then
+    /// ID, bounded at the oldest 10,000 matching events (a memory
+    /// guard; a single draft's fate is far below that bound).
     pub events: Vec<AuditEvent>,
 }
 impl DraftFate {
@@ -483,13 +487,9 @@ impl HealthSnapshot {
             )?;
             let raw: String =
                 tx.query_row("SELECT breakers_json FROM service_state", [], |r| r.get(0))?;
-            let value: Value = serde_json::from_str(&raw)?;
-            // Match Store::services(), including the initial schema-only payload.
-            let services: Services = if value.get("market").is_none() {
-                Services::default()
-            } else {
-                serde_json::from_value(value)?
-            };
+            // Match Store::services(): corrupt persisted state reads
+            // as blocked/quota-unknown, never as healthy or an error.
+            let services: Services = Services::parse_persisted(&raw);
             let mut breakers = Vec::with_capacity(2);
             let mut blockers = Vec::new();
             for (name, operations, service) in [

@@ -268,6 +268,25 @@ pub fn parse_file(bytes: &[u8], now: DateTime<Utc>) -> Result<ValidatedCatalog, 
         {
             return Err(InputError::new(path("id"), "Use a unique lowercase ASCII slug, 1-64 characters, without leading/trailing hyphens."));
         }
+        // EXAMPLE-entry guard: example catalog entries must never be
+        // imported as real human-verified opportunities.
+        if crate::research::sources::is_example_marker(
+            Some(&entry.verified_by),
+            &[
+                &entry.project,
+                entry.display_name_ascii.as_deref().unwrap_or(""),
+                &entry.what_is_free,
+            ],
+        ) || entry
+            .verified_notes
+            .iter()
+            .any(|note| crate::research::sources::is_example_marker(None, &[note]))
+        {
+            return Err(InputError::new(
+                path("verified_by"),
+                "This is an EXAMPLE entry; replace it with a real human-verified opportunity.",
+            ));
+        }
         if entry.project.trim().is_empty()
             || entry.project.chars().count() > 80
             || entry.project.chars().any(char::is_control)

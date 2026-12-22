@@ -133,9 +133,9 @@ impl QuotaStatus {
     }
     /// Readiness requires a daily bound in at least one shape: provider
     /// daily requests, provider daily cost, or a local daily token budget.
-    /// Every advertised shape must carry its used counter; the token budget
-    /// additionally requires headroom, because it is the only guard against
-    /// billing when the provider cannot prove free status.
+    /// Every advertised shape must carry its used counter and headroom
+    /// below its cap: at or over any advertised cap (including a zero cap)
+    /// is not ready, uniformly across shapes.
     pub fn generation_ready(&self) -> bool {
         self.fresh
             && self.support == Support::Supported
@@ -150,14 +150,14 @@ impl QuotaStatus {
             && (self.daily_requests.is_some()
                 || self.daily_cost_usd.is_some()
                 || self.daily_token_budget.is_some())
-            && self
-                .daily_requests
-                .is_none_or(|_| self.requests_used_today.is_some())
+            && self.daily_requests.is_none_or(|limit| {
+                limit > 0 && self.requests_used_today.is_some_and(|used| used < limit)
+            })
             && self.daily_cost_usd.is_none_or(|limit| {
                 limit > Decimal::ZERO
                     && self
                         .cost_used_today_usd
-                        .is_some_and(|used| used >= Decimal::ZERO)
+                        .is_some_and(|used| used >= Decimal::ZERO && used < limit)
             })
             && self.daily_token_budget.is_none_or(|budget| {
                 budget > 0 && self.tokens_used_today.is_some_and(|used| used < budget)

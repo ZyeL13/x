@@ -60,9 +60,19 @@ pub fn apply(connection: &mut Connection, now: i64) -> Result<(), StoreError> {
             } else {
                 (random_hex(16)?, random_hex(8)?)
             };
-            transaction.execute("INSERT INTO service_state(id,schema_version,installation_id,review_namespace,last_healthy_tick) VALUES(1,?1,?2,?3,?4)", params![VERSION,identity.0,identity.1,now])?;
+            // Stamp the version actually reached by this migration, not the
+            // final VERSION: a database stopped (or backed up) mid-upgrade
+            // must not claim a schema it does not have yet.
+            transaction.execute("INSERT INTO service_state(id,schema_version,installation_id,review_namespace,last_healthy_tick) VALUES(1,?1,?2,?3,?4)", params![version,identity.0,identity.1,now])?;
             transaction.execute_batch("DROP TABLE IF EXISTS scaffold_metadata;")?;
         }
+        // Every migration stamps its own version in its own transaction, so
+        // future migrations inherit correct stamping without remembering
+        // an UPDATE in their SQL (003/004 carry one; it is now redundant).
+        transaction.execute(
+            "UPDATE service_state SET schema_version=?1",
+            params![version],
+        )?;
         transaction.execute(
             "INSERT INTO schema_migrations(version,checksum,applied_at) VALUES(?1,?2,?3)",
             params![version, content_hash(sql.as_bytes()), now],

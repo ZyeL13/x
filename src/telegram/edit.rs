@@ -41,9 +41,18 @@ pub fn short(
     raw: &str,
     snapshot: Arc<EvidenceSnapshot>,
     context: &ValidationContext,
+    original_frame_id: Option<&str>,
 ) -> Result<EvaluatedEdit, String> {
+    // A human edit reconstructs the original revision's frame (the
+    // caller threads the stored plan's factual_frame_id through);
+    // re-rotating could bind the edit to a different pair than the
+    // copy it edits. Without a stored frame, rotation is the only
+    // reconstruction available.
     let brief = match snapshot.data() {
-        EvidenceData::Market(_) => ShortBrief::market(snapshot, &BTreeMap::new()),
+        EvidenceData::Market(_) => match original_frame_id {
+            Some(frame_id) => ShortBrief::market_with_frame(snapshot, frame_id),
+            None => ShortBrief::market(snapshot, &BTreeMap::new()),
+        },
         EvidenceData::Opportunity(_) => ShortBrief::opportunity(snapshot),
     }?;
     let parsed = (|| {

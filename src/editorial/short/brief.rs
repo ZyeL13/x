@@ -41,6 +41,39 @@ impl ShortBrief {
             ],
         )
     }
+    /// Reconstruct the market brief for an already-chosen frame, for
+    /// evaluation/review/edit surfaces that must validate a stored
+    /// plan against the frame it was generated with. Rotation
+    /// (`market`) belongs only at generation time: re-rotating at
+    /// review time would pick a different pair than the plan names
+    /// and fail validation of a valid draft.
+    pub fn market_with_frame(
+        snapshot: Arc<EvidenceSnapshot>,
+        frame_id: &str,
+    ) -> Result<Self, String> {
+        let EvidenceData::Market(observations) = snapshot.data() else {
+            return Err("Expected market evidence.".into());
+        };
+        let symbol = frame_id
+            .split_once('.')
+            .map(|(symbol, _)| symbol)
+            .ok_or("Frame ID must name a market pair.")?;
+        let selected = observations
+            .iter()
+            .find(|o| o.pair().symbol == symbol)
+            .ok_or("Frame pair is not in this market snapshot.")?;
+        let entity = selected.pair().label.clone();
+        Self::prepare(
+            snapshot,
+            frame_id.to_string(),
+            entity,
+            vec![
+                "Binance".into(),
+                "USDT".into(),
+                "UTC observation time".into(),
+            ],
+        )
+    }
     pub fn opportunity(snapshot: Arc<EvidenceSnapshot>) -> Result<Self, String> {
         let EvidenceData::Opportunity(o) = snapshot.data() else {
             return Err("Expected opportunity evidence.".into());

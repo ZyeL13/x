@@ -34,10 +34,12 @@ struct Post {
     created_utc: f64,
     #[serde(default)]
     selftext: String,
+    // Option, not defaulted 0: a missing score/comment count is
+    // unknown and must never be asserted as a factual 0.
     #[serde(default)]
-    score: i64,
+    score: Option<i64>,
     #[serde(default)]
-    num_comments: i64,
+    num_comments: Option<i64>,
     #[serde(default)]
     over_18: bool,
     #[serde(default)]
@@ -57,40 +59,61 @@ impl RedditAdapter {
         let listing: Listing = serde_json::from_slice(&body)
             .map_err(|e| format!("unparseable Reddit listing for r/{sub}: {e}"))?;
         let mut candidates = Vec::new();
-        for child in listing.data.children {
+        // Bounded children: the requested limit is the contract, an
+        // oversized listing cannot flood the cycle (1 MiB x many subs).
+        for child in listing
+            .data
+            .children
+            .into_iter()
+            .take(self.limit_per_sub.clamp(1, 25))
+        {
             let post = child.data;
+            // Permalink validation: only a same-host absolute path is
+            // concatenated onto reddit.com. A permalink like
+            // "@evil.example/x" would otherwise produce a URL whose
+            // host is evil.example; "//evil.example/x", backslashes,
+            // whitespace/controls, and non-ASCII are likewise refused
+            // by dropping the candidate, never by guessing a URL.
+            if !valid_permalink(&post.permalink) {
+                continue;
+            }
             let published = DateTime::from_timestamp(post.created_utc as i64, 0);
-            let source_name = if post.subreddit.is_empty() {
-                format!("r/{sub}")
-            } else {
-                format!("r/{}", post.subreddit)
-            };
-            let mut candidate = SourceCandidate::new(
-                SourceKind::Reddit,
-                source_name.clone(),
-                post.title.clone(),
-                now,
+            let source_name = truncate_chars(
+                &if post.subreddit.is_empty() {
+                    format!("r/{sub}")
+                } else {
+                    format!("r/{}", post.subreddit)
+                },
+                120,
             );
+            let title = truncate_chars(&post.title, 300);
+            let mut candidate =
+                SourceCandidate::new(SourceKind::Reddit, source_name.clone(), title.clone(), now);
             candidate.url = Some(format!("https://www.reddit.com{}", post.permalink));
             candidate.published_at = published;
             candidate.verification_method = VerificationMethod::Fetched;
             candidate.what_happened = truncate_chars(
-                &format!(
-                    "A post titled \"{}\" appeared on {source_name}.",
-                    post.title
-                ),
+                &format!("A post titled \"{}\" appeared on {source_name}.", title),
                 500,
             );
             candidate.why_it_matters = truncate_chars(
-                &format!(
-                    "Discussed on {source_name} with a score of {} and {} comments.",
-                    post.score, post.num_comments
-                ),
+                &match (post.score, post.num_comments) {
+                    (Some(score), Some(comments)) => format!(
+                        "Discussed on {source_name} with a score of {score} and {comments} comments."
+                    ),
+                    (Some(score), None) => {
+                        format!("Discussed on {source_name} with a score of {score}.")
+                    }
+                    (None, Some(comments)) => {
+                        format!("Discussed on {source_name} with {comments} comments.")
+                    }
+                    (None, None) => format!("Discussed on {source_name}."),
+                },
                 300,
             );
             candidate.excerpt = truncate_chars(&post.selftext, 2000);
-            candidate.score = Some(post.score);
-            candidate.comment_count = Some(post.num_comments);
+            candidate.score = post.score;
+            candidate.comment_count = post.num_comments;
             candidate.in_scope = !post.over_18 && !post.stickied;
             candidates.push(candidate);
         }
@@ -125,4 +148,22 @@ impl SourceAdapter for RedditAdapter {
         }
         Ok(outcome)
     }
+}
+
+/// A Reddit permalink must be a same-host absolute path:
+/// `/r/<sub>/comments/...` shape, ASCII, no whitespace/control/
+/// backslash, no `//` authority escape, no `@` userinfo trick in the
+/// first segment, bounded length.
+fn valid_permalink(permalink: &str) -> bool {
+    permalink.len() <= 512
+        && permalink.starts_with("/r/")
+        && !permalink.starts_with("//")
+        && permalink.is_ascii()
+        && !permalink
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
+        && permalink[1..]
+            .split('/')
+            .next()
+            .is_some_and(|segment| !segment.contains('@'))
 }

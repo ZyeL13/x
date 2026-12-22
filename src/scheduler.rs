@@ -102,17 +102,48 @@ impl Store {
         settings: &crate::config::Settings,
         now: i64,
     ) -> Result<(), StoreError> {
-        let exists: bool =
-            self.connection
-                .query_row("SELECT EXISTS(SELECT 1 FROM schedules)", [], |r| r.get(0))?;
-        if exists {
+        // Upgrade seeding (N10): a database with no research-cycle
+        // schedule yet — fresh, or an upgraded DB still carrying only the
+        // retired legacy market-short/market-article rows — retires those
+        // legacy rows and seeds the research cycle from settings, in one
+        // transaction. Once a research-cycle row exists (even disabled by
+        // the operator) schedules are operator-owned and left untouched,
+        // so a deliberately re-added legacy schedule is not fought.
+        let existing: Vec<(i64, String, bool, String)> = self
+            .connection
+            .prepare("SELECT id,external_id,enabled,definition_json FROM schedules ORDER BY id")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<Result<_, _>>()?;
+        let kind_of = |definition_json: &str| -> Option<String> {
+            let value: serde_json::Value = serde_json::from_str(definition_json).ok()?;
+            let definition: ScheduleDefinition =
+                serde_json::from_value(value["definition"].clone()).ok()?;
+            Some(definition.kind)
+        };
+        if existing
+            .iter()
+            .any(|(_, _, _, definition)| kind_of(definition).as_deref() == Some("research_cycle"))
+        {
             return Ok(());
         }
-        // Fresh databases seed only the research-cycle slot(s). The legacy
-        // market-short/market-article slots are retired: an existing
-        // database keeps whatever it has until the operator disables them
-        // and sets research-cycle (see README deploy steps).
-        self.write(now, "schedules_initialized", None, json!({}), |tx| {
+        let legacy_enabled: Vec<i64> = existing
+            .iter()
+            .filter(|(_, external_id, enabled, definition)| {
+                *enabled
+                    && (kind_of(definition).as_deref() == Some("legacy")
+                        || external_id.starts_with("market-short")
+                        || external_id == "market-article")
+            })
+            .map(|(id, _, _, _)| *id)
+            .collect();
+        self.write(now, "schedules_initialized", None, json!({"retired_legacy":legacy_enabled}), |tx| {
+            for id in &legacy_enabled {
+                tx.execute(
+                    "UPDATE schedules SET enabled=0,version=CASE WHEN version<2147483647 THEN version+1 ELSE version END WHERE id=?1 AND enabled=1",
+                    [id],
+                )?;
+                event(tx, now, "schedule_retired", Some(*id), &json!({"reason":"legacy_retired_on_upgrade"}))?;
+            }
             for (index, time) in settings.schedule.research_cycle.iter().enumerate() {
                 set(
                     tx,
@@ -152,33 +183,45 @@ impl Store {
         if paused {
             return Ok(());
         }
+        // One corrupt/invalid stored definition must not abort the whole
+        // tick: that schedule is skipped (cursor unadvanced, so fixing the
+        // definition re-evaluates it) and every other schedule proceeds.
+        let parse_definition = |definition: &str| -> Option<ScheduleDefinition> {
+            let value: serde_json::Value = serde_json::from_str(definition).ok()?;
+            let parsed: ScheduleDefinition =
+                serde_json::from_value(value["definition"].clone()).ok()?;
+            parsed.validate().ok()?;
+            Some(parsed)
+        };
         let schedules:Vec<(i64,i64,i64,String)>=self.connection.prepare("SELECT id,version,cursor,definition_json FROM schedules WHERE enabled=1 AND cursor<?1 ORDER BY id")?.query_map([now],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<Result<_,_>>()?;
         for (id, version, cursor, definition) in schedules {
-            let value: serde_json::Value = serde_json::from_str(&definition)?;
-            let d: ScheduleDefinition = serde_json::from_value(value["definition"].clone())?;
-            let offset = FixedOffset::east_opt(d.offset_minutes * 60).ok_or(StoreError::Input)?;
+            let Some(d) = parse_definition(&definition) else {
+                continue;
+            };
             let start = cursor.max(now.saturating_sub(8 * 86_400_000));
-            let mut day = utc(start)?.with_timezone(&offset).date_naive();
-            let end = utc(now)?.with_timezone(&offset).date_naive();
-            let mut instants = Vec::new();
-            while day <= end {
-                if d.weekdays & (1 << day.weekday().num_days_from_monday()) != 0 {
-                    let local = day
-                        .and_hms_opt(u32::from(d.hour), u32::from(d.minute), 0)
-                        .ok_or(StoreError::Input)?;
-                    let instant = offset
-                        .from_local_datetime(&local)
-                        .single()
-                        .ok_or(StoreError::Input)?
-                        .timestamp_millis();
-                    if instant > cursor && instant <= now {
-                        instants.push(instant);
+            let instants = (|| -> Option<Vec<i64>> {
+                let offset = FixedOffset::east_opt(d.offset_minutes * 60)?;
+                let mut day = utc(start).ok()?.with_timezone(&offset).date_naive();
+                let end = utc(now).ok()?.with_timezone(&offset).date_naive();
+                let mut instants = Vec::new();
+                while day <= end {
+                    if d.weekdays & (1 << day.weekday().num_days_from_monday()) != 0 {
+                        let local = day.and_hms_opt(u32::from(d.hour), u32::from(d.minute), 0)?;
+                        let instant = offset
+                            .from_local_datetime(&local)
+                            .single()?
+                            .timestamp_millis();
+                        if instant > cursor && instant <= now {
+                            instants.push(instant);
+                        }
                     }
+                    day = day.checked_add_signed(Delta::days(1))?;
                 }
-                day = day
-                    .checked_add_signed(Delta::days(1))
-                    .ok_or(StoreError::Input)?;
-            }
+                Some(instants)
+            })();
+            let Some(instants) = instants else {
+                continue;
+            };
             let latest = instants.last().copied();
             if instants.is_empty() {
                 continue;
@@ -194,8 +237,9 @@ impl Store {
         }
         let deferred:Vec<(i64,i64,String,bool)>=self.connection.prepare("SELECT slot.id,slot.scheduled_at_utc,slot.definition_json,s.enabled=1 AND s.version=slot.schedule_version AND s.definition_json=slot.definition_json FROM schedule_slots slot JOIN schedules s ON s.id=slot.schedule_id WHERE slot.disposition='deferred_capacity' ORDER BY slot.scheduled_at_utc,slot.id")?.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<Result<_,_>>()?;
         for (slot, instant, definition, current) in deferred {
-            let value: serde_json::Value = serde_json::from_str(&definition)?;
-            let d: ScheduleDefinition = serde_json::from_value(value["definition"].clone())?;
+            let Some(d) = parse_definition(&definition) else {
+                continue;
+            };
             let day = utc(now)?.format("%Y-%m-%d").to_string();
             let used: i64 = self.connection.query_row(
                 "SELECT count(*) FROM attempts WHERE operation='model' AND utc_day=?1",

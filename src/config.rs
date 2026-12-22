@@ -146,19 +146,46 @@ fn default_research_cycle() -> Vec<TimeOfDay> {
     vec![TimeOfDay { hour: 9, minute: 0 }]
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ScheduleSettings {
-    /// Daily research-cycle slots (WIB). Defaults to 09:00 when absent, so
-    /// an older settings file seeds the cycle instead of the retired slots.
-    #[serde(default = "default_research_cycle")]
+    /// Daily research-cycle slots (WIB). When absent in an older settings
+    /// file, the operator's legacy `market_short` times carry over as the
+    /// cycle times instead of being silently dropped for a default 09:00;
+    /// with neither present, 09:00 applies. The weekly article slot is
+    /// retired (parked) and never converts to a daily cycle.
     pub research_cycle: Vec<TimeOfDay>,
     /// Retired legacy slots: optional, parsed for backward compatibility,
     /// ignored for seeding whenever `research_cycle` is present.
-    #[serde(default)]
     pub market_short: Vec<TimeOfDay>,
-    #[serde(default)]
     pub market_article: Option<WeeklySlot>,
+}
+impl<'de> Deserialize<'de> for ScheduleSettings {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Raw {
+            #[serde(default)]
+            research_cycle: Option<Vec<TimeOfDay>>,
+            #[serde(default)]
+            market_short: Vec<TimeOfDay>,
+            #[serde(default)]
+            market_article: Option<WeeklySlot>,
+        }
+        let raw = Raw::deserialize(deserializer)?;
+        let research_cycle = match raw.research_cycle {
+            Some(cycle) => cycle,
+            None if !raw.market_short.is_empty() => raw.market_short.clone(),
+            None => default_research_cycle(),
+        };
+        Ok(Self {
+            research_cycle,
+            market_short: raw.market_short,
+            market_article: raw.market_article,
+        })
+    }
 }
 
 fn default_trend_freshness() -> i64 {
@@ -472,10 +499,18 @@ impl Settings {
             return Err(invalid("Research settings are out of range."));
         }
         let p = &self.persona;
+        // Human-attested cap: the gate was attested at 7; a higher gate
+        // would silently starve Persona and was never attested, so it
+        // is rejected outright rather than clamped.
+        if p.context_gate > 7 {
+            return Err(invalid(
+                "Persona context_gate must not exceed 7 (human-attested cap).",
+            ));
+        }
         if !(5..=8).contains(&p.candidates_min)
             || !(5..=8).contains(&p.candidates_max)
             || p.candidates_min > p.candidates_max
-            || !(1..=10).contains(&p.context_gate)
+            || !(1..=7).contains(&p.context_gate)
             || !p.similarity_threshold.is_finite()
             || !(0.0..=1.0).contains(&p.similarity_threshold)
             || p.memory_posts > 200
@@ -557,6 +592,90 @@ impl Settings {
     }
 }
 
+const DOTENV_MAX_BYTES: usize = 64 * 1024;
+
+/// Read the explicit environment file under secret-file discipline (S1):
+/// a symlink, a non-regular file, group/other-accessible permissions, or
+/// a different owner are refused; the read is bounded. A missing file is
+/// `Ok(None)` (environment-only configuration stays valid). Values are
+/// never echoed in errors.
+fn read_dotenv(path: &Path) -> Result<Option<Vec<(String, String)>>, AppError> {
+    use std::io::Read;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(invalid("Cannot read the explicit environment file.")),
+    };
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(invalid(
+            "Environment file must be a regular file, not a symlink.",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.mode() & 0o077 != 0 {
+            return Err(invalid(
+                "Environment file must not be group- or world-accessible (chmod 600).",
+            ));
+        }
+        if let Some(uid) = effective_uid() {
+            if metadata.uid() != uid {
+                return Err(invalid(
+                    "Environment file must be owned by the running user.",
+                ));
+            }
+        }
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0o400000); // O_NOFOLLOW: no symlink swap after the check
+    }
+    let file = options
+        .open(path)
+        .map_err(|_| invalid("Cannot read the explicit environment file."))?;
+    // Re-check the opened file itself, closing the check-then-open race.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = file
+            .metadata()
+            .map_err(|_| invalid("Cannot read the explicit environment file."))?;
+        if !opened.is_file()
+            || opened.mode() & 0o077 != 0
+            || effective_uid().is_some_and(|uid| opened.uid() != uid)
+        {
+            return Err(invalid(
+                "Environment file must be a private regular file owned by the running user.",
+            ));
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take((DOTENV_MAX_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| invalid("Cannot read the explicit environment file."))?;
+    if bytes.len() > DOTENV_MAX_BYTES {
+        return Err(invalid("Environment file exceeds 64 KiB."));
+    }
+    let mut entries = Vec::new();
+    for entry in dotenvy::from_read_iter(std::io::Cursor::new(bytes)) {
+        entries.push(entry.map_err(|_| invalid("Invalid environment file syntax."))?);
+    }
+    Ok(Some(entries))
+}
+
+/// Effective uid without a libc dependency, from /proc on Linux.
+#[cfg(unix)]
+fn effective_uid() -> Option<u32> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|line| line.starts_with("Uid:"))?;
+    // Uid: real, effective, saved, fs
+    line.split_whitespace().nth(2)?.parse().ok()
+}
+
 /// Telegram remains independent of provider credentials. Values are never serialized.
 #[derive(Clone)]
 pub struct TelegramSecrets {
@@ -609,22 +728,16 @@ impl TelegramSecrets {
     ) -> Result<[Option<String>; 2], AppError> {
         let mut values: [Option<String>; 2] = [None, None];
         let names = ["TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"];
-        match dotenvy::from_path_iter(path) {
-            Ok(entries) => {
-                for entry in entries {
-                    let (name, value) =
-                        entry.map_err(|_| invalid("Invalid environment file syntax."))?;
-                    if let Some(index) = names.iter().position(|n| *n == name) {
-                        if values[index].replace(value).is_some() {
-                            return Err(invalid(
-                                "Duplicate required secret name in environment file.",
-                            ));
-                        }
+        if let Some(entries) = read_dotenv(path)? {
+            for (name, value) in entries {
+                if let Some(index) = names.iter().position(|n| *n == name) {
+                    if values[index].replace(value).is_some() {
+                        return Err(invalid(
+                            "Duplicate required secret name in environment file.",
+                        ));
                     }
                 }
             }
-            Err(dotenvy::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err(invalid("Cannot read the explicit environment file.")),
         }
         for (index, name) in names.iter().enumerate() {
             if let Some(value) = lookup(name) {
@@ -673,20 +786,14 @@ pub fn load_provider_key(
 ) -> Result<SecretString, AppError> {
     let name = provider.key_env();
     let mut value = None;
-    match dotenvy::from_path_iter(dotenv_path) {
-        Ok(entries) => {
-            for entry in entries {
-                let (entry_name, entry) =
-                    entry.map_err(|_| invalid("Invalid environment file syntax."))?;
-                if entry_name == name && value.replace(entry).is_some() {
-                    return Err(invalid(
-                        "Duplicate required secret name in environment file.",
-                    ));
-                }
+    if let Some(entries) = read_dotenv(dotenv_path)? {
+        for (entry_name, entry) in entries {
+            if entry_name == name && value.replace(entry).is_some() {
+                return Err(invalid(
+                    "Duplicate required secret name in environment file.",
+                ));
             }
         }
-        Err(dotenvy::Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Err(invalid("Cannot read the explicit environment file.")),
     }
     if let Some(environment) = env::var_os(name) {
         value = Some(environment.into_string().map_err(|_| {
@@ -733,15 +840,8 @@ impl Secrets {
     {
         let names = [provider.key_env(), "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"];
         let mut values: [Option<String>; 3] = std::array::from_fn(|_| None);
-        let entries = match dotenvy::from_path_iter(dotenv_path) {
-            Ok(entries) => Some(entries),
-            Err(dotenvy::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(_) => return Err(invalid("Cannot read the explicit environment file.")),
-        };
-        if let Some(entries) = entries {
-            for entry in entries {
-                let (key, value) =
-                    entry.map_err(|_| invalid("Invalid environment file syntax."))?;
+        if let Some(entries) = read_dotenv(dotenv_path)? {
+            for (key, value) in entries {
                 if let Some(i) = names.iter().position(|name| *name == key) {
                     if values[i].is_some() {
                         return Err(invalid(
@@ -822,6 +922,15 @@ fn resolve(project: &Path, path: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    fn write_private(path: &Path, contents: impl AsRef<[u8]>) {
+        fs::write(path, contents).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
     #[test]
     fn defaults_and_strict_settings() {
         let defaults = Settings::parse(DEFAULT_SETTINGS.as_bytes()).unwrap();
@@ -861,7 +970,7 @@ mod tests {
     fn environment_precedes_file_and_empty_override_is_invalid() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("synthetic.fixture");
-        fs::write(&file, "COARENA_API_KEY=file-sentinel\nTELEGRAM_BOT_TOKEN=bot-sentinel\nTELEGRAM_CHAT_ID=123\n").unwrap();
+        write_private(&file, "COARENA_API_KEY=file-sentinel\nTELEGRAM_BOT_TOKEN=bot-sentinel\nTELEGRAM_CHAT_ID=123\n");
         let secrets = Secrets::load_with(ProviderName::Coarena, &file, |name| {
             (name == "COARENA_API_KEY").then(|| OsString::from("environment-sentinel"))
         })
@@ -969,7 +1078,7 @@ mod tests {
             "COARENA_API_KEY=first-sentinel\nCOARENA_API_KEY=second-sentinel\nTELEGRAM_BOT_TOKEN=bot-sentinel\nTELEGRAM_CHAT_ID=987654321\n",
             "COARENA_API_KEY='unterminated-sentinel\n",
         ] {
-            fs::write(&file, input).unwrap();
+            write_private(&file, input);
             let error = Secrets::load_with(ProviderName::Coarena, &file, |_| None).unwrap_err();
             let display = format!("{error:?} {error}");
             assert_eq!(error.code, ErrorCode::ConfigInvalid);
@@ -1025,11 +1134,10 @@ mod tests {
         // Only the configured provider's key is required.
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("synthetic.fixture");
-        fs::write(
+        write_private(
             &file,
             "INFERWAY_API_KEY=inferway-sentinel\nTELEGRAM_BOT_TOKEN=bot-sentinel\nTELEGRAM_CHAT_ID=123\n",
-        )
-        .unwrap();
+        );
         let secrets = Secrets::load_with(ProviderName::Inferway, &file, |_| None).unwrap();
         assert_eq!(secrets.provider_api_key.expose(), "inferway-sentinel");
         assert_eq!(
@@ -1038,5 +1146,74 @@ mod tests {
                 .code,
             ErrorCode::SecretMissing
         );
+    }
+
+    #[test]
+    fn dotenv_permissions_symlink_and_size_are_enforced() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("synthetic.fixture");
+        let body = "COARENA_API_KEY=file-sentinel\nTELEGRAM_BOT_TOKEN=bot-sentinel\nTELEGRAM_CHAT_ID=123\n";
+        // Group/world-readable secret file: refused even though it parses.
+        fs::write(&file, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+            let error = Secrets::load_with(ProviderName::Coarena, &file, |_| None).unwrap_err();
+            assert_eq!(error.code, ErrorCode::ConfigInvalid);
+            assert!(!format!("{error}").contains("sentinel"));
+            // 0600 loads; a symlink to that same private file does not.
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(Secrets::load_with(ProviderName::Coarena, &file, |_| None).is_ok());
+            let link = directory.path().join("link.fixture");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert_eq!(
+                Secrets::load_with(ProviderName::Coarena, &link, |_| None)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::ConfigInvalid
+            );
+            assert_eq!(
+                TelegramSecrets::presence(&link).unwrap_err().code,
+                ErrorCode::ConfigInvalid
+            );
+        }
+        // Oversized file: bounded read refuses before parsing.
+        write_private(&file, vec![b'#'; DOTENV_MAX_BYTES + 1]);
+        assert_eq!(
+            Secrets::load_with(ProviderName::Coarena, &file, |_| None)
+                .unwrap_err()
+                .code,
+            ErrorCode::ConfigInvalid
+        );
+    }
+
+    #[test]
+    fn old_settings_legacy_times_carry_over_to_research_cycle() {
+        let mut value: serde_json::Value = serde_json::from_str(DEFAULT_SETTINGS).unwrap();
+        value["schedule"] = serde_json::json!({
+            "market_short": [{"hour": 9, "minute": 0}, {"hour": 17, "minute": 30}],
+            "market_article": {"weekday": "saturday", "time": {"hour": 10, "minute": 0}}
+        });
+        let settings = Settings::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        let times: Vec<(u8, u8)> = settings
+            .schedule
+            .research_cycle
+            .iter()
+            .map(|t| (t.hour, t.minute))
+            .collect();
+        assert_eq!(times, vec![(9, 0), (17, 30)]);
+        // Neither research_cycle nor legacy slots: the 09:00 default.
+        value["schedule"] = serde_json::json!({});
+        let settings = Settings::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(settings.schedule.research_cycle.len(), 1);
+        assert_eq!(settings.schedule.research_cycle[0].hour, 9);
+        // Explicit research_cycle wins over legacy times.
+        value["schedule"] = serde_json::json!({
+            "research_cycle": [{"hour": 6, "minute": 15}],
+            "market_short": [{"hour": 17, "minute": 0}]
+        });
+        let settings = Settings::parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(settings.schedule.research_cycle[0].hour, 6);
     }
 }

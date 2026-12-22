@@ -54,6 +54,7 @@ impl HttpTransport {
                 .timeout(Duration::from_secs(seconds))
                 .redirect(Policy::none())
                 .retry(reqwest::retry::never())
+                .no_proxy()
                 .build()
                 .map_err(|_| {
                     ProviderError::new(
@@ -541,12 +542,9 @@ impl ModelProvider for Coarena {
                 ProviderCode::FreeTierIneligible,
             ));
         }
-        if !quota.generation_ready() {
-            return Err(local_error(
-                ProviderCategory::UnsupportedCapability,
-                ProviderCode::MetadataUnknown,
-            ));
-        }
+        // Known exhaustion is reported as DailyQuota (with its reset)
+        // before the generic readiness gate, which also refuses at/over
+        // cap but only as MetadataUnknown.
         if quota
             .daily_requests
             .zip(quota.requests_used_today)
@@ -559,6 +557,12 @@ impl ModelProvider for Coarena {
             let mut error = local_error(ProviderCategory::DailyQuota, ProviderCode::DailyQuota);
             error.reset_at = quota.reset_at;
             return Err(error);
+        }
+        if !quota.generation_ready() {
+            return Err(local_error(
+                ProviderCategory::UnsupportedCapability,
+                ProviderCode::MetadataUnknown,
+            ));
         }
         let cap = lower(capability.max_output_tokens, quota.max_output_tokens)
             .unwrap_or(request.max_output_tokens);
@@ -649,10 +653,16 @@ fn parse_utc(value: &str) -> Option<DateTime<Utc>> {
         .ok()
         .map(|d| d.with_timezone(&Utc))
 }
+/// Provider-reported money is bounded well above any plausible daily
+/// free-tier amount. An unbounded Decimal near `Decimal::MAX` would panic
+/// on `used + held` addition (rust_decimal `Add` panics on overflow), so
+/// out-of-magnitude values are rejected as malformed metadata, fail-closed.
+const MONEY_MAGNITUDE_MAX: i64 = 1_000_000;
+
 fn parse_decimal(value: &str) -> Option<Decimal> {
     Decimal::from_str_exact(value)
         .ok()
-        .filter(|d| *d >= Decimal::ZERO)
+        .filter(|d| *d >= Decimal::ZERO && *d <= Decimal::from(MONEY_MAGNITUDE_MAX))
 }
 
 #[derive(Clone, Deserialize)]
@@ -811,7 +821,13 @@ fn used_plus_held(used: Option<&MoneyWire>, held: Option<&MoneyWire>) -> Option<
         held.and_then(MoneyWire::decimal),
     ) {
         (None, None) => None,
-        (used, held) => Some(used.unwrap_or(Decimal::ZERO) + held.unwrap_or(Decimal::ZERO)),
+        // Checked even though parse_decimal bounds magnitudes: overflow
+        // saturates to MAX (over every cap, fail-closed), never panics.
+        (used, held) => Some(
+            used.unwrap_or(Decimal::ZERO)
+                .checked_add(held.unwrap_or(Decimal::ZERO))
+                .unwrap_or(Decimal::MAX),
+        ),
     }
 }
 fn epoch_ms(value: i64) -> Option<DateTime<Utc>> {

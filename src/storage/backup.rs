@@ -2,14 +2,12 @@
 use super::{
     migrations,
     sqlite::{
-        self, private_directory, private_file, random_hex, StateLock, Store, StoreError, DATABASE,
+        self, open_untrusted, private_directory, private_file, random_hex, MaintenanceGate,
+        StateLock, Store, StoreError, DATABASE,
     },
 };
 use crate::domain::ids::content_hash;
-use rusqlite::{
-    backup::{Backup, StepResult},
-    Connection, OpenFlags,
-};
+use rusqlite::backup::{Backup, StepResult};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -42,10 +40,10 @@ fn checksum(path: &Path) -> Result<String, StoreError> {
 }
 fn copy(source: &Path, destination: &Path) -> Result<i64, StoreError> {
     private_file(destination)?;
-    let source = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let source = open_untrusted(source, true)?;
     let version = migrations::verify(&source)?;
     sqlite::integrity(&source)?;
-    let mut target = Connection::open(destination)?;
+    let mut target = open_untrusted(destination, false)?;
     target.execute_batch("PRAGMA synchronous=FULL; PRAGMA journal_mode=DELETE;")?;
     let started = Instant::now();
     {
@@ -100,7 +98,10 @@ pub fn create(directory: &Path, kind: &str, now: i64) -> Result<BackupReceipt, S
     fs::rename(&temporary, &path)?;
     fs::File::open(&backups)?.sync_all()?;
     if matches!(kind, "daily" | "pre-migration") {
-        retain(&backups, kind, if kind == "daily" { 7 } else { 1 })?;
+        // Retention is housekeeping after a durable backup: its failure
+        // (e.g. an orphan left by a crash between the two unlinks) must
+        // not report the successful backup itself as failed.
+        let _ = retain(&backups, kind, if kind == "daily" { 7 } else { 1 });
     }
     Ok(receipt)
 }
@@ -113,14 +114,31 @@ fn retain(directory: &Path, kind: &str, count: usize) -> Result<(), StoreError> 
                 .file_name()
                 .is_some_and(|s| s.to_string_lossy().starts_with(&format!("{kind}-")))
         {
-            paths.push(path);
+            paths.push(path.clone());
+        }
+        // Prune orphan receipts whose database file is already gone (a
+        // crash between the two unlinks below, in either order).
+        if path.extension().is_some_and(|s| s == "json")
+            && path
+                .file_name()
+                .is_some_and(|s| s.to_string_lossy().starts_with(&format!("{kind}-")))
+            && !path.with_extension("sqlite3").exists()
+        {
+            let _ = fs::remove_file(&path);
         }
     }
     paths.sort();
     let remove = paths.len().saturating_sub(count);
     for path in paths.into_iter().take(remove) {
-        fs::remove_file(path.with_extension("json"))?;
-        fs::remove_file(path)?;
+        // Tolerate either half already missing; one orphan must not stop
+        // retention of the rest.
+        for candidate in [path.with_extension("json"), path] {
+            match fs::remove_file(&candidate) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
     }
     Ok(())
 }
@@ -131,7 +149,27 @@ pub fn verify(path: &Path) -> Result<BackupReceipt, StoreError> {
     if receipt.checksum != checksum(path)? {
         return Err(StoreError::Schema);
     }
-    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    // Cross-check the receipt against itself: the recorded file basename
+    // embeds the start instant (`{kind}-{started_at}-{random}.sqlite3`),
+    // and completion cannot precede the start. A receipt edited to claim
+    // a different snapshot time fails here even though the database
+    // checksum still matches.
+    let recorded = receipt
+        .file
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let stem = recorded.strip_suffix(".sqlite3").unwrap_or_default();
+    let mut parts = stem.rsplit('-');
+    let _random = parts.next();
+    let embedded_start = parts.next().and_then(|part| part.parse::<i64>().ok());
+    if embedded_start != Some(receipt.started_at)
+        || receipt.completed_at < receipt.started_at
+        || receipt.started_at <= 0
+    {
+        return Err(StoreError::Schema);
+    }
+    let connection = open_untrusted(path, true)?;
     if migrations::verify(&connection)? != receipt.schema_version {
         return Err(StoreError::Schema);
     }
@@ -141,8 +179,16 @@ pub fn verify(path: &Path) -> Result<BackupReceipt, StoreError> {
 pub fn restore(directory: &Path, path: &Path, now: i64) -> Result<(), StoreError> {
     let lock = StateLock::lock(directory)?;
     let directory = &lock.directory;
+    // Exclusive maintenance gate across copy + inventory + rename (D09):
+    // no inbox writer can commit inside that window, so the inventory
+    // below is complete by construction, not by a second pass alone.
+    let _gate = MaintenanceGate::exclusive(directory)?;
     let receipt = verify(path)?;
-    if receipt.schema_version != migrations::VERSION {
+    // Older backups restore by migrating the staged copy forward (N7):
+    // every pre-migration backup, including the one taken by the upgrade
+    // itself, stays restorable, and future migrations inherit this.
+    // Version 0 (pre-schema scaffold) and newer-than-binary stay refused.
+    if !(1..=migrations::VERSION).contains(&receipt.schema_version) {
         return Err(StoreError::Schema);
     }
     let staged = directory.join("restore.partial");
@@ -158,6 +204,25 @@ pub fn restore(directory: &Path, path: &Path, now: i64) -> Result<(), StoreError
         .format("%Y-%m-%d")
         .to_string();
     copy(path, &staged)?;
+    if receipt.schema_version < migrations::VERSION {
+        // Migrate the staged copy, never the backup file itself. The
+        // original stays byte-identical for a retry if this fails.
+        let mut staged_connection = open_untrusted(&staged, false)?;
+        staged_connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
+        let migrated = migrations::apply(&mut staged_connection, now).and_then(|()| {
+            if migrations::verify(&staged_connection)? != migrations::VERSION {
+                return Err(StoreError::Schema);
+            }
+            sqlite::integrity(&staged_connection)
+        });
+        drop(staged_connection);
+        if let Err(error) = migrated {
+            // Leave no staged residue blocking a retry with another backup.
+            let _ = fs::remove_file(&staged);
+            return Err(error);
+        }
+        private_file(&staged)?.sync_all()?;
+    }
     let incident = directory
         .join("backups")
         .join(format!("incident-{now}-{}", random_hex(4)?));
@@ -165,9 +230,10 @@ pub fn restore(directory: &Path, path: &Path, now: i64) -> Result<(), StoreError
     let mut outcomes = Vec::<(String, i64, Option<String>, String)>::new();
     let mut commands = Vec::<(i64, String, String, String, Option<i64>)>::new();
     let mut preserved = Vec::<(i64, String)>::new();
+    let mut preserved_tokens = Vec::<(String, i64)>::new();
     if directory.join(DATABASE).exists() {
         let current = sqlite::reader(directory)?;
-        let saved = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let saved = open_untrusted(path, true)?;
         for (kind, table, state) in [
             ("draft", "drafts", "lifecycle"),
             ("delivery", "outbox_deliveries", "state"),
@@ -236,9 +302,30 @@ pub fn restore(directory: &Path, path: &Path, now: i64) -> Result<(), StoreError
                 }
             }
         }
+        // Same-day counted provider tokens carry forward as max(live,
+        // backup), exactly like the attempts cap above: a restore must
+        // not refund the local daily token budget (N8). The live database
+        // may predate migration 4, so the table's absence means zero.
+        if let Some(day_wib) = crate::clock::wib_day(now) {
+            let has_usage: bool = current.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_token_usage')",
+                [],
+                |r| r.get(0),
+            )?;
+            if has_usage {
+                let mut statement = current.prepare(
+                    "SELECT provider,tokens FROM provider_token_usage WHERE day_wib=?1 ORDER BY provider",
+                )?;
+                for row in statement.query_map([&day_wib], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })? {
+                    preserved_tokens.push(row?);
+                }
+            }
+        }
     }
     {
-        let mut c = Connection::open(&staged)?;
+        let mut c = open_untrusted(&staged, false)?;
         c.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
         let tx = c.transaction()?;
         tx.execute("UPDATE service_state SET review_namespace=?1,restore_epoch=restore_epoch+1,generation_paused=1,pause_reason='restore_reconciliation',stopping=0",[random_hex(8)?])?;
@@ -265,8 +352,20 @@ pub fn restore(directory: &Path, path: &Path, now: i64) -> Result<(), StoreError
             )?;
         }
         for (id, request_id, command_type, payload, expected_revision) in &commands {
-            let held = serde_json::json!({"request_id":request_id,"command_type":command_type,"expected_revision":expected_revision,"payload":serde_json::from_str::<serde_json::Value>(payload)?});
+            // A corrupt pending payload is held as raw text for the
+            // operator's decision; it must not fail the whole restore.
+            let held_payload = serde_json::from_str::<serde_json::Value>(payload)
+                .unwrap_or_else(|_| serde_json::Value::String(payload.clone()));
+            let held = serde_json::json!({"request_id":request_id,"command_type":command_type,"expected_revision":expected_revision,"payload":held_payload});
             tx.execute("INSERT INTO restore_reconciliation(restore_epoch,entity_type,entity_id,backup_state,incident_state,reason) VALUES(?1,'command',?2,NULL,?3,'post_backup_command')",rusqlite::params![epoch,id,held.to_string()])?;
+        }
+        if let Some(day_wib) = crate::clock::wib_day(now) {
+            for (provider, tokens) in &preserved_tokens {
+                tx.execute(
+                    "INSERT INTO provider_token_usage(day_wib,provider,tokens) VALUES(?1,?2,?3) ON CONFLICT(day_wib,provider) DO UPDATE SET tokens=max(tokens,excluded.tokens)",
+                    rusqlite::params![day_wib, provider, tokens],
+                )?;
+            }
         }
         for (started, outcome) in &preserved {
             let outcome = if outcome == "in_flight" {
@@ -294,15 +393,13 @@ pub fn restore(directory: &Path, path: &Path, now: i64) -> Result<(), StoreError
         pending.sync_all()?;
     }
     fs::File::open(directory)?.sync_all()?;
-    // Second pass, under the marker: no new writer can start past this point,
-    // so any pending command still missing from the staged inventory is one
-    // whose writer committed just before the marker existed. A writer that
-    // commits after this read is still lost; closing that last interval needs
-    // the inbox writer to share the controller lock, which lives outside
-    // this lane's files.
+    // Second pass, under the marker and the exclusive maintenance gate:
+    // no inbox writer can commit anywhere in this window (shared side is
+    // refused), so this pass is defense in depth against a writer that
+    // bypassed the gate, not the mechanism that closes the race.
     if directory.join(DATABASE).exists() {
         let live = sqlite::reader(directory)?;
-        let mut staged_c = Connection::open(&staged)?;
+        let mut staged_c = open_untrusted(&staged, false)?;
         let staged_requests: std::collections::HashSet<String> = staged_c
             .prepare("SELECT request_id FROM command_inbox")?
             .query_map([], |r| r.get(0))?
@@ -326,7 +423,9 @@ pub fn restore(directory: &Path, path: &Path, now: i64) -> Result<(), StoreError
             if staged_requests.contains(request_id) {
                 continue;
             }
-            let held = serde_json::json!({"request_id":request_id,"command_type":command_type,"expected_revision":expected_revision,"payload":serde_json::from_str::<serde_json::Value>(payload)?});
+            let held_payload = serde_json::from_str::<serde_json::Value>(payload)
+                .unwrap_or_else(|_| serde_json::Value::String(payload.clone()));
+            let held = serde_json::json!({"request_id":request_id,"command_type":command_type,"expected_revision":expected_revision,"payload":held_payload});
             tx.execute("INSERT OR IGNORE INTO restore_reconciliation(restore_epoch,entity_type,entity_id,backup_state,incident_state,reason) VALUES(?1,'command',?2,NULL,?3,'post_backup_command')",rusqlite::params![epoch,id,held.to_string()])?;
         }
         tx.commit()?;
@@ -334,10 +433,14 @@ pub fn restore(directory: &Path, path: &Path, now: i64) -> Result<(), StoreError
         private_file(&staged)?.sync_all()?;
     }
     // Preserve recovery files under their original names; never unlink a live WAL.
-    for name in [DATABASE, "sq-alpha.sqlite3-wal", "sq-alpha.sqlite3-shm"] {
-        let current = directory.join(name);
+    for name in [
+        DATABASE.to_string(),
+        format!("{DATABASE}-wal"),
+        format!("{DATABASE}-shm"),
+    ] {
+        let current = directory.join(&name);
         if current.exists() {
-            fs::rename(current, incident.join(name))?;
+            fs::rename(current, incident.join(&name))?;
         }
     }
     fs::File::open(&incident)?.sync_all()?;

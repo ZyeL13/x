@@ -312,7 +312,18 @@ pub fn persona_card_parts(
             .map(|candidate| candidate.candidate_id.as_str())
             .filter(|id| *id != persona.candidate.candidate_id)
             .collect();
-        lines.push(format!("Verdict: {}", cap(&plan.verdict.reason, 240)));
+        if persona.verdict_corrected {
+            lines.push(format!(
+                "Verdict (model pick {}, overridden by re-rank): {}",
+                persona
+                    .model_best_candidate_id
+                    .as_deref()
+                    .unwrap_or(&plan.verdict.best_candidate_id),
+                cap(&plan.verdict.reason, 240)
+            ));
+        } else {
+            lines.push(format!("Verdict: {}", cap(&plan.verdict.reason, 240)));
+        }
         lines.push(format!(
             "Category {}; candidate {}; scores relevance {} originality {} personality {} entertainment {} context {}; alternates: {} (promote <draft> <candidate> via CLI).",
             persona.candidate.category.letter(),
@@ -433,7 +444,18 @@ pub(crate) fn enqueue_new_package(
     let ns: String = tx.query_row("SELECT review_namespace FROM service_state", [], |r| {
         r.get(0)
     })?;
-    let evidence = load_snapshot(tx, snapshot)?;
+    // Poisoned anchor snapshot (R6): persona cards render provenance
+    // from the winning brief and never needed the anchor, so a
+    // resolved persona draft still packages. Legacy/unresolved
+    // drafts keep the stored-input error: callers contain it per
+    // draft (package_legacy expires the draft, resend rejects), and
+    // packaging a legacy card without its evidence provenance would
+    // present copy whose source block cannot be shown.
+    let evidence = match load_snapshot(tx, snapshot) {
+        Ok(evidence) => Some(evidence),
+        Err(error) if error.is_stored_input() => None,
+        Err(error) => return Err(error),
+    };
     let tg = state(tx)?;
     let destination = tg
         .identity
@@ -449,6 +471,9 @@ pub(crate) fn enqueue_new_package(
     } else {
         None
     };
+    if evidence.is_none() && persona.is_none() {
+        return Err(StoreError::Input);
+    }
     let (card_format, card_lane, provenance, extra_lines) = match &persona {
         Some(persona) => {
             let (format, lane, provenance, mut lines) = persona_card_parts(persona);
@@ -468,7 +493,11 @@ pub(crate) fn enqueue_new_package(
         None => (
             format.clone(),
             lane.clone(),
-            crate::sources::facts::source_references(&evidence).join("\n"),
+            match &evidence {
+                Some(evidence) => crate::sources::facts::source_references(evidence).join("\n"),
+                None => "Source: evidence snapshot unavailable on this card; do not approve until the evidence is restored."
+                    .to_string(),
+            },
             Vec::new(),
         ),
     };
@@ -722,14 +751,34 @@ impl Store {
         }
         let expired:Vec<(i64,i64,u32,String)>=self.read().prepare("SELECT id,draft_id,revision,package_purpose FROM outbox_deliveries WHERE expires_at<=?1 AND state IN('pending','sending','retry_wait','blocked_package')")?.query_map([now],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<Result<_,_>>()?;
         for (delivery, draft, revision, purpose) in expired {
-            self.write(now,"delivery_expired",Some(delivery),json!({"delivery":delivery,"draft":draft,"revision":revision,"reason":"delivery_deadline"}),|tx|{
-                tx.execute("UPDATE outbox_parts SET state='canceled' WHERE delivery_id=?1 AND state='pending'",[delivery])?;
-                tx.execute("UPDATE outbox_deliveries SET state='expired',state_version=state_version+1 WHERE id=?1",[delivery])?;
-                if purpose=="review"{
-                    tx.execute("UPDATE drafts SET lifecycle='expired',state_version=state_version+1 WHERE id=?1 AND current_revision=?2 AND lifecycle IN('awaiting_delivery','delivery_uncertain')",params![draft,revision])?;
-                    if tx.changes()>0{super::review::status(tx,draft,revision,"Delivery expired before the complete review package was confirmed. Do not approve incomplete copy.",now)?;}
-                }Ok(())
-            })?;
+            // Per-delivery containment (R5): the status card is
+            // best-effort. An oversized stored review_namespace made
+            // status() fail inside this write transaction, rolling the
+            // expiry back so every later turn errored on the same row.
+            let expire = |store: &mut Store, with_status: bool| {
+                store.write(now,"delivery_expired",Some(delivery),json!({"delivery":delivery,"draft":draft,"revision":revision,"reason":"delivery_deadline"}),|tx|{
+                    tx.execute("UPDATE outbox_parts SET state='canceled' WHERE delivery_id=?1 AND state='pending'",[delivery])?;
+                    tx.execute("UPDATE outbox_deliveries SET state='expired',state_version=state_version+1 WHERE id=?1",[delivery])?;
+                    if purpose=="review"{
+                        tx.execute("UPDATE drafts SET lifecycle='expired',state_version=state_version+1 WHERE id=?1 AND current_revision=?2 AND lifecycle IN('awaiting_delivery','delivery_uncertain')",params![draft,revision])?;
+                        if with_status && tx.changes()>0{
+                            match super::review::status(tx,draft,revision,"Delivery expired before the complete review package was confirmed. Do not approve incomplete copy.",now) {
+                                Ok(()) => {}
+                                Err(error) if error.is_stored_input() => {}
+                                Err(error) => return Err(error),
+                            }
+                        }
+                    }Ok(())
+                })
+            };
+            match expire(self, true) {
+                Ok(()) => {}
+                // Any other stored-input failure in the expiry write:
+                // retry once without the status card so the delivery
+                // still expires and later deliveries still process.
+                Err(error) if error.is_stored_input() => expire(self, false)?,
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }
@@ -851,7 +900,16 @@ impl Store {
                     [],
                     |r| r.get(0),
                 )?;
-                let views = interactive::candidate_views(self.read(), draft, revision)?;
+                // The reservation already committed (part is
+                // `sending` with a live attempt): a stored-input
+                // failure deriving the carousel must not strand it
+                // with no task (N4). Fall back to the plain keyboard;
+                // text commands still review the draft.
+                let views = match interactive::candidate_views(self.read(), draft, revision) {
+                    Ok(views) => views,
+                    Err(error) if error.is_stored_input() => None,
+                    Err(error) => return Err(error),
+                };
                 let viewing = views
                     .as_ref()
                     .map(|views| &views[interactive::current_index(views)]);
@@ -1188,5 +1246,58 @@ mod medium_tests {
             )
             .unwrap();
         assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn expire_deliveries_status_failure_does_not_roll_back_expiry() {
+        // R5: status() inside the expiry transaction could fail on
+        // stored input (the audit's oversized-namespace shape is
+        // CHECK-constrained to 16 chars in schema, so this uses a
+        // corrupt telegram_json identity, which status() parses),
+        // rolling the expiry back so every turn errored on the same
+        // delivery row.
+        let (_root, mut store, clock) = crate::telegram::review::medium_tests::ready_store();
+        let at = clock.now_utc().timestamp_millis();
+        store
+            .telegram_setup(
+                &Identity {
+                    bot_id: 99,
+                    destination: "synthetic-destination".into(),
+                },
+                at,
+            )
+            .unwrap();
+        store
+            .read()
+            .execute(
+                "UPDATE service_state SET telegram_json='{\"identity\":42}'",
+                [],
+            )
+            .unwrap();
+        let expires: i64 = store
+            .read()
+            .query_row(
+                "SELECT expires_at FROM outbox_deliveries WHERE package_purpose='review'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        store.expire_telegram_deliveries(expires + 1).unwrap();
+        let delivery_state: String = store
+            .read()
+            .query_row(
+                "SELECT state FROM outbox_deliveries WHERE package_purpose='review'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(delivery_state, "expired");
+        let lifecycle: String = store
+            .read()
+            .query_row("SELECT lifecycle FROM drafts WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(lifecycle, "expired");
+        // Repeat turns are stable, not an error loop.
+        store.expire_telegram_deliveries(expires + 2).unwrap();
     }
 }

@@ -286,9 +286,12 @@ impl ShortPostValidator {
             }
         }
         for delivered in &context.delivered {
+            // Exact normalized match (ARCH 8.2): the stored hash may be
+            // the raw content hash or the normalized-copy hash, so a
+            // case/whitespace/punctuation variant still duplicates.
             if delivered.format == "short"
                 && delivered.lane == brief.lane()
-                && delivered.hash == r.candidate_hash
+                && text::copy_matches_delivered_hash(&copy.text, &delivered.hash)
             {
                 r.reject("SP-DUPLICATE","copy",full.clone(),format!("Already delivered as revision {}; return that revision instead of sending again.",delivered.revision_id));
             }

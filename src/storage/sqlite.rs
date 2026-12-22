@@ -103,6 +103,7 @@ impl StateLock {
             "x-alpha.sqlite3-wal",
             "x-alpha.sqlite3-shm",
             "run.lock",
+            "maintenance.lock",
         ] {
             reject_file_alias(&directory.join(name))?;
         }
@@ -113,6 +114,35 @@ impl StateLock {
             _file: file,
             directory,
         })
+    }
+}
+/// Shared/exclusive maintenance gate (D09): inbox writers hold the shared
+/// side across their check-then-commit window; restore holds the exclusive
+/// side across copy, inventory, and rename. A writer that arrives during
+/// restore is rejected (`Blocked`), never silently lost, and a restore that
+/// arrives while a writer is mid-commit is likewise rejected for retry.
+/// This is deliberately separate from `StateLock`, which the controller
+/// holds for its whole lifetime and CLI writers must not need.
+pub struct MaintenanceGate {
+    _file: File,
+}
+impl MaintenanceGate {
+    fn open(directory: &Path) -> Result<File, StoreError> {
+        let path = directory.join("maintenance.lock");
+        reject_file_alias(&path)?;
+        let file = private_file(&path)?;
+        reject_file_alias(&path)?;
+        Ok(file)
+    }
+    pub(crate) fn shared(directory: &Path) -> Result<Self, StoreError> {
+        let file = Self::open(directory)?;
+        file.try_lock_shared().map_err(|_| StoreError::Blocked)?;
+        Ok(Self { _file: file })
+    }
+    pub(crate) fn exclusive(directory: &Path) -> Result<Self, StoreError> {
+        let file = Self::open(directory)?;
+        file.try_lock().map_err(|_| StoreError::Blocked)?;
+        Ok(Self { _file: file })
     }
 }
 /// Live database and recovery files must have one canonical filesystem identity.
@@ -146,33 +176,85 @@ pub(crate) fn check_mode(path: &Path, mode: u32) -> Result<(), StoreError> {
     Ok(())
 }
 pub fn private_directory(path: &Path) -> Result<(), StoreError> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+    // Create missing components one at a time and stamp each newly created
+    // directory 0700 explicitly: the creation mode alone is masked by the
+    // ambient umask, so `init` under a restrictive umask would otherwise
+    // produce a state directory its own mode check then rejects. Existing
+    // directories are never silently chmodded; they must already be 0700.
+    let mut missing = Vec::new();
+    let mut cursor = Some(path);
+    while let Some(component) = cursor {
+        if component.as_os_str().is_empty() || component.exists() {
+            break;
+        }
+        missing.push(component.to_path_buf());
+        cursor = component.parent();
     }
-    builder.create(path)?;
+    for component in missing.iter().rev() {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(component) {
+            Ok(()) => set_exact_mode(component, 0o700)?,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     check_mode(path, 0o700)
 }
+#[cfg(unix)]
+fn set_exact_mode(path: &Path, mode: u32) -> Result<(), StoreError> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+#[cfg(not(unix))]
+fn set_exact_mode(_path: &Path, _mode: u32) -> Result<(), StoreError> {
+    Ok(())
+}
 pub(crate) fn private_file(path: &Path) -> Result<File, StoreError> {
+    let existed = fs::symlink_metadata(path).is_ok();
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
+        // Never follow a symlink into a private state/export file: a planted
+        // link must fail here, not truncate its target.
+        #[cfg(target_os = "linux")]
+        options.custom_flags(0o400000); // O_NOFOLLOW
+        #[cfg(target_os = "macos")]
+        options.custom_flags(0x0100); // O_NOFOLLOW
     }
     let file = options.open(path)?;
+    if !existed {
+        // Creation mode is umask-masked; stamp newly created files exactly.
+        set_exact_mode(path, 0o600)?;
+    }
     check_mode(path, 0o600)?;
     Ok(file)
+}
+/// Open a database file whose schema is not trusted (backup/restore/read
+/// paths): `trusted_schema=OFF` so stored schema objects cannot invoke
+/// application functions, set before any schema-touching query.
+pub(crate) fn open_untrusted(path: &Path, read_only: bool) -> Result<Connection, StoreError> {
+    let connection = if read_only {
+        Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+    } else {
+        Connection::open(path)?
+    };
+    connection.execute_batch("PRAGMA trusted_schema=OFF;")?;
+    Ok(connection)
 }
 pub(crate) fn writer(path: &Path) -> Result<Connection, StoreError> {
     private_file(path)?;
     let connection = Connection::open(path)?;
     connection.busy_timeout(Duration::from_secs(5))?;
-    connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA wal_autocheckpoint=1000; PRAGMA trusted_schema=OFF;")?;
+    connection.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA wal_autocheckpoint=1000;")?;
     verify_settings(&connection)?;
     Ok(connection)
 }
@@ -192,7 +274,7 @@ pub fn reader(directory: &Path) -> Result<Connection, StoreError> {
     let c =
         Connection::open_with_flags(directory.join(DATABASE), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     c.busy_timeout(Duration::from_secs(5))?;
-    c.execute_batch("PRAGMA query_only=ON; PRAGMA foreign_keys=ON;")?;
+    c.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA foreign_keys=ON;")?;
     super::migrations::verify(&c)?;
     Ok(c)
 }
@@ -305,6 +387,51 @@ impl Store {
             .optional()?;
         Ok(tokens.unwrap_or(0).max(0) as u64)
     }
+    /// Persisted billing signal for re-arming a provider adapter after
+    /// restart: the latest completed model attempt for `model` (bounded
+    /// scan of the newest 50 completed attempts, so a provider/model
+    /// switch does not inherit another model's signal) either errored
+    /// FREE_TIER_INELIGIBLE or reported a positive cost. A later free
+    /// attempt for the same model clears the signal, which is the only
+    /// recovery path; an unparseable latest record fails closed.
+    pub fn provider_billing_blocked(&self, model: &str) -> Result<bool, StoreError> {
+        use crate::{editorial::journal::ReceivedAttempt, providers::ProviderCode};
+        let rows: Vec<(String, String)> = self
+            .connection
+            .prepare(
+                "SELECT request_json, response_json FROM attempts \
+                 WHERE operation='model' AND response_json IS NOT NULL \
+                 ORDER BY id DESC LIMIT 50",
+            )?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        for (request_json, response_json) in rows {
+            let request: Value = serde_json::from_str(&request_json)?;
+            if request["request"]["selected_model"].as_str() != Some(model) {
+                continue;
+            }
+            let value: Value = serde_json::from_str(&response_json)?;
+            let Ok(received) = serde_json::from_value::<ReceivedAttempt>(value["received"].clone())
+            else {
+                // Latest record for this model cannot be read: fail
+                // closed rather than assume eligibility.
+                return Ok(true);
+            };
+            let positive_cost = received
+                .response()
+                .and_then(|response| response.reported_cost_usd)
+                .is_some_and(|cost| cost > rust_decimal::Decimal::ZERO);
+            let ineligible = matches!(
+                &received,
+                ReceivedAttempt::Error(error) if error.code == ProviderCode::FreeTierIneligible
+            );
+            return Ok(ineligible || positive_cost);
+        }
+        Ok(false)
+    }
+    /// Test convenience wrapper; production passes the adapter
+    /// ceiling via `save_completion_result_with_ceiling`.
+    #[cfg(test)]
     pub(crate) fn save_completion_result(
         &mut self,
         job: &super::repository::Job,
@@ -312,6 +439,22 @@ impl Store {
         received: &crate::editorial::journal::ReceivedAttempt,
         provider: &str,
         now: i64,
+    ) -> Result<bool, StoreError> {
+        self.save_completion_result_with_ceiling(job, attempt, received, provider, now, None)
+    }
+    /// `output_ceiling` is the adapter ceiling the dispatch guard clamped
+    /// its estimate with (`Settings.provider.max_output_tokens()`); the
+    /// unknown-outcome estimate below must clamp identically or it charges
+    /// a different worst case than the guard admitted. `None` falls back
+    /// to the default ceiling, which matches an unconfigured guard.
+    pub(crate) fn save_completion_result_with_ceiling(
+        &mut self,
+        job: &super::repository::Job,
+        attempt: i64,
+        received: &crate::editorial::journal::ReceivedAttempt,
+        provider: &str,
+        now: i64,
+        output_ceiling: Option<u32>,
     ) -> Result<bool, StoreError> {
         use crate::{
             editorial::journal::ReceivedAttempt,
@@ -349,9 +492,14 @@ impl Store {
             ReceivedAttempt::Error(error) => error.certainty,
             ReceivedAttempt::Response(_) => DeliveryCertainty::ResponseReceived,
         };
-        let day_wib = crate::clock::wib_day(now).unwrap_or_default();
         self.write(now, "candidate_saved", Some(job.id), json!({"attempt":attempt,"raw_hash":crate::domain::ids::content_hash(received.raw())}), |tx| {
-            let expected: i64 = tx.query_row("SELECT expected_version FROM attempts WHERE id=?1 AND job_id=?2", params![attempt, job.id], |r| r.get(0))?;
+            let (expected, started_at): (i64, i64) = tx.query_row("SELECT expected_version,started_at FROM attempts WHERE id=?1 AND job_id=?2", params![attempt, job.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            // Charge the WIB day the attempt was dispatched (the day the
+            // budget guard admitted it against), not the completion day:
+            // a 23:59 dispatch completing after WIB midnight must not
+            // pre-spend the next day's budget.
+            let day_wib = crate::clock::wib_day(started_at)
+                .unwrap_or_else(|| crate::clock::wib_day(now).unwrap_or_default());
             let current: i64 = tx.query_row("SELECT state_version FROM jobs WHERE id=?1", [job.id], |r| r.get(0))?;
             let response = received.response();
             let certainty_name = match certainty { DeliveryCertainty::NotDispatched => "not_dispatched", DeliveryCertainty::OutcomeUnknown => "outcome_unknown", DeliveryCertainty::ResponseReceived => "response_received" };
@@ -375,10 +523,12 @@ impl Store {
                 }
                 // Daily token accounting for the local budget guard. Reported
                 // usage wins; a dispatched attempt without usage counts a
-                // worst-case estimate from its persisted request only when
-                // consumption is genuinely unknown (outcome unknown, or a
-                // 2xx body without usage). Known refusals charge nothing and
-                // count zero, so an outage cannot exhaust the local budget.
+                // worst-case estimate from its persisted request on every
+                // dispatched outcome -- including non-2xx, where generation
+                // may still have run -- mirroring the adapter's own
+                // counting so the persisted seed cannot under-count the
+                // in-memory guard after a restart. Only a not-dispatched
+                // attempt (never sent) counts zero.
                 let counted_tokens = response.and_then(|r| {
                     let parts = r
                         .usage
@@ -388,15 +538,7 @@ impl Store {
                     let total = r.usage.total_tokens.unwrap_or(0);
                     (parts > 0 || total > 0).then(|| parts.max(total))
                 });
-                let estimate_unknown = match received {
-                    ReceivedAttempt::Response(_) => true,
-                    ReceivedAttempt::Error(error) => {
-                        error.certainty == DeliveryCertainty::OutcomeUnknown
-                            || error
-                                .http_status
-                                .is_some_and(|status| (200..300).contains(&status))
-                    }
-                };
+                let estimate_unknown = certainty != DeliveryCertainty::NotDispatched;
                 let counted_tokens = match counted_tokens {
                     Some(tokens) => Some(tokens),
                     None if estimate_unknown => {
@@ -409,16 +551,31 @@ impl Store {
                         let request: Option<crate::providers::CompletionRequest> =
                             serde_json::from_value(value["request"].clone()).ok();
                         Some(request.map_or(0, |request| {
+                            // Clamp exactly as the dispatch guard did:
+                            // min(request ceiling, adapter ceiling). The
+                            // persisted request carries the unclamped
+                            // prompt ceiling (8192 for Persona), which
+                            // would overcharge vs the admitted estimate.
+                            let ceiling = output_ceiling.unwrap_or(
+                                if provider == crate::config::ProviderName::Inferway.as_str() {
+                                    crate::config::DEFAULT_PROVIDER_MAX_OUTPUT_TOKENS
+                                } else {
+                                    u32::MAX
+                                },
+                            );
                             (request.system_instruction.len()
                                 + request.user_evidence.len()) as u64
-                                + u64::from(request.max_output_tokens)
+                                + u64::from(request.max_output_tokens.min(ceiling))
                         }))
                     }
                     None => None,
                 };
                 if let Some(tokens) = counted_tokens.filter(|tokens| *tokens > 0) {
+                    // Saturating addition: a huge reported usage must pin
+                    // the counter at i64::MAX, not overflow SQLite integer
+                    // arithmetic and fail the whole completion save.
                     tx.execute(
-                        "INSERT INTO provider_token_usage(day_wib,provider,tokens) VALUES(?1,?2,?3) ON CONFLICT(day_wib,provider) DO UPDATE SET tokens=tokens+excluded.tokens",
+                        "INSERT INTO provider_token_usage(day_wib,provider,tokens) VALUES(?1,?2,?3) ON CONFLICT(day_wib,provider) DO UPDATE SET tokens=CASE WHEN tokens>9223372036854775807-excluded.tokens THEN 9223372036854775807 ELSE tokens+excluded.tokens END",
                         params![day_wib, provider, tokens.min(i64::MAX as u64) as i64],
                     )?;
                 }
@@ -703,13 +860,27 @@ pub(crate) mod medium_tests {
             )
             .unwrap());
         assert_eq!(store.provider_tokens_today("inferway", &day).unwrap(), 1852);
-        // A known refusal (402) counts zero.
+        let request = CompletionRequest {
+            attempt_id: "9".into(),
+            selected_model: "qwen/qwen4-35b-a3b-uncensored".into(),
+            system_instruction: "s".repeat(100),
+            user_evidence: "e".repeat(50),
+            expected_schema: LogicalSchema {
+                name: "short_plan".into(),
+                version: 1,
+            },
+            max_output_tokens: 4000,
+            deadline: chrono::DateTime::from_timestamp_millis(now + 3_600_000).unwrap(),
+        };
+        // A non-2xx refusal without usage counts the conservative
+        // estimate, mirroring the adapter: generation may still have
+        // run, so the persisted seed must not under-count.
         let current = store.job(job).unwrap();
         let attempt = store
             .reserve_operation(
                 Some(&current),
                 Operation::ModelPost,
-                json!({}),
+                serde_json::to_value(&request).unwrap(),
                 now + 60_000,
                 8,
                 6000,
@@ -731,21 +902,18 @@ pub(crate) mod medium_tests {
                 now + 60_000,
             )
             .unwrap());
-        assert_eq!(store.provider_tokens_today("inferway", &day).unwrap(), 1852);
-        // An unknown outcome counts the worst-case estimate from the
-        // persisted request (input bytes + output ceiling).
-        let request = CompletionRequest {
-            attempt_id: "9".into(),
-            selected_model: "qwen/qwen4-35b-a3b-uncensored".into(),
-            system_instruction: "s".repeat(100),
-            user_evidence: "e".repeat(50),
-            expected_schema: LogicalSchema {
-                name: "short_plan".into(),
-                version: 1,
-            },
-            max_output_tokens: 4000,
-            deadline: chrono::DateTime::from_timestamp_millis(now + 3_600_000).unwrap(),
-        };
+        assert_eq!(
+            store.provider_tokens_today("inferway", &day).unwrap(),
+            1852 + 150 + 4000
+        );
+        // The refusal is the persisted billing signal a restart
+        // re-arms from; another model does not inherit it.
+        assert!(store
+            .provider_billing_blocked("qwen/qwen4-35b-a3b-uncensored")
+            .unwrap());
+        assert!(!store.provider_billing_blocked("other/model").unwrap());
+        // An unknown outcome counts the same worst-case estimate from
+        // the persisted request (input bytes + output ceiling).
         let current = store.job(job).unwrap();
         let attempt = store
             .reserve_operation(
@@ -774,7 +942,7 @@ pub(crate) mod medium_tests {
             .unwrap());
         assert_eq!(
             store.provider_tokens_today("inferway", &day).unwrap(),
-            1852 + 150 + 4000
+            1852 + 2 * (150 + 4000)
         );
         // Other providers and days are separate counters.
         assert_eq!(store.provider_tokens_today("coarena", &day).unwrap(), 0);
@@ -783,6 +951,145 @@ pub(crate) mod medium_tests {
                 .provider_tokens_today("inferway", "2026-12-17")
                 .unwrap(),
             0
+        );
+    }
+
+    #[test]
+    fn token_charge_uses_dispatch_wib_day_and_clamped_estimate() {
+        let root = tempfile::tempdir().unwrap();
+        // Dispatch 2026-12-16T16:59Z = 23:59 WIB Dec 16; completion
+        // 17:19Z = 00:19 WIB Dec 17. Charge must land on Dec 16.
+        let dispatch = "2026-12-16T16:59:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap()
+            .timestamp_millis();
+        let completion = dispatch + 20 * 60_000;
+        assert_eq!(crate::clock::wib_day(dispatch).unwrap(), "2026-12-16");
+        assert_eq!(crate::clock::wib_day(completion).unwrap(), "2026-12-17");
+        let mut store = Store::open(&root.path().join("state"), dispatch).unwrap();
+        let job = store
+            .write(dispatch, "test_job", None, json!({}), |tx| {
+                super::super::repository::admit(tx, dispatch, "short", "market", None, None, None)
+            })
+            .unwrap();
+        // Persona-shaped request: unclamped 8192 ceiling, guard clamped
+        // to the 4000 default. Unknown outcome charges input + 4000.
+        let request = CompletionRequest {
+            attempt_id: "1".into(),
+            selected_model: "qwen/qwen4-35b-a3b-uncensored".into(),
+            system_instruction: "s".repeat(100),
+            user_evidence: "e".repeat(50),
+            expected_schema: LogicalSchema {
+                name: "persona_plan".into(),
+                version: 1,
+            },
+            max_output_tokens: 8192,
+            deadline: chrono::DateTime::from_timestamp_millis(completion).unwrap(),
+        };
+        let current = store.job(job).unwrap();
+        let attempt = store
+            .reserve_operation(
+                Some(&current),
+                Operation::ModelPost,
+                serde_json::to_value(&request).unwrap(),
+                dispatch,
+                8,
+                6000,
+            )
+            .unwrap();
+        let unknown = ProviderError::new(
+            ProviderCategory::Transport,
+            ProviderCode::Transport,
+            DeliveryCertainty::OutcomeUnknown,
+        );
+        let current = store.job(job).unwrap();
+        assert!(store
+            .save_completion_result(
+                &current,
+                attempt,
+                &ReceivedAttempt::Error(unknown),
+                "inferway",
+                completion,
+            )
+            .unwrap());
+        assert_eq!(
+            store
+                .provider_tokens_today("inferway", "2026-12-16")
+                .unwrap(),
+            150 + 4000
+        );
+        assert_eq!(
+            store
+                .provider_tokens_today("inferway", "2026-12-17")
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn token_usage_addition_saturates_instead_of_overflowing() {
+        let root = tempfile::tempdir().unwrap();
+        let now = 1_797_390_000_000;
+        let day = crate::clock::wib_day(now).unwrap();
+        let mut store = Store::open(&root.path().join("state"), now).unwrap();
+        let job = store
+            .write(now, "test_job", None, json!({}), |tx| {
+                super::super::repository::admit(tx, now, "short", "market", None, None, None)
+            })
+            .unwrap();
+        store
+            .write(now, "test_seed", None, json!({}), |tx| {
+                tx.execute(
+                    "INSERT INTO provider_token_usage(day_wib,provider,tokens) VALUES(?1,'inferway',9223372036854775800)",
+                    [&day],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let response = CompletionResponse {
+            raw_response: PrivateBytes::new(b"{}".to_vec()),
+            assistant_content: "{}".into(),
+            returned_model: "qwen/qwen4-35b-a3b-uncensored".into(),
+            provider_request_id: None,
+            finish: FinishCategory::Complete,
+            usage: TokenUsage {
+                input_tokens: Some(u64::MAX),
+                output_tokens: Some(u64::MAX),
+                total_tokens: Some(u64::MAX),
+                reasoning_tokens: None,
+            },
+            reported_cost_usd: None,
+            estimated_cost_usd: None,
+            elapsed: Duration::ZERO,
+            effective_output_tokens: 4000,
+            allowance_reduced: false,
+            metadata: ResponseMetadata::default(),
+        };
+        let current = store.job(job).unwrap();
+        let attempt = store
+            .reserve_operation(
+                Some(&current),
+                Operation::ModelPost,
+                json!({}),
+                now,
+                8,
+                6000,
+            )
+            .unwrap();
+        let current = store.job(job).unwrap();
+        // Must not fail the completion save on integer overflow.
+        assert!(store
+            .save_completion_result(
+                &current,
+                attempt,
+                &ReceivedAttempt::Response(Box::new(response)),
+                "inferway",
+                now,
+            )
+            .unwrap());
+        assert_eq!(
+            store.provider_tokens_today("inferway", &day).unwrap(),
+            i64::MAX as u64
         );
     }
 }

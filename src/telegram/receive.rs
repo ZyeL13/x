@@ -163,7 +163,10 @@ impl Store {
                 else if ignored {counter(tx,"x_alpha_telegram_ignored_total","",1)?;}
                 highest=Some(highest.map_or(id,|old:i64|old.max(id)));
             }
-            let mut tg=state(tx)?;tg.last_poll=Some("success".into());tg.last_poll_at=Some(now);tg.poll_attempts=0;tg.poll_due=now+1000;
+            // A successful poll is recovery: clear any stale blocked
+            // flag (e.g. persisted by an older binary after a 409) so
+            // polling cannot stay stopped after it demonstrably works.
+            let mut tg=state(tx)?;tg.last_poll=Some("success".into());tg.last_poll_at=Some(now);tg.poll_attempts=0;tg.poll_blocked=false;tg.poll_due=now+1000;
             if let Some(highest)=highest{
                 let previous:Option<i64>=tx.query_row("SELECT telegram_offset FROM service_state",[],|r|r.get(0))?;
                 let next=if tg.idle_cursor{highest+1}else{previous.unwrap_or(0).max(highest+1)};
@@ -344,6 +347,58 @@ mod medium_tests {
             serde_json::from_slice::<Value>(&retained).unwrap(),
             authorized
         );
+    }
+
+    #[test]
+    fn poll_409_backs_off_bounded_and_success_clears_poll_blocked() {
+        // M3: repeated getUpdates 409s schedule bounded retries and
+        // never set poll_blocked; a later successful batch clears a
+        // stale blocked flag and resets the attempt count.
+        let root = tempfile::tempdir().unwrap();
+        let now = fixtures::now().timestamp_millis();
+        let mut store = Store::open(&root.path().join("state"), now).unwrap();
+        store
+            .telegram_setup(
+                &Identity {
+                    bot_id: 99,
+                    destination: "synthetic-destination".into(),
+                },
+                now,
+            )
+            .unwrap();
+        let mut error = TelegramError::new(
+            "REJECTED",
+            FailureKind::WebhookConflict,
+            DeliveryCertainty::ResponseReceived,
+        );
+        error.http_status = Some(409);
+        for attempt in 1..=4 {
+            store.telegram_read_failed(&error, false, now).unwrap();
+            let tg = state(store.read()).unwrap();
+            assert!(!tg.poll_blocked, "409 must not block polling");
+            assert_eq!(tg.poll_attempts, attempt);
+            assert!(
+                (now + 5_000..=now + 72_000).contains(&tg.poll_due),
+                "bounded backoff, due={}",
+                tg.poll_due
+            );
+        }
+        // Stale blocked flag persisted by an older binary: the next
+        // successful poll clears it.
+        store
+            .read()
+            .execute(
+                "UPDATE service_state SET telegram_json=json_set(telegram_json,'$.poll_blocked',json('true'))",
+                [],
+            )
+            .unwrap();
+        assert!(state(store.read()).unwrap().poll_blocked);
+        store
+            .telegram_batch(99, &UpdateBatch { updates: vec![] }, now + 1000)
+            .unwrap();
+        let tg = state(store.read()).unwrap();
+        assert!(!tg.poll_blocked);
+        assert_eq!(tg.poll_attempts, 0);
     }
 
     #[test]

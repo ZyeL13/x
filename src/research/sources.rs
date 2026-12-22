@@ -195,11 +195,18 @@ pub fn bounded_get(url: &str, user_agent: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Collapse whitespace and truncate to `max_chars` at a word boundary.
+/// Truncation is marked with a trailing "..." inside the bound, never
+/// silent: a reader (or the Persona prompt) can tell the text was cut
+/// instead of treating a severed sentence as complete.
 pub fn truncate_chars(text: &str, max_chars: usize) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= max_chars {
         return collapsed;
     }
+    if max_chars <= 3 {
+        return collapsed.chars().take(max_chars).collect();
+    }
+    let budget = max_chars - 3;
     let mut out = String::new();
     for word in collapsed.split(' ') {
         let extra = if out.is_empty() {
@@ -207,7 +214,7 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
         } else {
             word.chars().count() + 1
         };
-        if out.chars().count() + extra > max_chars {
+        if out.chars().count() + extra > budget {
             break;
         }
         if !out.is_empty() {
@@ -216,9 +223,25 @@ pub fn truncate_chars(text: &str, max_chars: usize) -> String {
         out.push_str(word);
     }
     if out.is_empty() {
-        out = collapsed.chars().take(max_chars).collect();
+        out = collapsed.chars().take(budget).collect();
     }
+    out.push_str("...");
     out
+}
+
+/// True when a human-intake field carries an example-file marker:
+/// an attesting actor named `EXAMPLE...` or the literal phrase
+/// "EXAMPLE ONLY". Example entries must never ship as real attested
+/// trends/observations/opportunities; adapters and import validation
+/// refuse them whole (fail closed). A mere mention of the word
+/// "example" in prose is not a marker.
+pub fn is_example_marker(actor: Option<&str>, texts: &[&str]) -> bool {
+    if actor.is_some_and(|actor| actor.trim().to_ascii_uppercase().starts_with("EXAMPLE")) {
+        return true;
+    }
+    texts
+        .iter()
+        .any(|text| text.to_ascii_uppercase().contains("EXAMPLE ONLY"))
 }
 
 /// Normalized comparison text: lowercase alphanumeric words, single spaces.
@@ -244,8 +267,10 @@ pub fn title_jaccard(a: &str, b: &str) -> f64 {
             .collect::<std::collections::BTreeSet<_>>()
     };
     let (a, b) = (set(a), set(b));
-    if a.is_empty() && b.is_empty() {
-        return 1.0;
+    if a.is_empty() || b.is_empty() {
+        // Punctuation-only titles carry no topic words; absence of
+        // evidence is not identity, so they never saturate each other.
+        return 0.0;
     }
     let union = a.union(&b).count();
     if union == 0 {

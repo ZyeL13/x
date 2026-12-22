@@ -350,7 +350,13 @@ impl ShortPostPipeline {
                 .delivered
                 .iter()
                 .find(|d| {
-                    d.format == "short" && d.lane == brief.lane() && d.hash == report.candidate_hash
+                    d.format == "short"
+                        && d.lane == brief.lane()
+                        && rendered.as_ref().is_some_and(|copy| {
+                            crate::editorial::primitives::text::copy_matches_delivered_hash(
+                                &copy.text, &d.hash,
+                            )
+                        })
                 })
                 .map(|d| d.revision_id.clone())
                 .unwrap_or_default();

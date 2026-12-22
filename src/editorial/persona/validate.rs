@@ -30,8 +30,23 @@ pub const PERSONA_POLICY: &str =
 /// rejection of the wording).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveredHash {
+    /// Raw content hash of the delivered copy.
     pub hash: String,
+    /// Hash of the normalized delivered copy (ARCH 8.2 exact
+    /// normalized match): case/whitespace/punctuation variants of the
+    /// delivered copy duplicate against this. Empty for legacy records
+    /// built from a raw hash alone; those match exactly only.
+    pub normalized_hash: String,
     pub revision_id: String,
+}
+impl DeliveredHash {
+    pub fn from_copy(copy: &str, revision_id: impl Into<String>) -> Self {
+        Self {
+            hash: content_hash(copy.as_bytes()),
+            normalized_hash: text::normalized_copy_hash(copy),
+            revision_id: revision_id.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -71,9 +86,7 @@ impl PersonaContext {
 const DATE_WORDS: &[&str] = &[
     "january",
     "february",
-    "march",
     "april",
-    "may",
     "june",
     "july",
     "august",
@@ -122,11 +135,41 @@ fn persona_policy_hash() -> String {
             .iter()
             .map(|s| format!("cultivation-banned:{s}")),
     );
+    // The number/date/currency word lists are enforced policy too;
+    // excluding them made the hash blind to changes in those rules.
+    fields.extend(policy::NUMBER_WORDS.iter().map(|s| format!("number:{s}")));
+    fields.extend(DATE_WORDS.iter().map(|s| format!("date:{s}")));
+    fields.extend(CURRENCY_WORDS.iter().map(|s| format!("currency:{s}")));
     ordered_hash(fields)
 }
 
 fn normalized(text: &str) -> String {
     memory::normalize_text(text)
+}
+
+/// Spans of "May"/"March" used as month names: capitalized, not
+/// sentence-initial, and preceded by a time word. Lowercase modal
+/// "may" and verb "march" never match.
+fn month_word_spans(sentence: &str) -> Vec<Range<usize>> {
+    const TIME_WORDS: &[&str] = &[
+        "in", "last", "next", "this", "early", "late", "since", "until", "before", "after",
+        "during", "by",
+    ];
+    let tokens = policy::tokens(sentence);
+    let mut spans = Vec::new();
+    for (index, span) in tokens.iter().enumerate() {
+        let word = &sentence[span.clone()];
+        if (word == "May" || word == "March") && index > 0 {
+            let previous = &sentence[tokens[index - 1].clone()];
+            if TIME_WORDS
+                .iter()
+                .any(|time| previous.eq_ignore_ascii_case(time))
+            {
+                spans.push(span.clone());
+            }
+        }
+    }
+    spans
 }
 
 pub struct PersonaValidator;
@@ -446,6 +489,19 @@ impl PersonaValidator {
                     );
                 }
             }
+            // "may"/"march" are modal/verb far more often than months
+            // in commentary; only the month-shaped uses are dates:
+            // capitalized May/March after a time preposition or
+            // determiner ("in May", "last March"), never sentence
+            // initial or lowercase modal/verb use.
+            for span in month_word_spans(sentence) {
+                r.reject(
+                    "PE-NUMBERS",
+                    field.clone(),
+                    span,
+                    "Remove dates and currency words from commentary; facts come only from the bound frame.",
+                );
+            }
             for (at, c) in sentence.char_indices() {
                 if c == '"' {
                     r.reject(
@@ -738,9 +794,14 @@ impl PersonaValidator {
             );
         }
 
-        // PE-DUPLICATE
+        // PE-DUPLICATE: exact normalized match (ARCH 8.2), not only
+        // raw-byte equality.
         for delivered in &context.delivered {
-            if delivered.hash == r.candidate_hash {
+            if delivered.hash == r.candidate_hash
+                || (!delivered.normalized_hash.is_empty()
+                    && delivered.normalized_hash == text::normalized_copy_hash(&copy.text)
+                    && !text::normalize_copy(&copy.text).is_empty())
+            {
                 r.reject(
                     "PE-DUPLICATE",
                     "copy",
@@ -787,9 +848,11 @@ impl PersonaValidator {
     }
 
     /// A failure is repairable only when a new model call could fix it:
-    /// schema, voice, length, sentences, charset, category, verdict, and
-    /// context-score problems. Duplicate and currentness failures are not
-    /// repairable by rewriting.
+    /// schema, voice, length, sentences, charset, category, verdict,
+    /// context-score, and frame-choice (PE-FACTS: naming the wrong
+    /// frame, or a frame on a commentary-only brief) problems.
+    /// Duplicate and currentness failures are not repairable by
+    /// rewriting that candidate.
     pub fn repairable(report: &ValidationReport) -> bool {
         !report.passed
             && !report.violations.is_empty()

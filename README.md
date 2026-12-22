@@ -169,7 +169,7 @@ Setelah aksi selesai, pesan controls berubah jadi status akhir dan tombolnya hil
 Cara lama tetap jalan: reply ke pesan bot yang sesuai dengan `approve`, `reject <alasan>`, `edit` diikuti seluruh teks pengganti, `regenerate` (membuat siklus research baru), atau `promote <candidate-id>`.
 Perintah bot lain (hanya dari akun lo di chat pribadi itu): `/status` untuk ringkasan controller, provider, budget hari ini, antrean, dan jadwal siklus berikutnya; `/queue` untuk daftar draft yang menunggu review beserta umurnya; `/cycle` untuk menjalankan satu siklus research manual sekarang — kalau ada siklus yang sedang jalan, budget habis, atau provider belum siap, bot menjawab alasannya dan tidak memaksa jalan.
 Approve menyatakan: suaranya terasa seperti lo, referensi kultivasinya natural, maknanya cocok dengan sumber, bebas hype/prediksi/nasihat finansial, dan masih relevan waktunya.
-Approve baru diterima setelah paket terkirim lengkap dan brief masih segar. Status `ready` berarti siap lo salin sendiri.
+Approve baru diterima setelah paket terkirim lengkap dan brief masih segar. Draft yang sudah terkirim bisa di-approve selama 4 jam sejak pengiriman selesai; lewat dari itu draft kedaluwarsa. Kalau peluang di katalog dicabut atau isinya berubah setelah draft dibuat, draft itu juga berhenti bisa di-approve walaupun 4 jamnya belum habis. Status `ready` berarti siap lo salin sendiri.
 Salin body teksnya, lepaskan header review, lalu paste ke X. Setelah lo membagikannya, reply `shared` — boleh sekalian URL post-nya, misalnya `shared https://x.com/.../status/...`, supaya tercatat.
 
 Alternatif lewat CLI, pilih **satu aksi** sesuai keputusan; gunakan revision terbaru dari `show`:

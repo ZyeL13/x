@@ -145,7 +145,7 @@ fn four_paths_reach_only_their_own_validator_with_both_phase3_fake_adapters() {
                 article.revision.as_ref().unwrap(),
             ] {
                 assert_eq!(revision.state, AutomatedState::Validated);
-                assert_eq!(revision.checklist.checks.len(), 4);
+                assert_eq!(revision.checklist.checks.len(), 5);
                 assert!(revision.report.passed);
             }
             let names = h

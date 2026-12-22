@@ -964,7 +964,8 @@ fn held_funds_count_against_the_daily_budget() {
     let mut h = native_quota(NATIVE_KEY, &serde_json::to_vec(&limits).unwrap());
     let quota = h.adapter.quota_snapshot();
     assert_eq!(quota.cost_used_today_usd, Some(Decimal::new(11, 1)));
-    assert!(quota.generation_ready());
+    // Used+held over the daily cost cap is not generation-ready.
+    assert!(!quota.generation_ready());
     let r = request(&h);
     let error = h.adapter.complete(&r).unwrap_err();
     assert_eq!(error.code, ProviderCode::DailyQuota);
@@ -1054,4 +1055,34 @@ fn cached_invalid_limits_recover_after_ttl() {
         routes(&h),
         ["/models", "/key", "/limits", "/models", "/key", "/limits"]
     );
+}
+
+#[test]
+fn extreme_decimal_quota_metadata_never_panics_and_fails_closed() {
+    // used+held near Decimal::MAX panicked on Add overflow before the
+    // magnitude bound; now the metadata is invalid and not ready.
+    let huge = "79228162514264337593543950335"; // Decimal::MAX
+    let mut limits: Value = serde_json::from_slice(NATIVE_LIMITS).unwrap();
+    limits["data"]["today"]["used_usd"] = json!(huge);
+    limits["data"]["today"]["held_usd"] = json!(huge);
+    let h = native_quota(NATIVE_KEY, &serde_json::to_vec(&limits).unwrap());
+    let quota = h.adapter.quota_snapshot();
+    assert!(!quota.generation_ready());
+    assert_eq!(quota.cost_used_today_usd, None);
+
+    // Same via the key endpoint's usage_today shape.
+    let mut key: Value = serde_json::from_slice(NATIVE_KEY).unwrap();
+    if key["data"]["usage_today"].is_object() {
+        key["data"]["usage_today"]["used_usd"] = json!(huge);
+        key["data"]["usage_today"]["held_usd"] = json!(huge);
+        let h = native_quota(&serde_json::to_vec(&key).unwrap(), NATIVE_LIMITS);
+        assert!(!h.adapter.quota_snapshot().generation_ready());
+    }
+
+    // Direct arithmetic guard: checked_add saturates, never panics.
+    let max = MoneyWire::Text(huge.to_owned());
+    assert_eq!(max.decimal(), None);
+    assert_eq!(parse_decimal(huge), None);
+    assert_eq!(parse_decimal("1000000"), Some(Decimal::from(1_000_000)));
+    assert_eq!(parse_decimal("1000000.01"), None);
 }

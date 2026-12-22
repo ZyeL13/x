@@ -2,6 +2,43 @@
 use super::policy::ALLOWED_EMOJI;
 use std::ops::Range;
 
+/// Normalized comparison text for duplicate detection (ARCH section
+/// 8.2: exact *normalized* match): lowercase alphanumeric words,
+/// punctuation/emoji stripped, whitespace collapsed. Case, whitespace,
+/// and punctuation variants of the same copy normalize identically.
+pub fn normalize_copy(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if c.is_alphanumeric() {
+            out.extend(c.to_lowercase());
+        } else if !out.is_empty() && !out.ends_with(' ') {
+            out.push(' ');
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Hash of the normalized copy. Delivered-copy records that carry this
+/// hash (instead of, or in addition to, the raw content hash) match
+/// case/whitespace/punctuation variants of the delivered copy.
+pub fn normalized_copy_hash(text: &str) -> String {
+    crate::domain::ids::content_hash(normalize_copy(text).as_bytes())
+}
+
+/// True when `copy` is the delivered copy named by `delivered_hash`,
+/// where the stored hash may be the raw content hash (legacy records)
+/// or the normalized-copy hash. An empty normalized form never
+/// matches: punctuation-only copy is not a duplicate of anything.
+pub fn copy_matches_delivered_hash(copy: &str, delivered_hash: &str) -> bool {
+    if delivered_hash.is_empty() {
+        return false;
+    }
+    if crate::domain::ids::content_hash(copy.as_bytes()) == delivered_hash {
+        return true;
+    }
+    !normalize_copy(copy).is_empty() && normalized_copy_hash(copy) == delivered_hash
+}
+
 pub fn charset_spans(text: &str, allow_lf: bool) -> Vec<Range<usize>> {
     text.char_indices()
         .filter_map(|(i, c)| {

@@ -45,7 +45,18 @@ pub fn saturation_rejection(
         candidate.source_kind,
         SourceKind::Market | SourceKind::Opportunity
     );
-    for brief in prior_briefs.iter().filter(|_| !recurring_source) {
+    // R4: exempt kinds' briefs never saturate other kinds either.
+    // A market/opportunity brief is re-emitted every cycle, so letting
+    // it saturate a news/X candidate on the same URL/title would
+    // refresh the window forever and suppress a distinct story
+    // indefinitely. Only topic-kind briefs saturate topic candidates.
+    for brief in prior_briefs.iter().filter(|brief| {
+        !recurring_source
+            && !matches!(
+                brief.source_kind,
+                SourceKind::Market | SourceKind::Opportunity
+            )
+    }) {
         if brief.created_at_utc < window_start {
             continue;
         }
@@ -67,6 +78,18 @@ pub fn saturation_rejection(
         }
     }
     for other in accepted {
+        // Within-cycle duplicate detection still applies to every
+        // kind, but not across the exempt/topic boundary: a news
+        // candidate sharing an opportunity's verification URL (or the
+        // constant market URL) must not suppress the recurring-source
+        // brief this cycle, nor the reverse.
+        let other_recurring = matches!(
+            other.source_kind,
+            SourceKind::Market | SourceKind::Opportunity
+        );
+        if recurring_source != other_recurring {
+            continue;
+        }
         let same_url = candidate.url.is_some() && candidate.url == other.url;
         let similarity = title_jaccard(&candidate.title, &other.title);
         if (same_url || similarity >= config.saturation_similarity) && detail.is_empty() {
@@ -97,6 +120,13 @@ const SPECULATION_MARKERS: &[&str] = &[
     "may be",
     "possibly",
     "unconfirmed",
+    "forecast",
+    "predicted",
+    "prediction",
+    "plans to",
+    "set to",
+    "aims to",
+    "hopes to",
 ];
 const OPINION_MARKERS: &[&str] = &[
     "i think",
@@ -124,11 +154,21 @@ fn excerpt_sentences(excerpt: &str) -> Vec<String> {
     sentences
 }
 
-/// Separate facts from speculation and opinion. The verified claim is the
-/// brief's `what_happened`, anchored to the source reference (or the
-/// attesting actor); hedged excerpt sentences become speculation claims and
-/// first-person excerpt sentences become opinion claims. Neither is ever
-/// renderable as fact.
+/// Separate facts from speculation and opinion.
+///
+/// The verified claim is never a blanket label over `what_happened`:
+/// for summary kinds (news description, human-attested X/observation
+/// summary) `what_happened` is sentence-split and the speculation /
+/// opinion split applies to it exactly as to the excerpt, so a
+/// forecast sentence in a feed description is stored as speculation,
+/// not as a verified fact anchored only by URL presence. News
+/// summaries are attribution-shaped by the adapter ("<feed> reported:
+/// ..."), so the surviving verified claim asserts only that the
+/// source reported it. Templated kinds (market ledger frames,
+/// catalog entry, Reddit post-exists line) keep one verified claim:
+/// their `what_happened` is generated from bound evidence, not copied
+/// source prose. Neither speculation nor opinion is ever renderable
+/// as fact.
 pub fn split_claims(candidate: &SourceCandidate) -> Result<Vec<Claim>, String> {
     let source_ref = candidate
         .url
@@ -143,24 +183,105 @@ pub fn split_claims(candidate: &SourceCandidate) -> Result<Vec<Claim>, String> {
             SourceKind::Market => Some(MARKET_URL.to_string()),
             _ => None,
         });
-    let mut claims = vec![Claim::verified(
-        truncate_chars(&candidate.what_happened, 500),
-        source_ref,
-        None,
-    )?];
-    let mut extra = 0;
+    let templated = matches!(
+        candidate.source_kind,
+        SourceKind::Market | SourceKind::Opportunity | SourceKind::Reddit
+    );
+    let mut verified_parts: Vec<String> = Vec::new();
+    let mut extra_claims: Vec<Claim> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    // `extract_only` sentences (the excerpt) contribute speculation /
+    // opinion claims only; a factual-sounding excerpt sentence is not
+    // promoted to a verified claim on URL presence alone.
+    let classify_sentence = |sentence: &str,
+                             extract_only: bool,
+                             seen: &mut Vec<String>,
+                             verified_parts: &mut Vec<String>,
+                             extra_claims: &mut Vec<Claim>| {
+        let normalized = sentence
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+        if normalized.is_empty() || seen.contains(&normalized) {
+            return;
+        }
+        seen.push(normalized.clone());
+        if SPECULATION_MARKERS.iter().any(|m| normalized.contains(m)) {
+            if extra_claims.len() < 3 {
+                extra_claims.push(Claim::speculation(truncate_chars(sentence, 500)));
+            }
+        } else if OPINION_MARKERS.iter().any(|m| normalized.contains(m)) {
+            if extra_claims.len() < 3 {
+                extra_claims.push(Claim::opinion(truncate_chars(sentence, 500)));
+            }
+        } else if !extract_only {
+            verified_parts.push(sentence.to_string());
+        }
+    };
+    if templated {
+        verified_parts.push(truncate_chars(&candidate.what_happened, 500));
+        seen.push(
+            candidate
+                .what_happened
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase(),
+        );
+    } else {
+        let sentences = excerpt_sentences(&candidate.what_happened);
+        if sentences.is_empty() {
+            // No sentence terminator: the whole summary is one claim
+            // and still goes through the marker split.
+            let whole = candidate
+                .what_happened
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !whole.is_empty() {
+                classify_sentence(
+                    &whole,
+                    false,
+                    &mut seen,
+                    &mut verified_parts,
+                    &mut extra_claims,
+                );
+            }
+        } else {
+            for sentence in &sentences {
+                classify_sentence(
+                    sentence,
+                    false,
+                    &mut seen,
+                    &mut verified_parts,
+                    &mut extra_claims,
+                );
+            }
+        }
+    }
     for sentence in excerpt_sentences(&candidate.excerpt) {
-        if extra >= 3 {
-            break;
-        }
-        let lower = sentence.to_ascii_lowercase();
-        if SPECULATION_MARKERS.iter().any(|m| lower.contains(m)) {
-            claims.push(Claim::speculation(truncate_chars(&sentence, 500)));
-            extra += 1;
-        } else if OPINION_MARKERS.iter().any(|m| lower.contains(m)) {
-            claims.push(Claim::opinion(truncate_chars(&sentence, 500)));
-            extra += 1;
-        }
+        classify_sentence(
+            &sentence,
+            true,
+            &mut seen,
+            &mut verified_parts,
+            &mut extra_claims,
+        );
+    }
+    let mut claims = Vec::new();
+    if !verified_parts.is_empty() {
+        claims.push(Claim::verified(
+            truncate_chars(&verified_parts.join(" "), 500),
+            source_ref,
+            None,
+        )?);
+    }
+    claims.extend(extra_claims);
+    if claims.is_empty() {
+        return Err(
+            "No claim could be separated from what_happened; refusing to label it verified.".into(),
+        );
     }
     Ok(claims)
 }

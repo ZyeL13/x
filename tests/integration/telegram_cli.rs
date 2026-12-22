@@ -297,6 +297,11 @@ fn review_edit_regenerate_resend_retry_and_editable_export_use_cli_inbox() {
         .code(),
         Some(4)
     );
+    // Regenerate before rejecting: a rejected draft is terminal and
+    // regenerate must not admit a fresh provider-spend job for it
+    // (N18), so the replacement is requested while still in review.
+    succeeds(path, &["regenerate", "1"]);
+    succeeds(path, &["run", "--once"]);
     succeeds(
         path,
         &[
@@ -309,7 +314,6 @@ fn review_edit_regenerate_resend_retry_and_editable_export_use_cli_inbox() {
             "Revise the angle.",
         ],
     );
-    succeeds(path, &["regenerate", "1"]);
     succeeds(path, &["delivery", "--resend", "1"]);
     succeeds(path, &["run", "--once"]);
     let mut store =

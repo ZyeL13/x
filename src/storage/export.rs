@@ -64,6 +64,21 @@ fn refuse(destination: &Path, protected: &Path) -> StoreError {
 /// protected state file through a symlink or hard link. Runs before any file
 /// is opened for writing, so a refused export cannot truncate live state.
 fn refuse_protected(directory: &Path, path: &Path) -> Result<(), StoreError> {
+    // A symlink destination is refused outright, wherever it points:
+    // following it would truncate the target under the export's name.
+    // A hard-linked destination likewise truncates every other name.
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() {
+            return Err(refuse(path, path));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.is_file() && metadata.nlink() != 1 {
+                return Err(refuse(path, path));
+            }
+        }
+    }
     let state = fs::canonicalize(directory).map_err(|_| StoreError::Input)?;
     let resolved = resolve_destination(path)?;
     if resolved == state || resolved.starts_with(&state) {

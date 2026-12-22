@@ -11,7 +11,30 @@ use crate::{
 use rusqlite::params;
 use serde_json::json;
 
+fn record_unknown_outcome(store: &mut Store, operation: &str, now: i64) -> Result<(), StoreError> {
+    if matches!(operation, "model" | "market") {
+        store.service_outcome(
+            if operation == "model" {
+                Operation::ModelPost
+            } else {
+                Operation::MarketGet
+            },
+            Some(Failure {
+                kind: FailureKind::Transport,
+                certainty: DeliveryCertainty::OutcomeUnknown,
+                retry_after: None,
+                reset_at: None,
+            }),
+            now,
+        )?;
+    }
+    Ok(())
+}
+
 pub fn reconcile(store: &mut Store, now: i64) -> Result<(), StoreError> {
+    // A controller clock outside the representable range is systemic,
+    // not one job's stored input: fail before containing anything.
+    utc(now)?;
     let pending: Vec<(i64, Option<i64>, String)> = store
         .read()
         .prepare("SELECT id,job_id,operation FROM attempts WHERE outcome='in_flight' ORDER BY id")?
@@ -19,7 +42,27 @@ pub fn reconcile(store: &mut Store, now: i64) -> Result<(), StoreError> {
         .collect::<Result<_, _>>()?;
     for (attempt, job, operation) in pending {
         let retry = if let Some(id) = job {
-            let job = store.job(id)?;
+            // Per-job containment (R1 sibling): a job whose stored
+            // context/deadline no longer parses fails only itself; its
+            // in-flight attempt is still recorded outcome-unknown so
+            // restart does not re-enter this row forever.
+            let loaded = store.job(id).and_then(|job| {
+                let expires_at = utc(job.expires)?;
+                Ok((job, expires_at))
+            });
+            let (job, expires_at) = match loaded {
+                Ok(loaded) => loaded,
+                Err(error) if error.is_stored_input() => {
+                    store.write(now,"operation_unknown",Some(id),json!({"attempt":attempt,"operation":operation,"budget_spent":operation=="model","stored_input_invalid":true}),|tx|{
+                        tx.execute("UPDATE attempts SET outcome='outcome_unknown',certainty='outcome_unknown',finished_at=?1 WHERE id=?2",(now,attempt))?;
+                        tx.execute("UPDATE jobs SET stage='input_failed',terminal_reason='stored_input_invalid',not_before=?1,state_version=state_version+1 WHERE id=?2 AND stage NOT IN('complete','input_failed','quality_failed','expired','deduplicated','canceled')",params![now,id])?;
+                        counter(tx,"x_alpha_recovered_unknown_total","",1)?;Ok(())
+                    })?;
+                    record_unknown_outcome(store, &operation, now)?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             let op = if operation == "model" {
                 Operation::ModelPost
             } else {
@@ -37,7 +80,7 @@ pub fn reconcile(store: &mut Store, now: i64) -> Result<(), StoreError> {
                 &RetryContext {
                     operation_id: &key,
                     now: utc(now)?,
-                    expires_at: utc(job.expires)?,
+                    expires_at,
                     dispatched_attempts: if op == Operation::ModelPost {
                         job.attempts
                     } else {
@@ -61,29 +104,30 @@ pub fn reconcile(store: &mut Store, now: i64) -> Result<(), StoreError> {
             }
             counter(tx,"x_alpha_recovered_unknown_total","",1)?;Ok(())
         })?;
-        if matches!(operation.as_str(), "model" | "market") {
-            store.service_outcome(
-                if operation == "model" {
-                    Operation::ModelPost
-                } else {
-                    Operation::MarketGet
-                },
-                Some(Failure {
-                    kind: FailureKind::Transport,
-                    certainty: DeliveryCertainty::OutcomeUnknown,
-                    retry_after: None,
-                    reset_at: None,
-                }),
-                now,
-            )?;
-        }
+        record_unknown_outcome(store, &operation, now)?;
     }
     // A failed read may have been checkpointed immediately before its retry transition.
     let reads:Vec<(i64,String)>=store.read().prepare("SELECT j.id,a.response_json FROM jobs j JOIN attempts a ON a.id=j.current_attempt WHERE j.stage='fetching' AND a.outcome='failed' AND a.response_json IS NOT NULL")?.query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<Result<_,_>>()?;
     for (id, payload) in reads {
-        let value: serde_json::Value = serde_json::from_str(&payload)?;
-        let failure: Failure = serde_json::from_value(value["failure"].clone())?;
-        let job = store.job(id)?;
+        // Per-job containment (R1): a checkpointed failed read whose
+        // stored payload no longer parses (valid JSON, wrong shape)
+        // fails only that job. Propagating here crash-looped startup:
+        // Controller::new failed on every restart until DB surgery.
+        let loaded = (|| -> Result<(Failure, crate::storage::repository::Job, chrono::DateTime<chrono::Utc>), StoreError> {
+            let value: serde_json::Value = serde_json::from_str(&payload)?;
+            let failure: Failure = serde_json::from_value(value["failure"].clone())?;
+            let job = store.job(id)?;
+            let expires_at = utc(job.expires)?;
+            Ok((failure, job, expires_at))
+        })();
+        let (failure, job, expires_at) = match loaded {
+            Ok(loaded) => loaded,
+            Err(error) if error.is_stored_input() => {
+                fail_job_input(store, id, "input_failed", "stored_input_invalid", now)?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let key = format!("{id}-market");
         let decision = retry::decide(
             Operation::MarketGet,
@@ -91,7 +135,7 @@ pub fn reconcile(store: &mut Store, now: i64) -> Result<(), StoreError> {
             &RetryContext {
                 operation_id: &key,
                 now: utc(now)?,
-                expires_at: utc(job.expires)?,
+                expires_at,
                 dispatched_attempts: job.market_attempts,
                 candidate_responses: 0,
                 repairs_used: 0,
@@ -105,7 +149,7 @@ pub fn reconcile(store: &mut Store, now: i64) -> Result<(), StoreError> {
             RetryDecision::Blocked => ("blocked", now),
             _ => ("input_failed", now),
         };
-        store.write(now,"source_retry_reconciled",Some(id),json!({"decision":format!("{decision:?}")}),|tx|{tx.execute("UPDATE jobs SET stage=?1,resume_stage='preparing',not_before=?2,state_version=state_version+1 WHERE id=?3",params![stage,due,id])?;Ok(())})?;
+        store.write(now,"source_retry_reconciled",Some(id),json!({"decision":format!("{decision:?}")}),|tx|{tx.execute("UPDATE jobs SET stage=?1,resume_stage='preparing',not_before=?2,state_version=state_version+1 WHERE id=?3 AND stage='fetching'",params![stage,due,id])?;Ok(())})?;
     }
     store.write(now,"startup_reconciliation",None,json!({}),|tx|{
         tx.execute("UPDATE jobs SET stage='candidate_saved' WHERE stage IN('generating','validating') AND current_attempt IN(SELECT id FROM attempts WHERE response_json IS NOT NULL AND outcome='received')",[])?;
@@ -116,10 +160,25 @@ pub fn reconcile(store: &mut Store, now: i64) -> Result<(), StoreError> {
         tx.execute("UPDATE drafts SET lifecycle='delivery_uncertain',state_version=state_version+1 WHERE EXISTS(SELECT 1 FROM outbox_deliveries d WHERE d.state='uncertain' AND d.draft_id=drafts.id AND d.revision=drafts.current_revision AND d.package_purpose='review') AND lifecycle IN('awaiting_delivery','delivery_uncertain')",[])?;
         tx.execute("UPDATE service_state SET clock_blocked=CASE WHEN last_healthy_tick>?1+300000 THEN 1 ELSE clock_blocked END,stopping=0",[now])?;
         // A half-open reservation whose process died must allow one new persisted probe.
+        // A corrupt record must not crash-loop startup: persist the
+        // fail-closed blocked state and record it, never clear a
+        // possible daily-quota blocker silently.
         let raw:String=tx.query_row("SELECT breakers_json FROM service_state",[],|r|r.get(0))?;
-        let mut value:serde_json::Value=serde_json::from_str(&raw)?;
-        for service in ["market","provider"] {if value[service]["breaker"]["state"]=="HalfOpen" {value[service]["breaker"]["state"]=json!({"Open":{"until":now}});}}
-        tx.execute("UPDATE service_state SET breakers_json=?1",[value.to_string()])?;
+        match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(mut value)
+                if value.get("market").is_some()
+                    && serde_json::from_value::<retry::Services>(value.clone()).is_ok() =>
+            {
+                for service in ["market","provider"] {if value[service]["breaker"]["state"]=="HalfOpen" {value[service]["breaker"]["state"]=json!({"Open":{"until":now}});}}
+                tx.execute("UPDATE service_state SET breakers_json=?1",[value.to_string()])?;
+            }
+            Ok(value) if value.is_object() => {}
+            _ => {
+                let blocked = serde_json::to_string(&retry::Services::corrupt_blocked())?;
+                tx.execute("UPDATE service_state SET breakers_json=?1",[blocked])?;
+                event(tx,now,"breakers_corrupt",None,&json!({"blocker":retry::BREAKERS_CORRUPT_BLOCKER}))?;
+            }
+        }
         Ok(())
     })?;
     reevaluate(store, now)
@@ -201,8 +260,17 @@ pub fn reevaluate(store: &mut Store, now: i64) -> Result<(), StoreError> {
 
 /// Terminally fail one non-terminal job by ID, without loading its
 /// stored context (which may itself be the corrupt payload). Already
-/// terminal jobs are left untouched. Returns true when a transition
-/// happened.
+/// terminal jobs (including `canceled`, R7) are left untouched and
+/// produce no audit row. Returns true when a transition happened.
+///
+/// Callers gate this on `StoreError::is_stored_input()`
+/// (`Schema|Input|Payload`). `Schema` is contained deliberately
+/// (R7): its only producers today are open/migration, which fail
+/// before any per-job path runs, so containing it here is dead weight
+/// unless a future per-job source appears — in which case failing
+/// that one job terminally, with the reason recorded, is the intended
+/// containment rather than a controller crash loop. Systemic errors
+/// are never routed here.
 pub(crate) fn fail_job_input(
     store: &mut Store,
     job: i64,
@@ -210,6 +278,21 @@ pub(crate) fn fail_job_input(
     reason: &str,
     now: i64,
 ) -> Result<bool, StoreError> {
+    // Pre-check so a guarded no-op writes no spurious audit row (R7).
+    // The UPDATE keeps its own guard; this is one controller, so the
+    // stage cannot move between the check and the write.
+    let current: Option<String> = store
+        .read()
+        .query_row("SELECT stage FROM jobs WHERE id=?1", [job], |r| r.get(0))
+        .optional()?;
+    match current.as_deref() {
+        None
+        | Some(
+            "complete" | "input_failed" | "quality_failed" | "expired" | "deduplicated"
+            | "canceled",
+        ) => return Ok(false),
+        Some(_) => {}
+    }
     store.write(
         now,
         "job_transition",
@@ -218,7 +301,7 @@ pub(crate) fn fail_job_input(
         |tx| {
             let changed = tx.execute(
                 "UPDATE jobs SET stage=?1,terminal_reason=?2,not_before=?3,state_version=state_version+1 \
-                 WHERE id=?4 AND stage NOT IN('complete','input_failed','quality_failed','expired','deduplicated')",
+                 WHERE id=?4 AND stage NOT IN('complete','input_failed','quality_failed','expired','deduplicated','canceled')",
                 rusqlite::params![stage, reason, now, job],
             )?;
             Ok(changed > 0)
@@ -427,4 +510,112 @@ pub fn resolve_restore(
         }
         Ok(json!({"item":item,"status":"resolved","decision":decision,"remaining":remaining}))
     })
+}
+
+#[cfg(test)]
+mod containment_tests {
+    use super::*;
+    use crate::{app::phase5_tests as p5, editorial::fixtures};
+
+    fn now() -> i64 {
+        fixtures::now().timestamp_millis()
+    }
+    fn stage(store: &Store, job: i64) -> String {
+        store
+            .read()
+            .query_row("SELECT stage FROM jobs WHERE id=?1", [job], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn reconcile_fetching_wrong_shape_failure_payload_fails_only_that_job() {
+        // R1: valid-JSON wrong-shape response_json.failure on a
+        // fetching job propagated Payload out of reconcile and
+        // crash-looped Controller::new on every restart.
+        let root = tempfile::tempdir().unwrap();
+        let mut store = p5::prepared_store(&root.path().join("state"), "short", false);
+        let c = store.read();
+        c.execute(
+            "INSERT INTO attempts(id,operation,job_id,expected_version,request_hash,request_json,started_at,outcome,response_json) VALUES(900,'market',1,1,'hash','{}',?1,'failed',?2)",
+            rusqlite::params![now(), json!({"failure": {"kind": "not-a-failure"}}).to_string()],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE jobs SET stage='fetching',current_attempt=900,market_attempts=1 WHERE id=1",
+            [],
+        )
+        .unwrap();
+        reconcile(&mut store, now()).unwrap();
+        assert_eq!(stage(&store, 1), "input_failed");
+        let reason: String = store
+            .read()
+            .query_row("SELECT terminal_reason FROM jobs WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(reason, "stored_input_invalid");
+        // Repeat restart is stable: no re-entry, no error.
+        reconcile(&mut store, now()).unwrap();
+        assert_eq!(stage(&store, 1), "input_failed");
+    }
+
+    #[test]
+    fn reconcile_in_flight_unparseable_job_deadline_fails_only_that_job() {
+        // R1 sibling: the in-flight loop loaded the job with `?`; an
+        // out-of-range stored deadline (Input) crash-looped startup.
+        let root = tempfile::tempdir().unwrap();
+        let mut store = p5::prepared_store(&root.path().join("state"), "short", false);
+        let c = store.read();
+        c.execute(
+            "INSERT INTO attempts(id,operation,job_id,expected_version,request_hash,request_json,started_at,outcome) VALUES(900,'market',1,1,'hash','{}',?1,'in_flight')",
+            [now()],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE jobs SET stage='fetching',current_attempt=900,expires_at=?1 WHERE id=1",
+            [i64::MAX],
+        )
+        .unwrap();
+        reconcile(&mut store, now()).unwrap();
+        assert_eq!(stage(&store, 1), "input_failed");
+        let outcome: String = store
+            .read()
+            .query_row("SELECT outcome FROM attempts WHERE id=900", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(outcome, "outcome_unknown");
+        reconcile(&mut store, now()).unwrap();
+        assert_eq!(stage(&store, 1), "input_failed");
+    }
+
+    #[test]
+    fn fail_job_input_leaves_canceled_and_terminal_jobs_without_audit_rows() {
+        // R7: the guard omitted 'canceled', and a guarded no-op still
+        // wrote a spurious job_transition audit row.
+        let root = tempfile::tempdir().unwrap();
+        let mut store = p5::prepared_store(&root.path().join("state"), "short", false);
+        for terminal in ["canceled", "complete", "expired"] {
+            store
+                .read()
+                .execute("UPDATE jobs SET stage=?1 WHERE id=1", [terminal])
+                .unwrap();
+            let audits: i64 = store
+                .read()
+                .query_row("SELECT count(*) FROM audit_events", [], |r| r.get(0))
+                .unwrap();
+            assert!(
+                !fail_job_input(&mut store, 1, "input_failed", "stored_input_invalid", now())
+                    .unwrap(),
+                "{terminal} must not transition"
+            );
+            assert_eq!(stage(&store, 1), terminal);
+            let after: i64 = store
+                .read()
+                .query_row("SELECT count(*) FROM audit_events", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(audits, after, "no spurious audit row for {terminal}");
+        }
+        assert!(!fail_job_input(&mut store, 9999, "input_failed", "x", now()).unwrap());
+    }
 }

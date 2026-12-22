@@ -22,7 +22,7 @@ use crate::{
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -75,6 +75,7 @@ pub(crate) fn context(
     c: &Connection,
     snapshot: &crate::domain::evidence::EvidenceSnapshot,
     now: i64,
+    exclude: Option<(i64, u32)>,
 ) -> Result<ValidationContext, StoreError> {
     let active = if let EvidenceData::Opportunity(o) = snapshot.data() {
         c.query_row(
@@ -90,7 +91,10 @@ pub(crate) fn context(
         now: utc(now)?,
         stage: CurrentnessStage::Ready,
         active_opportunity_version: active,
-        delivered: Vec::new(),
+        // SP/AR-DUPLICATE against delivered copies (normalized
+        // hashes, bounded), excluding the revision under review so
+        // it cannot duplicate-fail against itself.
+        delivered: two_engines::delivered_copies(c, exclude)?,
     })
 }
 
@@ -145,12 +149,14 @@ pub(crate) fn apply(
         "article_revisions"
     };
     let (snapshot,attempt,old_plan,old_copy,created):(i64,i64,String,String,i64)=tx.query_row(&format!("SELECT snapshot_id,attempt_id,plan_json,copy,created_at FROM {table} WHERE draft_id=?1 AND revision=?2 AND valid=1"),params![draft,revision],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?;
-    let evidence = Arc::new(load_snapshot(tx, snapshot)?);
-    let context = context(tx, &evidence, now)?;
-    let clock_blocked: bool =
-        tx.query_row("SELECT clock_blocked FROM service_state", [], |r| r.get(0))?;
     // Two-engines drafts carry a research-cycle job context; persona
     // review paths (approve/edit/regenerate/promote) branch on it.
+    // Resolve the persona revision BEFORE loading the anchor snapshot
+    // (R6): persona_revision already tolerates a poisoned anchor, and
+    // a persona draft with valid briefs must stay reviewable (and
+    // rejectable) even when its cycle anchor no longer reloads.
+    // Loading the anchor first with `?` stuck such drafts until the
+    // 4-hour window ended, because deliver::current stayed true.
     let job_context: Value = tx
         .query_row("SELECT context_json FROM jobs WHERE id=?1", [job], |r| {
             r.get::<_, String>(0)
@@ -164,6 +170,38 @@ pub(crate) fn apply(
     } else {
         None
     };
+    // Poisoned anchor: `None`, never a propagated error. Legacy arms
+    // that genuinely need the evidence reject with a recorded reason;
+    // persona/reject/shared arms do not need it.
+    let evidence = match load_snapshot(tx, snapshot) {
+        Ok(evidence) => Some(Arc::new(evidence)),
+        Err(error) if error.is_stored_input() => None,
+        Err(error) => return Err(error),
+    };
+    // Recorded anchor hash, available even when the anchor row no
+    // longer reloads; persona edit reports bind to it as before.
+    let anchor_hash: String = match &evidence {
+        Some(evidence) => evidence.hash().to_string(),
+        None => tx
+            .query_row(
+                "SELECT content_hash FROM source_snapshots WHERE id=?1",
+                [snapshot],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_default(),
+    };
+    let context = match &evidence {
+        Some(evidence) => context(tx, evidence, now, Some((draft, revision)))?,
+        None => ValidationContext {
+            now: utc(now)?,
+            stage: CurrentnessStage::Ready,
+            active_opportunity_version: None,
+            delivered: two_engines::delivered_copies(tx, Some((draft, revision)))?,
+        },
+    };
+    let clock_blocked: bool =
+        tx.query_row("SELECT clock_blocked FROM service_state", [], |r| r.get(0))?;
     let result = match action {
         Action::Approve => {
             if lifecycle == "ready" {
@@ -203,28 +241,38 @@ pub(crate) fn apply(
                         }
                         None => false,
                     }
-                } else if format == "short" {
-                    let brief = match evidence.data() {
-                        EvidenceData::Market(_) => {
-                            ShortBrief::market(evidence.clone(), &BTreeMap::new())
+                } else if let Some(evidence) = &evidence {
+                    if format == "short" {
+                        // Parse the stored plan first and reconstruct
+                        // its own frame; re-rotating at approve time
+                        // could pick a different pair than the plan
+                        // names and reject a valid draft.
+                        let plan: ShortPlan = serde_json::from_str(&old_plan)?;
+                        let brief = match evidence.data() {
+                            EvidenceData::Market(_) => ShortBrief::market_with_frame(
+                                evidence.clone(),
+                                &plan.factual_frame_id,
+                            ),
+                            _ => ShortBrief::opportunity(evidence.clone()),
                         }
-                        _ => ShortBrief::opportunity(evidence.clone()),
+                        .map_err(|_| StoreError::Input)?;
+                        let copy = sp::render(&plan, &brief).map_err(|_| StoreError::Input)?;
+                        copy.text == old_copy
+                            && ShortPostValidator::validate(&plan, &copy, &brief, &context).passed
+                    } else {
+                        let brief = match evidence.data() {
+                            EvidenceData::Market(_) => ArticleBrief::market(evidence.clone()),
+                            _ => ArticleBrief::opportunity(evidence.clone()),
+                        }
+                        .map_err(|_| StoreError::Input)?;
+                        let plan: ArticlePlan = serde_json::from_str(&old_plan)?;
+                        let copy = ar::render(&plan, &brief).map_err(|_| StoreError::Input)?;
+                        copy.text == old_copy
+                            && ArticleValidator::validate(&plan, &copy, &brief, &context).passed
                     }
-                    .map_err(|_| StoreError::Input)?;
-                    let plan: ShortPlan = serde_json::from_str(&old_plan)?;
-                    let copy = sp::render(&plan, &brief).map_err(|_| StoreError::Input)?;
-                    copy.text == old_copy
-                        && ShortPostValidator::validate(&plan, &copy, &brief, &context).passed
                 } else {
-                    let brief = match evidence.data() {
-                        EvidenceData::Market(_) => ArticleBrief::market(evidence.clone()),
-                        _ => ArticleBrief::opportunity(evidence.clone()),
-                    }
-                    .map_err(|_| StoreError::Input)?;
-                    let plan: ArticlePlan = serde_json::from_str(&old_plan)?;
-                    let copy = ar::render(&plan, &brief).map_err(|_| StoreError::Input)?;
-                    copy.text == old_copy
-                        && ArticleValidator::validate(&plan, &copy, &brief, &context).passed
+                    // Legacy draft, poisoned evidence: never approve.
+                    false
                 };
                 if passed {
                     cas(tx, draft, revision, version, "ready")?;
@@ -252,7 +300,10 @@ pub(crate) fn apply(
             }
             if lifecycle == "rejected" {
                 json!({"status":"already_applied","state":"rejected"})
-            } else if matches!(lifecycle.as_str(), "shared_reported" | "superseded") {
+            } else if matches!(
+                lifecycle.as_str(),
+                "shared_reported" | "superseded" | "expired"
+            ) {
                 json!({"status":"rejected","reason":"REVIEW_TERMINAL"})
             } else {
                 cas(tx, draft, revision, version, "rejected")?;
@@ -267,9 +318,13 @@ pub(crate) fn apply(
             }
             if matches!(
                 lifecycle.as_str(),
-                "rejected" | "shared_reported" | "superseded"
+                "rejected" | "shared_reported" | "superseded" | "expired"
             ) {
                 json!({"status":"rejected","reason":"REVIEW_TERMINAL"})
+            } else if !research_job && evidence.is_none() {
+                // Legacy edit validates against the evidence itself;
+                // a poisoned snapshot rejects this edit only.
+                json!({"status":"rejected","reason":"STORED_INPUT_INVALID"})
             } else {
                 let mut edit_context = context.clone();
                 edit_context.stage = CurrentnessStage::Delivery;
@@ -292,14 +347,26 @@ pub(crate) fn apply(
                         &persona.candidate,
                         &persona.brief,
                         &persona_context,
-                        evidence.hash(),
+                        &anchor_hash,
                     )
                 } else if format == "short" {
-                    edit::short(text, evidence.clone(), &edit_context)
-                        .map_err(|_| StoreError::Input)?
+                    let original_frame_id = serde_json::from_str::<ShortPlan>(&old_plan)
+                        .ok()
+                        .map(|plan| plan.factual_frame_id);
+                    edit::short(
+                        text,
+                        evidence.clone().expect("legacy evidence checked above"),
+                        &edit_context,
+                        original_frame_id.as_deref(),
+                    )
+                    .map_err(|_| StoreError::Input)?
                 } else {
-                    edit::article(text, evidence.clone(), &edit_context)
-                        .map_err(|_| StoreError::Input)?
+                    edit::article(
+                        text,
+                        evidence.clone().expect("legacy evidence checked above"),
+                        &edit_context,
+                    )
+                    .map_err(|_| StoreError::Input)?
                 };
                 let current_rule = if research_job {
                     "PE-CURRENT"
@@ -363,10 +430,17 @@ pub(crate) fn apply(
             }
         }
         Action::Regenerate => {
-            if !capacity(tx, job_cap, draft_cap)? {
+            // Lifecycle check lives here, not only in the callback
+            // path (N18): text/CLI regenerate of a terminal draft
+            // must not admit a fresh job (provider spend path).
+            if matches!(
+                lifecycle.as_str(),
+                "rejected" | "shared_reported" | "superseded" | "expired"
+            ) {
+                json!({"status":"rejected","reason":"REVIEW_TERMINAL"})
+            } else if !capacity(tx, job_cap, draft_cap)? {
                 return Err(StoreError::QueueFull);
-            }
-            if clock_blocked {
+            } else if clock_blocked {
                 json!({"status":"rejected","reason":"CLOCK_BLOCKED"})
             } else if research_job {
                 // Persona draft: regenerate means a fresh research cycle
@@ -384,11 +458,20 @@ pub(crate) fn apply(
                     tx.query_row("SELECT opportunity_id FROM jobs WHERE id=?1", [job], |r| {
                         r.get(0)
                     })?;
-                let fresh = match evidence.data() {
-                    EvidenceData::Market(rows) => crate::sources::binance::fresh(rows, utc(now)?),
-                    EvidenceData::Opportunity(o) => o
-                        .current_errors(utc(now)?, context.active_opportunity_version.as_deref())
-                        .is_empty(),
+                let fresh = match &evidence {
+                    Some(evidence) => match evidence.data() {
+                        EvidenceData::Market(rows) => {
+                            crate::sources::binance::fresh(rows, utc(now)?)
+                        }
+                        EvidenceData::Opportunity(o) => o
+                            .current_errors(
+                                utc(now)?,
+                                context.active_opportunity_version.as_deref(),
+                            )
+                            .is_empty(),
+                    },
+                    // Poisoned legacy evidence cannot seed a fresh job.
+                    None => false,
                 };
                 if !fresh {
                     json!({"status":"rejected","reason":"EVIDENCE_NOT_CURRENT"})
@@ -438,7 +521,7 @@ pub(crate) fn apply(
             }
             if matches!(
                 lifecycle.as_str(),
-                "rejected" | "shared_reported" | "superseded"
+                "rejected" | "shared_reported" | "superseded" | "expired"
             ) {
                 json!({"status":"rejected","reason":"REVIEW_TERMINAL"})
             } else if !research_job {
@@ -511,9 +594,16 @@ fn promote(
             json!({"status":"rejected","reason":"UNKNOWN_CANDIDATE","candidate_id":candidate_id}),
         );
     };
-    let anchor = Arc::new(load_snapshot(tx, snapshot)?);
+    // Poisoned anchor (R6): commentary briefs resolve without it;
+    // a market-frame candidate that needs it fails render/validation
+    // below as a recorded rejection, not a propagated error.
+    let anchor = match load_snapshot(tx, snapshot) {
+        Ok(anchor) => Some(Arc::new(anchor)),
+        Err(error) if error.is_stored_input() => None,
+        Err(error) => return Err(error),
+    };
     // Corrupt stored briefs reject this promote, not the controller.
-    let briefs = match two_engines::briefs_from_context(job_context, Some(anchor.clone())) {
+    let briefs = match two_engines::briefs_from_context(job_context, anchor.clone()) {
         Ok(briefs) => briefs,
         Err(error) if error.is_stored_input() => {
             return Ok(
@@ -530,7 +620,14 @@ fn promote(
             json!({"status":"rejected","reason":"UNKNOWN_BRIEF","candidate_id":candidate_id}),
         );
     };
-    let rendered = pr::render(candidate, brief).map_err(|_| StoreError::Input)?;
+    let rendered = match pr::render(candidate, brief) {
+        Ok(rendered) => rendered,
+        Err(_) => {
+            return Ok(
+                json!({"status":"rejected","reason":"VALIDATION_FAILED","candidate_id":candidate_id}),
+            );
+        }
+    };
     if rendered.text == old_copy {
         return Ok(
             json!({"status":"already_applied","revision":revision,"candidate_id":candidate_id,"reason":"ALREADY_CURRENT"}),
@@ -545,7 +642,17 @@ fn promote(
         Some((draft, revision)),
     )?;
     let mut report = PersonaValidator::validate(candidate, &rendered, brief, &persona_context);
-    report.snapshot_hash = anchor.hash().to_string();
+    report.snapshot_hash = match &anchor {
+        Some(anchor) => anchor.hash().to_string(),
+        None => tx
+            .query_row(
+                "SELECT content_hash FROM source_snapshots WHERE id=?1",
+                [snapshot],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_default(),
+    };
     report.candidate_hash = content_hash(rendered.text.as_bytes());
     let next: u32 = tx.query_row("SELECT max(revision)+1 FROM (SELECT revision FROM short_revisions WHERE draft_id=?1 UNION ALL SELECT revision FROM article_revisions WHERE draft_id=?1 UNION ALL SELECT revision FROM human_submissions WHERE draft_id=?1)", [draft], |r| r.get(0))?;
     if next > 2147483647 {
@@ -944,5 +1051,165 @@ pub(crate) mod medium_tests {
                 .unwrap();
             assert_eq!(count, 1, "{table}");
         }
+    }
+
+    fn apply_action(
+        store: &mut Store,
+        draft: i64,
+        action: &Action,
+        request_id: &str,
+        now: i64,
+    ) -> Value {
+        let namespace: String = store
+            .read()
+            .query_row("SELECT review_namespace FROM service_state", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        store
+            .write(now, "test_action", None, json!({}), |tx| {
+                apply(
+                    tx,
+                    &ReviewRequest {
+                        namespace: &namespace,
+                        draft,
+                        revision: 1,
+                        action,
+                        request_id,
+                        actor: "cli",
+                        job_cap: 100,
+                        draft_cap: 20,
+                        now,
+                    },
+                )
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn terminal_drafts_reject_regenerate_edit_promote_in_apply() {
+        // N18: lifecycle checks lived in the callback path, so
+        // text/CLI regenerate of a rejected/shared draft admitted a
+        // fresh job and edit/promote of an expired draft renewed it.
+        let now = fixtures::now().timestamp_millis();
+        for terminal in ["rejected", "shared_reported", "superseded", "expired"] {
+            let (_root, mut store, _clock) = ready_store();
+            store
+                .read()
+                .execute("UPDATE drafts SET lifecycle=?1 WHERE id=1", [terminal])
+                .unwrap();
+            let jobs: i64 = store
+                .read()
+                .query_row("SELECT count(*) FROM jobs", [], |r| r.get(0))
+                .unwrap();
+            for (index, action) in [
+                Action::Regenerate,
+                Action::Edit {
+                    text: "replacement".into(),
+                },
+                Action::Promote {
+                    candidate_id: "c1".into(),
+                },
+            ]
+            .iter()
+            .enumerate()
+            {
+                let result = apply_action(&mut store, 1, action, &format!("terminal-{index}"), now);
+                assert_eq!(result["status"], "rejected", "{terminal} {action:?}");
+                assert_eq!(result["reason"], "REVIEW_TERMINAL", "{terminal} {action:?}");
+            }
+            let after: i64 = store
+                .read()
+                .query_row("SELECT count(*) FROM jobs", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(jobs, after, "no job admitted for {terminal}");
+            let lifecycle: String = store
+                .read()
+                .query_row("SELECT lifecycle FROM drafts WHERE id=1", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(lifecycle, terminal);
+        }
+    }
+
+    #[test]
+    fn poisoned_legacy_evidence_rejects_recorded_and_still_allows_reject() {
+        // R6: the anchor/evidence load propagated Input before the
+        // action match, so even Reject failed on a poisoned snapshot.
+        let now = fixtures::now().timestamp_millis();
+        let (_root, mut store, _clock) = ready_store();
+        let snapshot: i64 = store
+            .read()
+            .query_row(
+                "SELECT snapshot_id FROM short_revisions WHERE draft_id=1 AND revision=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        store
+            .read()
+            .execute(
+                "INSERT INTO source_snapshots(snapshot_key,schema_version,normalization_version,lane,source,parameters,fetched_at,source_open,source_close,normalized_json,ledger_json,raw,raw_hash,content_hash,normalized_hash) SELECT 'poisoned-legacy',schema_version,normalization_version,lane,source,parameters,fetched_at,source_open,source_close,normalized_json,ledger_json,raw,raw_hash,'poisoned',normalized_hash FROM source_snapshots WHERE id=?1",
+                [snapshot],
+            )
+            .unwrap();
+        let poisoned = store.read().last_insert_rowid();
+        // Revisions are trigger-immutable: insert a clone draft whose
+        // revision points at the poisoned snapshot from creation.
+        let c = store.read();
+        c.execute(
+            "INSERT INTO jobs(id,format,lane,stage,not_before,expires_at,created_at,context_json) SELECT 27,j.format,j.lane,'complete',j.not_before,j.expires_at,j.created_at,j.context_json FROM drafts d JOIN jobs j ON j.id=d.job_id WHERE d.id=1",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO drafts(id,format,lane,job_id,lifecycle,created_at,expires_at) SELECT 2,format,lane,27,'awaiting_review',created_at,expires_at FROM drafts WHERE id=1",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO short_revisions(draft_id,revision,attempt_id,snapshot_id,candidate,plan_json,copy,source_map,prompt_hash,renderer_version,validator_version,policy_hash,content_hash,author_kind,valid,created_at) SELECT 2,revision,attempt_id,?1,candidate,plan_json,copy,source_map,prompt_hash,renderer_version,validator_version,policy_hash,content_hash,author_kind,valid,created_at FROM short_revisions WHERE draft_id=1 AND revision=1",
+            [poisoned],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO attempts(id,operation,job_id,expected_version,request_hash,request_json,started_at) VALUES(28,'model',27,1,'hash','{}',?1)",
+            [now],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO validation_reports(job_id,attempt_id,format,draft_id,revision,schema_version,policy_hash,passed,report_json,checked_at) SELECT 27,28,format,2,revision,schema_version,policy_hash,passed,report_json,checked_at FROM validation_reports WHERE draft_id=1 AND revision=1 ORDER BY id DESC LIMIT 1",
+            [],
+        )
+        .unwrap();
+        c.execute("UPDATE drafts SET current_revision=1 WHERE id=2", [])
+            .unwrap();
+        let edit = apply_action(
+            &mut store,
+            2,
+            &Action::Edit {
+                text: "replacement".into(),
+            },
+            "poisoned-edit",
+            now,
+        );
+        assert_eq!(edit["status"], "rejected");
+        assert_eq!(edit["reason"], "STORED_INPUT_INVALID");
+        let approve = apply_action(&mut store, 2, &Action::Approve, "poisoned-approve", now);
+        assert_eq!(approve["status"], "rejected");
+        let reject = apply_action(
+            &mut store,
+            2,
+            &Action::Reject {
+                reason: "evidence corrupt".into(),
+            },
+            "poisoned-reject",
+            now,
+        );
+        assert_eq!(reject["status"], "applied");
+        let lifecycle: String = store
+            .read()
+            .query_row("SELECT lifecycle FROM drafts WHERE id=2", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(lifecycle, "rejected");
     }
 }

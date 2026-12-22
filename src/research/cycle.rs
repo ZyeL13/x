@@ -19,8 +19,15 @@ use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CycleStatus {
-    /// At least one live brief was emitted.
+    /// At least `briefs_min` live briefs were emitted.
     BriefsEmitted,
+    /// Live briefs were emitted but fewer than the configured
+    /// `briefs_min`: a degraded cycle (e.g. only the market brief
+    /// survived source failures). The briefs still emit -- suppressing
+    /// a verified market brief because other sources failed would
+    /// contradict the degradation design -- but the shortfall is an
+    /// explicit, recorded outcome, never silent.
+    BriefsEmittedBelowMin,
     /// No verified brief survived. A Research outcome, never a Persona
     /// failure; Persona is not invoked on an empty brief set.
     CycleEmpty,
@@ -37,6 +44,8 @@ pub struct CycleOutcome {
     pub rejections: Vec<Rejection>,
     pub source_errors: Vec<SourceError>,
     pub candidates_collected: usize,
+    /// Whether the emitted brief count met `config.briefs_min`.
+    pub briefs_min_met: bool,
 }
 
 /// The default adapter set for a cycle: Reddit, news, X manual intake,
@@ -102,9 +111,12 @@ fn rank_key(candidate: &SourceCandidate) -> (i64, u8, String, String) {
 
 /// Run one research cycle. `prior_briefs` is the saturation window data
 /// (Phase B queries it from the audit log). Emits between zero and
-/// `config.briefs_max` briefs: if fewer than `config.briefs_min` verified
-/// candidates exist, what exists is emitted (possibly zero, which is the
-/// `cycle_empty` outcome, not an error).
+/// `config.briefs_max` briefs, selecting maximally toward
+/// `config.briefs_min`: if fewer than `briefs_min` verified candidates
+/// exist, what exists is emitted with `BriefsEmittedBelowMin` status
+/// (possibly zero, which is the `cycle_empty` outcome, not an error),
+/// so a below-minimum cycle is always visible in the outcome and the
+/// rejection log instead of silently invoking Persona on one brief.
 pub fn run_cycle(
     config: &ResearchConfig,
     cycle_id: &str,
@@ -209,10 +221,28 @@ pub fn run_cycle(
         brief.brief_id = format!("r-{cycle_id}-{}", index + 1);
     }
     let radar = briefs.iter().map(|brief| brief.radar_entry()).collect();
+    let briefs_min_met = briefs.len() >= config.briefs_min;
+    if !briefs.is_empty() && !briefs_min_met {
+        rejections.push(Rejection {
+            source_kind: None,
+            source_name: "research_cycle".into(),
+            title: "briefs_min".into(),
+            source_url: None,
+            reason_code: ReasonCode::NotSelected,
+            detail: format!(
+                "cycle emitted {} brief(s), below the configured briefs_min {}; degraded cycle, briefs still emit",
+                briefs.len(),
+                config.briefs_min
+            ),
+            prior_cycle_ids: Vec::new(),
+        });
+    }
     let status = if briefs.is_empty() {
         CycleStatus::CycleEmpty
-    } else {
+    } else if briefs_min_met {
         CycleStatus::BriefsEmitted
+    } else {
+        CycleStatus::BriefsEmittedBelowMin
     };
     CycleOutcome {
         cycle_id: cycle_id.to_string(),
@@ -222,5 +252,6 @@ pub fn run_cycle(
         rejections,
         source_errors,
         candidates_collected,
+        briefs_min_met,
     }
 }

@@ -819,3 +819,361 @@ fn opportunity_snapshot_round_trip_survives_sub_millisecond_imported_at() {
     assert_eq!(loaded.hash(), snapshot.hash());
     assert_eq!(loaded.fetched_at(), snapshot.fetched_at());
 }
+
+#[test]
+fn r3_corrupt_command_payload_is_quarantined_and_later_commands_process() {
+    let (_dir, mut store) = setup();
+    let now = fixtures::now().timestamp_millis();
+    // Valid JSON past serde_json's recursion limit: SQLite json_valid
+    // accepts it, the payload parse does not. It must reject alone.
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    store
+        .read()
+        .execute(
+            "INSERT INTO command_inbox(request_id,schema_version,command_type,payload,submitted_at,actor_kind) VALUES('corrupt',1,'pause',?1,?2,'cli')",
+            rusqlite::params![deep, now],
+        )
+        .unwrap();
+    repository::enqueue(store.directory(), "after-corrupt", &Command::Pause, now).unwrap();
+    assert_eq!(store.process_commands(now, 100, 20).unwrap(), 2);
+    let rows: Vec<(String, String, Option<String>)> = store
+        .read()
+        .prepare("SELECT request_id,status,result FROM command_inbox ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(rows[0].1, "rejected");
+    assert_eq!(rows[0].2.as_deref(), Some("INVALID_COMMAND_PAYLOAD"));
+    assert_eq!(rows[1].1, "processed");
+    // Restart-stable: nothing pending, nothing re-processed.
+    assert_eq!(store.process_commands(now, 100, 20).unwrap(), 0);
+}
+
+#[test]
+fn request_id_reuse_with_different_payload_conflicts() {
+    let (_dir, store) = setup();
+    let now = fixtures::now().timestamp_millis();
+    let directory = store.directory().to_path_buf();
+    repository::enqueue(&directory, "reuse", &Command::Pause, now).unwrap();
+    // Same payload: idempotent replay returns the original id.
+    assert_eq!(
+        repository::enqueue(&directory, "reuse", &Command::Pause, now + 1).unwrap(),
+        1
+    );
+    // Different payload under the same request_id: conflict, not the old result.
+    assert!(matches!(
+        repository::enqueue(&directory, "reuse", &Command::Resume, now + 2),
+        Err(StoreError::Conflict)
+    ));
+    assert_eq!(
+        store
+            .read()
+            .query_row(
+                "SELECT command_type FROM command_inbox WHERE id=1",
+                [],
+                |r| { r.get::<_, String>(0) }
+            )
+            .unwrap(),
+        "pause"
+    );
+}
+
+#[test]
+fn d09_maintenance_gate_blocks_enqueue_during_restore_window() {
+    let (_dir, store) = setup();
+    let now = fixtures::now().timestamp_millis();
+    let directory = store.directory().to_path_buf();
+    // While restore holds the exclusive side, enqueue is refused...
+    let gate = sqlite::MaintenanceGate::exclusive(&directory).unwrap();
+    assert!(matches!(
+        repository::enqueue(&directory, "during-restore", &Command::Pause, now),
+        Err(StoreError::Blocked)
+    ));
+    drop(gate);
+    // ...and succeeds once it is released. Shared holders coexist.
+    let shared_a = sqlite::MaintenanceGate::shared(&directory).unwrap();
+    let shared_b = sqlite::MaintenanceGate::shared(&directory).unwrap();
+    assert!(matches!(
+        sqlite::MaintenanceGate::exclusive(&directory),
+        Err(StoreError::Blocked)
+    ));
+    drop((shared_a, shared_b));
+    repository::enqueue(&directory, "during-restore", &Command::Pause, now).unwrap();
+}
+
+fn downgrade_backup_to_v3(receipt: &backup::BackupReceipt) {
+    // Simulate a schema-3 backup (pre-token-usage) with a valid receipt.
+    let connection = Connection::open(&receipt.file).unwrap();
+    connection
+        .execute_batch(
+            "DROP TABLE provider_token_usage; DELETE FROM schema_migrations WHERE version=4; UPDATE service_state SET schema_version=3; PRAGMA user_version=3;",
+        )
+        .unwrap();
+    drop(connection);
+    let bytes = std::fs::read(&receipt.file).unwrap();
+    use sha2::{Digest, Sha256};
+    let checksum = format!("{:x}", Sha256::digest(&bytes));
+    let receipt_path = receipt.file.with_extension("json");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+    value["schema_version"] = json!(3);
+    value["checksum"] = json!(checksum);
+    std::fs::write(&receipt_path, serde_json::to_vec(&value).unwrap()).unwrap();
+}
+
+#[test]
+fn n7_pre_migration_backup_restores_and_migrates_forward() {
+    let (_dir, mut store) = setup();
+    let now = fixtures::now().timestamp_millis();
+    let directory = store.directory().to_path_buf();
+    repository::enqueue(&directory, "before-backup", &Command::Pause, now).unwrap();
+    let receipt = store.backup(now).unwrap();
+    downgrade_backup_to_v3(&receipt);
+    assert_eq!(backup::verify(&receipt.file).unwrap().schema_version, 3);
+    drop(store);
+    backup::restore(&directory, &receipt.file, now + 1000).unwrap();
+    let restored = Store::open(&directory, now + 1000).unwrap();
+    assert_eq!(
+        migrations::verify(restored.read()).unwrap(),
+        migrations::VERSION
+    );
+    assert_eq!(
+        restored
+            .read()
+            .query_row("SELECT schema_version FROM service_state", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap(),
+        migrations::VERSION
+    );
+    // The backup file itself was not migrated in place.
+    assert_eq!(backup::verify(&receipt.file).unwrap().schema_version, 3);
+    sqlite::integrity(restored.read()).unwrap();
+}
+
+#[test]
+fn n8_restore_does_not_refund_daily_token_budget() {
+    let (_dir, mut store) = setup();
+    let now = fixtures::now().timestamp_millis();
+    let day_wib = crate::clock::wib_day(now).unwrap();
+    let directory = store.directory().to_path_buf();
+    store
+        .write(now, "test_tokens", None, json!({}), |tx| {
+            tx.execute(
+                "INSERT INTO provider_token_usage(day_wib,provider,tokens) VALUES(?1,'inferway',5000)",
+                [&day_wib],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let receipt = store.backup(now).unwrap();
+    // Spend far past the backup's count after the backup was taken.
+    store
+        .write(now + 100, "test_tokens", None, json!({}), |tx| {
+            tx.execute(
+                "UPDATE provider_token_usage SET tokens=80000 WHERE day_wib=?1 AND provider='inferway'",
+                [&day_wib],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    backup::restore(&directory, &receipt.file, now + 1000).unwrap();
+    let restored = Store::open(&directory, now + 1000).unwrap();
+    assert_eq!(
+        restored
+            .provider_tokens_today("inferway", &day_wib)
+            .unwrap(),
+        80000
+    );
+}
+
+#[test]
+fn backup_retention_tolerates_orphan_halves() {
+    let (_dir, store) = setup();
+    // Orphan .sqlite3 whose receipt is already gone (crash between unlinks),
+    // plus an orphan receipt whose database is gone.
+    let backups = store.directory().join("backups");
+    sqlite::private_directory(&backups).unwrap();
+    for index in 0..8 {
+        let path = backups.join(format!("daily-{}-orphan{index}.sqlite3", 100 + index));
+        std::fs::write(&path, b"orphan").unwrap();
+    }
+    std::fs::write(backups.join("daily-50-orphan.json"), b"{}").unwrap();
+    // Creating a new daily backup succeeds and retention prunes to seven.
+    backup::create(store.directory(), "daily", 5000).unwrap();
+    let names: Vec<String> = std::fs::read_dir(&backups)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names
+            .iter()
+            .filter(|n| n.starts_with("daily-") && n.ends_with(".sqlite3"))
+            .count(),
+        7
+    );
+    assert!(!names.iter().any(|n| n == "daily-50-orphan.json"));
+}
+
+#[test]
+fn export_refuses_symlink_to_outside_file() {
+    let (_dir, store) = setup();
+    let directory = store.directory().to_path_buf();
+    drop(store);
+    let outside = _dir.path().join("victim.txt");
+    std::fs::write(&outside, b"keep me").unwrap();
+    #[cfg(unix)]
+    {
+        let link = _dir.path().join("export-link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        assert!(matches!(
+            super::export::write(&directory, &link, b"truncate"),
+            Err(StoreError::Input)
+        ));
+        assert_eq!(std::fs::read(&outside).unwrap(), b"keep me");
+    }
+}
+
+#[test]
+fn n10_upgrade_retires_legacy_schedules_and_seeds_research_cycle() {
+    use crate::config::{Settings, DEFAULT_SETTINGS};
+    use crate::scheduler::ScheduleDefinition;
+    let (_dir, mut store) = setup();
+    let now = fixtures::now().timestamp_millis();
+    // Pre-upgrade DB shape: only enabled legacy rows, no research cycle.
+    store
+        .write(now, "test_legacy", None, json!({}), |tx| {
+            for (id, format, hour) in [
+                ("market-short-1", "short", 9),
+                ("market-short-2", "short", 17),
+                ("market-article", "article", 10),
+            ] {
+                crate::scheduler::set(
+                    tx,
+                    &ScheduleDefinition {
+                        id: id.into(),
+                        kind: "legacy".into(),
+                        format: format.into(),
+                        lane: "market".into(),
+                        opportunity: None,
+                        hour,
+                        minute: 0,
+                        weekdays: 127,
+                        offset_minutes: 420,
+                    },
+                    now,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let settings = Settings::parse(DEFAULT_SETTINGS.as_bytes()).unwrap();
+    store.initialize_schedules(&settings, now).unwrap();
+    let rows: Vec<(String, bool)> = store
+        .read()
+        .prepare("SELECT external_id,enabled FROM schedules ORDER BY external_id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            ("market-article".to_string(), false),
+            ("market-short-1".to_string(), false),
+            ("market-short-2".to_string(), false),
+            ("research-cycle".to_string(), true),
+        ]
+    );
+    // Idempotent: a second initialize leaves operator state untouched,
+    // including a deliberately re-enabled legacy schedule.
+    store
+        .read()
+        .execute(
+            "UPDATE schedules SET enabled=1 WHERE external_id='market-short-1'",
+            [],
+        )
+        .unwrap();
+    store.initialize_schedules(&settings, now + 1000).unwrap();
+    assert!(store
+        .read()
+        .query_row(
+            "SELECT enabled FROM schedules WHERE external_id='market-short-1'",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap());
+}
+
+#[test]
+fn scheduler_tick_isolates_corrupt_definition() {
+    use crate::scheduler::ScheduleDefinition;
+    let (_dir, mut store) = setup();
+    // 2026-12-07T01:00Z = 08:00 WIB.
+    let init_at = "2026-12-07T01:00:00Z"
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap()
+        .timestamp_millis();
+    store
+        .write(init_at, "test_schedules", None, json!({}), |tx| {
+            // Corrupt definition inserted first (lowest id, evaluated first):
+            // valid JSON, invalid definition shape.
+            tx.execute(
+                "INSERT INTO schedules(external_id,enabled,version,format,lane,hour,minute,weekdays,offset_minutes,activation_at,cursor,definition_json) VALUES('corrupt',1,1,'short','market',9,0,127,420,?1,?1,'{\"schema_version\":1,\"definition\":{\"bogus\":true}}')",
+                [init_at],
+            )?;
+            // Semantically invalid definition (hour 25 in JSON, row says 9).
+            let invalid = ScheduleDefinition {
+                id: "invalid-hour".into(),
+                kind: "research_cycle".into(),
+                format: "short".into(),
+                lane: "market".into(),
+                opportunity: None,
+                hour: 25,
+                minute: 0,
+                weekdays: 127,
+                offset_minutes: 420,
+            };
+            tx.execute(
+                "INSERT INTO schedules(external_id,enabled,version,format,lane,hour,minute,weekdays,offset_minutes,activation_at,cursor,definition_json) VALUES('invalid-hour',1,1,'short','market',9,0,127,420,?1,?1,?2)",
+                rusqlite::params![
+                    init_at,
+                    serde_json::to_string(&json!({"schema_version":1,"definition":invalid}))
+                        .unwrap()
+                ],
+            )?;
+            crate::scheduler::set(
+                tx,
+                &ScheduleDefinition {
+                    id: "research-cycle".into(),
+                    kind: "research_cycle".into(),
+                    format: "short".into(),
+                    lane: "market".into(),
+                    opportunity: None,
+                    hour: 9,
+                    minute: 0,
+                    weekdays: 127,
+                    offset_minutes: 420,
+                },
+                init_at,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    // 09:05 WIB: the healthy schedule still admits its cycle job.
+    store
+        .tick_schedules(init_at + 65 * 60_000, 100, 20, 8)
+        .unwrap();
+    assert_eq!(
+        store
+            .read()
+            .query_row("SELECT count(*) FROM jobs", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}

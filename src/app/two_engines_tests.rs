@@ -844,7 +844,9 @@ fn settings_old_format_parses_and_bounds_rejected() {
     value.as_object_mut().unwrap().remove("research");
     value.as_object_mut().unwrap().remove("persona");
     let parsed = Settings::parse(value.to_string().as_bytes()).unwrap();
-    assert_eq!(parsed.schedule.research_cycle.len(), 1);
+    // Legacy market_short times carry over: both 9:00 and 17:00 become
+    // research-cycle times, so the old two-slot day is preserved.
+    assert_eq!(parsed.schedule.research_cycle.len(), 2);
     assert_eq!(parsed.persona.context_gate, 7);
     assert_eq!(parsed.research.briefs_min, 3);
 
@@ -854,6 +856,8 @@ fn settings_old_format_parses_and_bounds_rejected() {
         assert!(Settings::parse(value.to_string().as_bytes()).is_err());
     };
     reject(&|value| value["persona"]["context_gate"] = json!(0));
+    // Above the human-attested cap of 7, even though scores run to 10.
+    reject(&|value| value["persona"]["context_gate"] = json!(8));
     reject(&|value| value["persona"]["context_gate"] = json!(11));
     reject(&|value| value["persona"]["candidates_min"] = json!(4));
     reject(&|value| value["persona"]["candidates_max"] = json!(9));

@@ -218,6 +218,8 @@ fn main() {
             copy: commentary_copy,
             context: json!({"kind": "research_cycle"}),
             human_edit: false,
+            model_best_candidate_id: Some(commentary_winner.candidate_id.clone()),
+            verdict_corrected: false,
         },
     );
     print_card(
@@ -229,6 +231,8 @@ fn main() {
             copy: market_copy,
             context: json!({"kind": "research_cycle"}),
             human_edit: false,
+            model_best_candidate_id: Some(market_winner.candidate_id.clone()),
+            verdict_corrected: false,
         },
     );
 }

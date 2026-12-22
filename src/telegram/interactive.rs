@@ -188,7 +188,12 @@ pub fn candidate_views(
     let anchor = snapshot
         .and_then(|id| crate::storage::repository::load_snapshot(c, id).ok())
         .map(std::sync::Arc::new);
-    let briefs = two_engines::briefs_from_context(&persona.context, anchor)?;
+    // Corrupt stored briefs: no carousel, not a poisoned inbox row.
+    let briefs = match two_engines::briefs_from_context(&persona.context, anchor) {
+        Ok(briefs) => briefs,
+        Err(error) if error.is_stored_input() => return Ok(None),
+        Err(error) => return Err(error),
+    };
     let total = plan.candidates.len();
     let mut views = Vec::with_capacity(total);
     for (index, candidate) in plan.candidates.iter().enumerate() {
@@ -651,7 +656,13 @@ fn final_controls(
 
 /// Apply one review action through the shared state machine, with the
 /// same savepoint isolation the text-command path uses: a blocked
-/// prerequisite rejects this action only, never the inbox row.
+/// prerequisite or stored-input failure (R2: `Payload` from a
+/// wrong-shape stored plan/result parse, matching the sibling
+/// `process_commands` catch) rejects this action only, never the
+/// inbox row. `Schema` rides along via `is_stored_input()`
+/// deliberately (R7): no per-action producer exists today, and if
+/// one appears, rejecting this action with a recorded reason beats
+/// poisoning the drain. Systemic errors still propagate.
 #[allow(clippy::too_many_arguments)]
 fn apply_action(
     tx: &rusqlite::Transaction<'_>,
@@ -683,13 +694,23 @@ fn apply_action(
             tx.execute_batch("RELEASE human_review_action")?;
             Ok(result)
         }
-        Err(
-            StoreError::Input | StoreError::Blocked | StoreError::QueueFull | StoreError::Conflict,
-        ) => {
+        Err(error)
+            if error.is_stored_input()
+                || matches!(
+                    error,
+                    StoreError::Blocked | StoreError::QueueFull | StoreError::Conflict
+                ) =>
+        {
             tx.execute_batch("ROLLBACK TO human_review_action; RELEASE human_review_action")?;
             Ok(json!({"status":"rejected","reason":"REVIEW_PREREQUISITE_BLOCKED"}))
         }
-        Err(error) => Err(error),
+        Err(error) => {
+            // Release the savepoint so the caller's transaction is
+            // not left with a dangling savepoint on systemic errors.
+            let _ =
+                tx.execute_batch("ROLLBACK TO human_review_action; RELEASE human_review_action");
+            Err(error)
+        }
     }
 }
 
@@ -727,6 +748,21 @@ fn toast_for(result: &Value, applied: &str) -> String {
             _ => "Not applied.".into(),
         },
     }
+}
+
+/// The 4-hour review gate every review surface shares (N18):
+/// callbacks enforced it, text replies and pending prompts did not,
+/// so owner text reject/regenerate (and a pending reject/edit inside
+/// its 15-minute TTL) applied after the deadline, before the sweep.
+/// `None` deadline (no such revision) is not expired here; the
+/// lifecycle/revision checks decide those rows.
+fn review_window_expired(
+    tx: &rusqlite::Transaction<'_>,
+    draft: i64,
+    revision: u32,
+    now: i64,
+) -> Result<bool, StoreError> {
+    Ok(deliver::review_deadline(tx, draft, revision)?.is_some_and(|deadline| now >= deadline))
 }
 
 fn answer(callback_id: &str, text: Option<String>) -> Outbound {
@@ -848,9 +884,7 @@ fn handle_callback(
     let message_id = message_id.unwrap();
     // Review window (4 hours from delivery) passed but the expiry
     // sweep has not run yet: fail closed and strip the buttons now.
-    if deliver::review_deadline(tx, tap.draft, tap.revision)?
-        .is_some_and(|deadline| now >= deadline)
-    {
+    if review_window_expired(tx, tap.draft, tap.revision, now)? {
         handled.result = json!({"status":"rejected","reason":"REVIEW_EXPIRED","state":lifecycle});
         stale(
             &mut handled,
@@ -1380,6 +1414,21 @@ fn consume_pending(
         });
         return Ok(handled);
     }
+    // 4-hour review gate (N18): the prompt's own 15-minute TTL does
+    // not extend the review window.
+    if review_window_expired(tx, pending.draft, pending.revision, now)? {
+        clear(tx)?;
+        handled.result = json!({"status":"rejected","reason":"REVIEW_EXPIRED"});
+        handled.outbound.push(Outbound::Reply {
+            text: format!(
+                "Review window expired (4 hours from delivery); draft {} {} was not applied.",
+                pending.draft,
+                if pending.is_edit() { "edit" } else { "reject" }
+            ),
+            markup: None,
+        });
+        return Ok(handled);
+    }
     if text.trim().is_empty() {
         // Keep the prompt: a sticker/photo is not an edit. Empty or
         // oversized text that does arrive is decided by the existing
@@ -1622,11 +1671,19 @@ fn handle_message(
             )?;
             if exact && namespace == current_namespace(tx)? {
                 if reconciliation == Some("found") {
-                    review::found(tx, part, reply["message_id"].as_i64(), now)?
+                    match review::found(tx, part, reply["message_id"].as_i64(), now) {
+                        Ok(result) => result,
+                        Err(error) if error.is_stored_input() => {
+                            json!({"status":"rejected","reason":"FOUND_BLOCKED"})
+                        }
+                        Err(error) => return Err(error),
+                    }
                 } else {
                     match review::resend(tx, part, "telegram", now) {
                         Ok(result) => result,
-                        Err(StoreError::Blocked | StoreError::Input) => {
+                        Err(error)
+                            if error.is_stored_input() || matches!(error, StoreError::Blocked) =>
+                        {
                             json!({"status":"rejected","reason":"RESEND_BLOCKED"})
                         }
                         Err(error) => return Err(error),
@@ -1640,7 +1697,32 @@ fn handle_message(
         };
         return Ok(handled);
     }
-    match review::parse_action(text, draft, revision) {
+    let parsed = review::parse_action(text, draft, revision);
+    // 4-hour review gate (N18): text reject/regenerate/edit/promote
+    // on an awaiting_review draft respect the same deadline the
+    // buttons enforce. Approve keeps its existing currentness gate;
+    // shared is a post-ready disposition and is not gated here.
+    let expired_gate = match &parsed {
+        Ok(
+            Action::Reject { .. }
+            | Action::Regenerate
+            | Action::Edit { .. }
+            | Action::Promote { .. },
+        ) => {
+            draft_state(tx, draft)?.is_some_and(|(current, lifecycle)| {
+                current == revision && lifecycle == "awaiting_review"
+            }) && review_window_expired(tx, draft, revision, now)?
+        }
+        _ => false,
+    };
+    match parsed {
+        Ok(_) if expired_gate => {
+            handled.result = json!({"status":"rejected","reason":"REVIEW_EXPIRED"});
+            handled.outbound.push(Outbound::Reply {
+                text: "Review window expired (4 hours from delivery); nothing was applied.".into(),
+                markup: None,
+            });
+        }
         Ok(action) => {
             let result = apply_action(
                 tx,
@@ -1689,10 +1771,68 @@ fn handle_message(
     Ok(handled)
 }
 
+fn error_kind(error: &StoreError) -> &'static str {
+    match error {
+        StoreError::Sql(_) => "sql",
+        StoreError::Io(_) => "io",
+        StoreError::Schema => "schema",
+        StoreError::Permissions => "permissions",
+        StoreError::AlreadyRunning => "already_running",
+        StoreError::Conflict => "conflict",
+        StoreError::Blocked => "blocked",
+        StoreError::QueueFull => "queue_full",
+        StoreError::Input => "input",
+        StoreError::Payload(_) => "payload",
+        StoreError::Injected => "injected",
+    }
+}
+
+/// Dead-letter one inbox row (N4): mark it handled with a recorded
+/// `quarantined` outcome so later rows process and restart does not
+/// re-enter it. The raw update is retained for operator inspection.
+fn quarantine_inbox(
+    store: &mut Store,
+    inbox: i64,
+    now: i64,
+    user: Option<i64>,
+    error: &StoreError,
+) -> Result<(), StoreError> {
+    let kind = error_kind(error);
+    store.write(
+        now,
+        "telegram_inbox_quarantined",
+        Some(inbox),
+        json!({"error": kind}),
+        |tx| {
+            tx.execute(
+                "UPDATE telegram_inbox SET handled_at=?1,parsing_result=?2,actor_id=?3,outcome='quarantined' WHERE id=?4 AND handled_at IS NULL",
+                params![
+                    now,
+                    json!({"status":"quarantined","reason":"HANDLER_ERROR","error":kind})
+                        .to_string(),
+                    user,
+                    inbox
+                ],
+            )?;
+            counter(tx, "x_alpha_telegram_inbox_quarantined_total", "", 1)?;
+            Ok(())
+        },
+    )
+}
+
 /// Process unhandled inbox rows: callbacks, commands, pending prompts,
 /// and legacy text replies. Authorization is rechecked here even though
 /// ingress already filtered; unauthorized callbacks are answered
 /// silently and change nothing.
+///
+/// One unprocessable row must not poison all Telegram processing
+/// (N4): a row whose raw payload no longer parses, or whose handler
+/// fails with a per-row error (stored input, blocked prerequisite,
+/// queue-full, conflict), is quarantined with a recorded outcome and
+/// later rows still process. Systemic storage errors
+/// (Sql/Io/Permissions/AlreadyRunning/Injected) still propagate, and
+/// corrupt global Telegram state fails the drain before any row is
+/// touched, preserving the inbox for after the state is repaired.
 pub fn process_inbox(
     store: &mut Store,
     authorized: Option<i64>,
@@ -1700,6 +1840,10 @@ pub fn process_inbox(
     now: i64,
     ctx: &BotContext,
 ) -> Result<ProcessOutcome, StoreError> {
+    // Global-state preflight: corrupt telegram_json is not one row's
+    // fault. Fail before touching rows so human actions stay queued
+    // instead of being dead-lettered one by one.
+    deliver::state(store.read())?;
     let rows: Vec<(i64, i64, Vec<u8>)> = store
         .read()
         .prepare("SELECT id,bot_id,raw FROM telegram_inbox WHERE handled_at IS NULL ORDER BY id LIMIT 100")?
@@ -1707,7 +1851,13 @@ pub fn process_inbox(
         .collect::<Result<_, _>>()?;
     let mut outbound = Vec::new();
     for (inbox, bot, raw) in &rows {
-        let update: Value = serde_json::from_slice(raw)?;
+        let update: Value = match serde_json::from_slice(raw) {
+            Ok(update) => update,
+            Err(error) => {
+                quarantine_inbox(store, *inbox, now, None, &StoreError::Payload(error))?;
+                continue;
+            }
+        };
         let allowed = super::receive::authorized_update(&update, authorized, chat);
         let is_callback =
             update["callback_query"].is_object() || update["callback_id"].as_str().is_some();
@@ -1717,7 +1867,7 @@ pub fn process_inbox(
             update["message"]["from"]["id"].as_i64()
         };
         let mut row_outbound = Vec::new();
-        store.write(
+        let written = store.write(
             now,
             "telegram_inbox_handled",
             Some(*inbox),
@@ -1775,30 +1925,66 @@ pub fn process_inbox(
                 }
                 if handled.status_response {
                     if let (Some(draft), Some(_revision)) = (handled.draft, handled.revision) {
-                        let current: u32 = tx.query_row(
-                            "SELECT current_revision FROM drafts WHERE id=?1",
-                            [draft],
-                            |r| r.get(0),
-                        )?;
-                        let response = if result["reason"] == "VALIDATION_FAILED" {
-                            format!("Edit rejected. Rule report: {}", result["report"])
-                        } else {
-                            format!("Review response: {result}")
-                        };
-                        let response = if super::package::bounded(&response) {
-                            response
-                        } else {
-                            "Edit rejected. The full rule report is saved locally; use show and audit export."
-                                .into()
-                        };
-                        review::status(tx, draft, current, &response, now)?;
+                        let current: Option<u32> = tx
+                            .query_row(
+                                "SELECT current_revision FROM drafts WHERE id=?1",
+                                [draft],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        if let Some(current) = current {
+                            let response = if result["reason"] == "VALIDATION_FAILED" {
+                                format!("Edit rejected. Rule report: {}", result["report"])
+                            } else {
+                                format!("Review response: {result}")
+                            };
+                            let response = if super::package::bounded(&response) {
+                                response
+                            } else {
+                                "Edit rejected. The full rule report is saved locally; use show and audit export."
+                                    .into()
+                            };
+                            // Status card is best-effort: its failure
+                            // must not roll back the review action
+                            // that already applied in this transaction.
+                            match review::status(tx, draft, current, &response, now) {
+                                Ok(()) => {}
+                                Err(error) if error.is_stored_input() => {}
+                                Err(error) => return Err(error),
+                            }
+                        }
                     }
                 }
                 row_outbound = handled.outbound;
                 Ok(())
             },
-        )?;
-        outbound.append(&mut row_outbound);
+        );
+        match written {
+            Ok(()) => outbound.append(&mut row_outbound),
+            Err(error)
+                if error.is_stored_input()
+                    || matches!(
+                        error,
+                        StoreError::Blocked | StoreError::QueueFull | StoreError::Conflict
+                    ) =>
+            {
+                // The row transaction rolled back; dead-letter the
+                // row and keep draining (N4). Answer a quarantined
+                // callback so the spinner stops.
+                quarantine_inbox(store, *inbox, now, user, &error)?;
+                if let Some(callback_id) = super::receive::callback_id(&update)
+                    .or_else(|| update["callback_id"].as_str().map(str::to_string))
+                {
+                    outbound.push(answer(
+                        &callback_id,
+                        allowed.then(|| {
+                            "That action could not be processed; nothing was applied.".into()
+                        }),
+                    ));
+                }
+            }
+            Err(error) => return Err(error),
+        }
     }
     Ok(ProcessOutcome {
         handled: rows.len(),

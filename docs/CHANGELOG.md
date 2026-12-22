@@ -6,6 +6,26 @@ Added, Changed, Fixed, and Known limitations.
 The package version is taken from [Cargo.toml](../Cargo.toml).
 Phase completion and verification results are taken from [NOTES.md](../NOTES.md).
 
+## Unreleased — two-engines and audit fix rounds (2026-12-19 to 2026-12-22)
+
+- Research + Persona two-engines direction shipped: deterministic Research
+  briefs (Reddit, news RSS, manual X trends, observations, market,
+  opportunities), Persona candidates with PE-* validation, advisory editorial
+  memory, interactive Telegram review card (inline buttons, candidate
+  carousel) alongside text commands, 4-hour review expiry, and Inferway
+  (Qwen4) as second provider with a persisted local daily token budget.
+  Articles parked; legacy short/article code retained for existing drafts.
+- Audit HIGH fixes: market/opportunity briefs are exempt from prior-brief
+  saturation as recurring sources; Persona opportunity briefs bind
+  `opportunity_id` + `opportunity_version_hash` and are re-checked against
+  the active catalog at delivery/promote/edit/approve (unbound pre-upgrade
+  briefs fail closed); poisoned stored evidence fails only its job/draft
+  (`stored_input_invalid`) instead of crash-looping the controller.
+- Recorded deviation: PersonaPlan parsing strips a single outer markdown
+  fence before strict parsing (live Qwen4 fenced a valid plan on
+  2026-12-20); see ARCHITECTURE §7.5. The five-cycle live acceptance
+  sample remains open.
+
 ## [0.1.0]
 
 Release date: not recorded in the available phase handoffs.

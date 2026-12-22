@@ -219,3 +219,28 @@ fn recent_shared_copies_returns_only_shared_newest_first() {
     assert_eq!(store.recent_shared_copies(2).unwrap().len(), 2);
     assert!(store.recent_shared_copies(0).unwrap().is_empty());
 }
+
+#[test]
+fn advisory_warnings_are_capped_and_similarity_first() {
+    // Many pattern-only matches must not crowd out the genuine
+    // similar-wording warning, and the total is capped.
+    let candidate = "The mortals argue about the mountain while the mountain quietly leaves.";
+    let mut window: Vec<SharedCopy> = (0..30)
+        .map(|i| {
+            shared(
+                100 + i,
+                &format!("Completely different shared post number {i} about scanners."),
+                r#"{"candidates":[{"candidate_id":"c1","commentary":["x"],"metaphor":null,"writing_pattern":"DeadpanObservation"}],"verdict":{"best_candidate_id":"c1"}}"#,
+            )
+        })
+        .collect();
+    window.push(shared(1, candidate, "{}"));
+    let warnings = warnings_for(candidate, None, Some("DeadpanObservation"), &window, 0.80);
+    assert!(
+        warnings.len() <= super::memory::MAX_MEMORY_WARNINGS,
+        "{} warnings",
+        warnings.len()
+    );
+    assert_eq!(warnings[0].kind, MemoryWarningKind::SimilarWording);
+    assert_eq!(warnings[0].matched_draft_id, 1);
+}

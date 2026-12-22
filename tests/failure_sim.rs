@@ -114,10 +114,14 @@ fn no_approval(s: &Store) {
     );
 }
 fn definition(hour: u8, minute: u8) -> ScheduleDefinition {
+    // Research-cycle kind: a legacy-kind schedule set before the
+    // controller starts is retired by the upgrade seeding
+    // (initialize_schedules), which would silently disable the
+    // schedule under test. Clock/slot semantics are kind-agnostic.
     ScheduleDefinition {
         id: "chaos-schedule".into(),
-        kind: "legacy".into(),
-        format: "article".into(),
+        kind: "research_cycle".into(),
+        format: "short".into(),
         lane: "market".into(),
         opportunity: None,
         hour,

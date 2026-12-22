@@ -68,13 +68,37 @@ impl Rejection {
 }
 
 fn https_url_ok(url: &str) -> bool {
+    // ASCII only, no userinfo-shaped authority ("https://www.reddit.com@evil.example/"
+    // names evil.example as host), dotted host of plain labels with an
+    // optional numeric port.
     url.len() <= 512
         && url.starts_with("https://")
+        && url.is_ascii()
         && !url
             .bytes()
             .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
-        && url[8..].split('/').next().is_some_and(|host| {
-            host.contains('.') && !host.starts_with('.') && !host.ends_with('.')
+        && url[8..].split('/').next().is_some_and(|authority| {
+            if authority.contains('@') {
+                return false;
+            }
+            let host = match authority.rsplit_once(':') {
+                Some((host, port)) => {
+                    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                        return false;
+                    }
+                    host
+                }
+                None => authority,
+            };
+            host.contains('.')
+                && host.split('.').all(|label| {
+                    !label.is_empty()
+                        && label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                        && !label.starts_with('-')
+                        && !label.ends_with('-')
+                })
         })
 }
 

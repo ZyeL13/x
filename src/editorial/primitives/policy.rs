@@ -263,7 +263,13 @@ pub const CULTIVATION_BANNED: &[&str] = &[
     "old ancestor",
     "jade beauty",
 ];
-const NUMBER_WORDS: &[&str] = &[
+// "one" and "single" are deliberately absent: in commentary they are
+// overwhelmingly pronoun/adjective ("the one that...", "a single menu")
+// rather than a verifiable count assertion, and banning them consumed
+// repair rounds on false positives. Count assertions with digits or
+// other number words ("two", "first", "once", "double") stay banned,
+// and factual counts still belong to the bound frame alone.
+pub const NUMBER_WORDS: &[&str] = &[
     "zero",
     "nol",
     "kosong",
@@ -329,7 +335,6 @@ const NUMBER_WORDS: &[&str] = &[
     "ceban",
     "goban",
     "cetiao",
-    "one",
     "two",
     "three",
     "four",
@@ -411,7 +416,6 @@ const NUMBER_WORDS: &[&str] = &[
     "seekor",
     "sebutir",
     "selembar",
-    "single",
     "double",
     "triple",
     "once",
@@ -515,11 +519,13 @@ pub fn phrase_spans(text: &str, phrases: &[&str]) -> Vec<Range<usize>> {
 // Full-token segmentation catches concatenated cardinals/ordinals without
 // matching number substrings in ordinary words such as someone or kesatuan.
 fn segments(token: &str) -> bool {
+    // "one" remains segmentation vocabulary ("twentyone" is a count)
+    // even though standalone "one" is not banned; see NUMBER_WORDS.
     let mut reachable = vec![false; token.len() + 1];
     reachable[0] = true;
     for i in 0..token.len() {
         if reachable[i] {
-            for word in NUMBER_WORDS {
+            for word in NUMBER_WORDS.iter().copied().chain(["one"]) {
                 if token[i..].starts_with(word) {
                     reachable[i + word.len()] = true;
                 }
@@ -530,6 +536,9 @@ fn segments(token: &str) -> bool {
 }
 
 fn number_word(token: &str) -> bool {
+    if matches!(token, "one" | "ones" | "single" | "singles") {
+        return false;
+    }
     if NUMBER_WORDS.contains(&token)
         || token
             .strip_suffix('s')
@@ -685,5 +694,9 @@ mod tests {
             assert!(!numeric_spans(text).is_empty(), "{text}");
         }
         assert!(numeric_spans("kesatuan duanya pertamaX someone stone").is_empty());
+        // "one"/"single" are pronoun/adjective in commentary, not a
+        // count assertion; real number words stay banned.
+        assert!(numeric_spans("the one that survives may keep the single menu").is_empty());
+        assert!(!numeric_spans("two disciples").is_empty());
     }
 }

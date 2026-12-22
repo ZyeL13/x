@@ -461,10 +461,7 @@ fn repair_bound_logic() {
                 .find(|b| b.brief_id == candidate.brief_id)
                 .unwrap();
             let copy = render::render(candidate, brief).unwrap();
-            DeliveredHash {
-                hash: crate::domain::ids::content_hash(copy.text.as_bytes()),
-                revision_id: "7".into(),
-            }
+            DeliveredHash::from_copy(&copy.text, "7")
         })
         .collect();
     let mut context = context_at(now());
@@ -614,4 +611,168 @@ fn fenced_and_unfenced_plans_parse_fenced_garbage_fails() {
     assert!(request
         .system_instruction
         .contains("no markdown code fence"));
+}
+
+#[test]
+fn n12_normalized_duplicate_variant_fails_pe_duplicate() {
+    // Delivered copy differs only in case/whitespace/punctuation.
+    let plan = golden_plan();
+    let briefs = briefs();
+    let copy = render::render(&plan.candidates[0], &briefs[0]).unwrap();
+    let variant = copy.text.to_uppercase().replace(". ", "  !  ");
+    assert_ne!(variant, copy.text);
+    let mut context = context_at(now());
+    context.delivered = vec![DeliveredHash::from_copy(&variant, "9:1")];
+    let evaluation = evaluate(
+        &serde_json::to_vec(&plan).unwrap(),
+        &briefs,
+        &context,
+        &BTreeMap::new(),
+    );
+    assert!(
+        rules(&evaluation, "c1").contains(&"PE-DUPLICATE"),
+        "{:?}",
+        evaluation.candidates[0].report.violations
+    );
+}
+
+#[test]
+fn n13_duplicate_rendered_copy_in_plan_never_chosen() {
+    let mut plan = golden_plan();
+    // c2 renders identical copy to c1 (same brief, frame, commentary)
+    // but carries a different category: identity would be ambiguous.
+    plan.candidates[1].brief_id = plan.candidates[0].brief_id.clone();
+    plan.candidates[1].factual_frame_id = plan.candidates[0].factual_frame_id.clone();
+    plan.candidates[1].commentary = plan.candidates[0].commentary.clone();
+    plan.candidates[1].category = Category::B;
+    let evaluation = evaluate_plan(&plan);
+    assert!(rules(&evaluation, "c1").contains(&"PE-ORIGINALITY"));
+    assert!(rules(&evaluation, "c2").contains(&"PE-ORIGINALITY"));
+    assert_ne!(evaluation.chosen_candidate_id.as_deref(), Some("c1"));
+    assert_ne!(evaluation.chosen_candidate_id.as_deref(), Some("c2"));
+}
+
+#[test]
+fn n15_one_unrepairable_candidate_does_not_block_plan_repair() {
+    // c1 duplicates a delivered copy (unrepairable); every other
+    // candidate fails a repairable voice rule. Nothing is chosen and
+    // the bounded repair must still be offered.
+    let mut plan = golden_plan();
+    for candidate in &mut plan.candidates[1..] {
+        candidate.commentary = vec!["In today's fast-paced world, mortals argue loudly.".into()];
+    }
+    let briefs = briefs();
+    let copy = render::render(&plan.candidates[0], &briefs[0]).unwrap();
+    let mut context = context_at(now());
+    context.delivered = vec![DeliveredHash::from_copy(&copy.text, "9:1")];
+    let evaluation = evaluate(
+        &serde_json::to_vec(&plan).unwrap(),
+        &briefs,
+        &context,
+        &BTreeMap::new(),
+    );
+    assert!(evaluation.chosen_candidate_id.is_none());
+    assert!(rules(&evaluation, "c1").contains(&"PE-DUPLICATE"));
+    assert!(evaluation.repairable, "{:?}", evaluation.repair_errors);
+}
+
+#[test]
+fn policy_false_positives_may_march_one_single() {
+    for commentary in [
+        "The one that survives may keep the single quiet menu.",
+        "Mortals march toward the gate and call it progress.",
+        "May the sect stay lazy while mortals argue.",
+    ] {
+        let mut plan = golden_plan();
+        plan.candidates[1].commentary = vec![commentary.into()];
+        let evaluation = evaluate_plan(&plan);
+        assert!(
+            !rules(&evaluation, "c2").contains(&"PE-NUMBERS"),
+            "{commentary}: {:?}",
+            evaluation.candidates[1].report.violations
+        );
+    }
+    // Month-shaped uses and real number words still fail.
+    for commentary in [
+        "The gate opened in May and mortals queued.",
+        "Two disciples argued about the same chair.",
+    ] {
+        let mut plan = golden_plan();
+        plan.candidates[1].commentary = vec![commentary.into()];
+        let evaluation = evaluate_plan(&plan);
+        assert!(
+            rules(&evaluation, "c2").contains(&"PE-NUMBERS"),
+            "{commentary}"
+        );
+    }
+}
+
+#[test]
+fn n17_prompt_bounds_wired_and_shrink_covers_all_fields() {
+    let mut briefs = briefs();
+    // Configured bounds are stated in the prompt, not hardcoded 5-8.
+    let request = prompt::build_bounded(
+        "20261207",
+        &briefs,
+        &[],
+        None,
+        "attempt-1".into(),
+        "gpt-6-luna",
+        now() + TimeDelta::minutes(5),
+        6,
+        6,
+    )
+    .unwrap();
+    assert!(
+        request
+            .system_instruction
+            .contains("candidates:array of 6 to 6 candidate objects"),
+        "{}",
+        request.system_instruction
+    );
+    assert!(request.user_evidence.contains("\"candidate_bounds\""));
+
+    // Twelve briefs with huge fields still fit via the shrink loop.
+    for brief in &mut briefs {
+        brief.source_name = "x".repeat(4000);
+        brief.source_url = Some(format!("https://example.org/{}", "y".repeat(4000)));
+        brief.what_happened = "word ".repeat(1000);
+        brief.why_it_matters = "word ".repeat(1000);
+        brief.contradiction.note = "word ".repeat(1000);
+        brief.contradiction.fact_ids = (0..50)
+            .map(|i| format!("fact-{i}-{}", "z".repeat(200)))
+            .collect();
+    }
+    let many: Vec<_> = (0..12).map(|i| briefs[i % briefs.len()].clone()).collect();
+    let repair: Vec<String> = (0..50)
+        .map(|i| format!("error {i} {}", "e".repeat(2000)))
+        .collect();
+    let request = prompt::build_bounded(
+        "20261207",
+        &many,
+        &[],
+        Some(&repair),
+        "attempt-1".into(),
+        "gpt-6-luna",
+        now() + TimeDelta::minutes(5),
+        5,
+        8,
+    )
+    .unwrap();
+    assert!(request.system_instruction.len() + request.user_evidence.len() <= 24 * 1024);
+
+    // Brief count itself is bounded.
+    let too_many: Vec<_> = (0..13).map(|i| briefs[i % briefs.len()].clone()).collect();
+    assert!(prompt::build_bounded(
+        "20261207",
+        &too_many,
+        &[],
+        None,
+        "attempt-1".into(),
+        "gpt-6-luna",
+        now(),
+        5,
+        8,
+    )
+    .is_err());
 }

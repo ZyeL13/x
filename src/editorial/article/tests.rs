@@ -494,3 +494,19 @@ fn article_opportunity_total_supply_and_known_deadline_are_exact() {
     assert!(c.text.contains("tenggat 2026-12-08 10:00 UTC"));
     assert!(report(&article_plan(&b), &b).passed);
 }
+
+#[test]
+fn ar_duplicate_normalized_variant_matches() {
+    let b = article_brief(false);
+    let p = article_plan(&b);
+    let c = render::render(&p, &b).unwrap();
+    let variant = c.text.to_uppercase().replace(". ", "  !  ");
+    let mut x = context(b.snapshot());
+    x.delivered.push(DeliveredCopy {
+        lane: b.lane(),
+        format: "article",
+        hash: crate::editorial::primitives::text::normalized_copy_hash(&variant),
+        revision_id: "old".into(),
+    });
+    assert!(ArticleValidator::validate(&p, &c, &b, &x).has("AR-DUPLICATE"));
+}

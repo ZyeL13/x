@@ -252,3 +252,42 @@ fn local_token_budget_shape_gates_generation_readiness() {
     assert_eq!(restored.daily_token_budget, None);
     assert_eq!(restored.tokens_used_today, None);
 }
+
+#[test]
+fn generation_ready_requires_headroom_under_every_cap_shape() {
+    use rust_decimal::Decimal;
+    let mut q = QuotaStatus::unknown();
+    q.fresh = true;
+    q.support = Support::Supported;
+    q.free_eligibility = FreeEligibility::Eligible;
+    q.free_proof = FreeProof::FreePlanWithoutCredits;
+    q.requests_per_minute = Some(10);
+    q.concurrent_requests = Some(1);
+    q.max_output_tokens = Some(4000);
+
+    // Request cap: below is ready, at/over and a zero cap are not.
+    q.daily_requests = Some(80);
+    q.requests_used_today = Some(79);
+    assert!(q.generation_ready());
+    q.requests_used_today = Some(80);
+    assert!(!q.generation_ready());
+    q.requests_used_today = Some(81);
+    assert!(!q.generation_ready());
+    q.daily_requests = Some(0);
+    q.requests_used_today = Some(0);
+    assert!(!q.generation_ready());
+    q.daily_requests = None;
+    q.requests_used_today = None;
+
+    // Cost cap: same boundaries, no zero-cap asymmetry.
+    q.daily_cost_usd = Some(Decimal::ONE);
+    q.cost_used_today_usd = Some(Decimal::new(99, 2));
+    assert!(q.generation_ready());
+    q.cost_used_today_usd = Some(Decimal::ONE);
+    assert!(!q.generation_ready());
+    q.cost_used_today_usd = Some(Decimal::new(101, 2));
+    assert!(!q.generation_ready());
+    q.daily_cost_usd = Some(Decimal::ZERO);
+    q.cost_used_today_usd = Some(Decimal::ZERO);
+    assert!(!q.generation_ready());
+}

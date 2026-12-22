@@ -734,3 +734,240 @@ fn research_module_makes_zero_model_calls_by_construction() {
         assert!(!source.contains("CompletionRequest"));
     }
 }
+
+#[test]
+fn r4_exempt_kind_briefs_do_not_saturate_topic_candidates() {
+    // Prior market brief (constant URL/title) must not saturate a news
+    // candidate on the same URL, and daily market re-emission must not
+    // refresh a perpetual suppression window.
+    let market = classify::build_brief(
+        &classify::market_candidate(market_snapshot_at(now()), now()),
+        &config(),
+        "20261218",
+        "r-20261218-1".into(),
+        now() - TimeDelta::days(1),
+    )
+    .unwrap();
+    let mut news = candidate(
+        SourceKind::News,
+        "Binance lists a new pair for agents",
+        now() - TimeDelta::hours(1),
+    );
+    news.url = market.source_url.clone();
+    let outcome = run_cycle(
+        &config(),
+        "20261219",
+        vec![Box::new(StaticAdapter(vec![news]))],
+        std::slice::from_ref(&market),
+        now(),
+    );
+    assert_eq!(outcome.briefs.len(), 1, "{:?}", outcome.rejections);
+    assert_eq!(outcome.status, CycleStatus::BriefsEmittedBelowMin);
+    assert!(!outcome.briefs_min_met);
+
+    // Within-cycle: news accepted first on an opportunity verification
+    // URL does not suppress the opportunity candidate (and reverse
+    // order is symmetric by the same boundary rule).
+    let catalog = crate::sources::opportunities::parse_file(
+        &serde_json::to_vec(&fixtures::opportunity_json()).unwrap(),
+        fixtures::now(),
+    )
+    .unwrap();
+    let entry = catalog.entries()[0].clone();
+    let mut news = candidate(
+        SourceKind::News,
+        "Gate opens for early users",
+        fixtures::now() - TimeDelta::minutes(30),
+    );
+    news.url = Some(entry.verification_url().to_string());
+    let outcome = run_cycle(
+        &config(),
+        "20261207",
+        vec![
+            Box::new(StaticAdapter(vec![news])),
+            Box::new(OpportunityAdapter {
+                entries: vec![entry],
+            }),
+        ],
+        &[],
+        fixtures::now(),
+    );
+    let kinds: Vec<SourceKind> = outcome.briefs.iter().map(|b| b.source_kind).collect();
+    assert!(kinds.contains(&SourceKind::News), "{kinds:?}");
+    assert!(kinds.contains(&SourceKind::Opportunity), "{kinds:?}");
+}
+
+#[test]
+fn n14_what_happened_speculation_split_and_truncation_marker() {
+    // Feed-description speculation is not blanket-verified.
+    let mut item = candidate(
+        SourceKind::News,
+        "Agent framework release",
+        now() - TimeDelta::hours(2),
+    );
+    item.what_happened =
+        "Fixture News reported: The framework shipped a scheduler. It might replace every workflow tool. Analysts forecast rapid adoption."
+            .into();
+    item.excerpt = item.what_happened.clone();
+    let claims = classify::split_claims(&item).unwrap();
+    let verified: Vec<_> = claims
+        .iter()
+        .filter(|c| c.status == ClaimStatus::Verified)
+        .collect();
+    assert_eq!(verified.len(), 1, "{claims:?}");
+    assert!(verified[0].statement.contains("reported:"), "{claims:?}");
+    assert!(!verified[0].statement.contains("might"), "{claims:?}");
+    assert!(claims
+        .iter()
+        .any(|c| c.status == ClaimStatus::Speculation && c.statement.contains("might")));
+    assert!(claims
+        .iter()
+        .any(|c| c.status == ClaimStatus::Speculation && c.statement.contains("forecast")));
+
+    // All-speculation summary yields no verified claim at all.
+    item.what_happened = "The tool might ship soon and could be huge.".into();
+    item.excerpt = String::new();
+    let claims = classify::split_claims(&item).unwrap();
+    assert!(
+        claims.iter().all(|c| c.status != ClaimStatus::Verified),
+        "{claims:?}"
+    );
+
+    // Truncation is marked, inside the bound.
+    let truncated = super::sources::truncate_chars(
+        "one two three four five six seven eight nine ten eleven twelve",
+        20,
+    );
+    assert!(truncated.ends_with("..."), "{truncated}");
+    assert!(truncated.chars().count() <= 20, "{truncated}");
+    assert_eq!(
+        super::sources::truncate_chars("short text", 20),
+        "short text"
+    );
+}
+
+#[test]
+fn n16_reddit_permalink_score_and_children_bounds() {
+    let created = (now() - TimeDelta::hours(2)).timestamp();
+    let child = |permalink: &str, extra: serde_json::Value| {
+        let mut data = serde_json::json!({
+            "title":"Agents learn to use tools","permalink":permalink,
+            "created_utc":created,"selftext":"","over_18":false,
+            "stickied":false,"subreddit":"technology"
+        });
+        data.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::json!({"data": data})
+    };
+    let body = serde_json::json!({"data":{"children":[
+        child("/r/technology/comments/abc/agents/", serde_json::json!({})),
+        child("@evil.example/x", serde_json::json!({"score":5,"num_comments":2})),
+        child("//evil.example/x", serde_json::json!({"score":5,"num_comments":2})),
+        child("/r/technology/comments/def/more/", serde_json::json!({"score":7,"num_comments":3}))
+    ]}})
+    .to_string();
+    let (base, _requests, handle) = server(vec![(200, body)]);
+    let mut adapter = RedditAdapter {
+        subs: vec!["technology".into()],
+        base_url: base,
+        limit_per_sub: 2,
+        user_agent: "fixture".into(),
+    };
+    let outcome = adapter.collect(now()).unwrap();
+    handle.join().unwrap();
+    // Children bounded at the requested limit; hostile permalinks dropped.
+    assert_eq!(outcome.candidates.len(), 1, "{:?}", outcome.candidates);
+    let collected = &outcome.candidates[0];
+    assert_eq!(
+        collected.url.as_deref(),
+        Some("https://www.reddit.com/r/technology/comments/abc/agents/")
+    );
+    // Missing score/comments are unknown, never asserted as 0.
+    assert_eq!(collected.score, None);
+    assert_eq!(collected.comment_count, None);
+    assert!(
+        !collected.why_it_matters.contains("score of 0"),
+        "{}",
+        collected.why_it_matters
+    );
+    assert!(
+        !collected.why_it_matters.contains("0 comments"),
+        "{}",
+        collected.why_it_matters
+    );
+
+    // Userinfo-shaped and non-ASCII source URLs fail verification.
+    for url in [
+        "https://www.reddit.com@evil.example/x",
+        "https://exämple.org/story",
+        "https://example.org:bad/story",
+    ] {
+        let mut item = candidate(SourceKind::News, "A story", now() - TimeDelta::hours(1));
+        item.url = Some(url.into());
+        assert_eq!(
+            verify(&item, &config(), now()).unwrap_err().reason_code,
+            ReasonCode::Fabricated,
+            "{url}"
+        );
+    }
+}
+
+#[test]
+fn example_intake_entries_are_refused_at_collect_and_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let trends = dir.path().join("trends.json");
+    std::fs::write(
+        &trends,
+        serde_json::json!({"schema_version":1,"trends":[{
+            "url":"https://x.com/example/status/0",
+            "topic":"EXAMPLE ONLY - replace with a real attested trend",
+            "what_happened":"EXAMPLE ONLY: describe what actually happened.",
+            "published_at":(now()-TimeDelta::hours(4)).to_rfc3339(),
+            "attested_by":"EXAMPLE-zyel"
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut adapter = XManualAdapter {
+        path: trends.clone(),
+    };
+    assert!(adapter.collect(now()).is_err());
+    assert!(super::sources::x::validate_trends_bytes(&std::fs::read(&trends).unwrap()).is_err());
+
+    let observations = dir.path().join("observations.json");
+    std::fs::write(
+        &observations,
+        serde_json::json!({"schema_version":1,"observations":[{
+            "text":"EXAMPLE ONLY - replace with a real observation",
+            "observed_at":(now()-TimeDelta::days(1)).to_rfc3339(),
+            "attested_by":"EXAMPLE-zyel"
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut adapter = ObservationsAdapter {
+        path: observations.clone(),
+    };
+    assert!(adapter.collect(now()).is_err());
+    assert!(super::sources::observations::validate_observations_bytes(
+        &std::fs::read(&observations).unwrap()
+    )
+    .is_err());
+
+    // A real entry mentioning the word example in prose still passes.
+    std::fs::write(
+        &trends,
+        serde_json::json!({"schema_version":1,"trends":[{
+            "url":"https://x.com/someone/status/42",
+            "topic":"An example of agent drama",
+            "what_happened":"An agent deleted a staging database.",
+            "published_at":(now()-TimeDelta::hours(4)).to_rfc3339(),
+            "attested_by":"zyel"
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let mut adapter = XManualAdapter { path: trends };
+    assert_eq!(adapter.collect(now()).unwrap().candidates.len(), 1);
+}

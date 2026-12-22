@@ -84,6 +84,12 @@ fn request() -> CompletionRequest {
         deadline: "2026-12-16T04:00:00Z".parse().unwrap(),
     }
 }
+fn estimate() -> u64 {
+    estimate_tokens(
+        request().system_instruction.len() + request().user_evidence.len(),
+        4000,
+    )
+}
 fn primed(
     replies: Vec<Result<Reply, ProviderError>>,
     counted_today: u64,
@@ -189,8 +195,12 @@ fn billing_signal_voids_proof_and_blocks_without_transport() {
     let error = adapter.complete(&request()).unwrap_err();
     assert_eq!(error.code, ProviderCode::FreeTierIneligible);
     assert_eq!(error.certainty, DeliveryCertainty::NotDispatched);
-    // The refusal itself counted no tokens.
-    assert_eq!(adapter.quota_status().unwrap().tokens_used_today, Some(0));
+    // No usage was reported, so the conservative estimate counted; the
+    // local refusal after the block counts nothing more.
+    assert_eq!(
+        adapter.quota_status().unwrap().tokens_used_today,
+        Some(estimate())
+    );
 }
 
 #[test]
@@ -237,8 +247,12 @@ fn rate_limit_and_5xx_follow_bounded_retry_classification() {
     let (mut adapter, _clock) = primed(vec![Ok(reply(503, &fixture("error-503.json")))], 0);
     let error = adapter.complete(&request()).unwrap_err();
     assert_eq!(error.category, ProviderCategory::TransientService);
-    // Known refusals count no tokens against the local budget.
-    assert_eq!(adapter.quota_status().unwrap().tokens_used_today, Some(0));
+    // Non-2xx without usage counts the conservative estimate: generation
+    // may have run, and the local cap must never under-count.
+    assert_eq!(
+        adapter.quota_status().unwrap().tokens_used_today,
+        Some(estimate())
+    );
 }
 
 #[test]
@@ -325,4 +339,314 @@ fn spacing_and_unknown_outcome_estimate() {
         adapter.complete(&request()).unwrap_err().code,
         ProviderCode::DailyQuota
     );
+}
+
+fn good_value() -> Value {
+    serde_json::from_slice(&fixture("good.json")).unwrap()
+}
+fn body_of(value: &Value) -> Vec<u8> {
+    serde_json::to_vec(value).unwrap()
+}
+
+#[test]
+fn escaped_key_echo_is_redacted_from_every_retained_field() {
+    // The wire body carries the key JSON-escaped (\u0069 = 'i'); parsing
+    // decodes it, so literal-only redaction would persist the real key.
+    let escaped = "\\u0069nferway-test-sentinel-key";
+    let mut value = good_value();
+    value["choices"][0]["message"]["content"] = json!(format!("echo {SENTINEL} end"));
+    let mut body = body_of(&value);
+    // Re-escape the sentinel occurrences in the serialized body.
+    let text = String::from_utf8(body).unwrap().replace(SENTINEL, escaped);
+    body = text.into_bytes();
+    assert!(!String::from_utf8_lossy(&body).contains(SENTINEL));
+    let (mut adapter, _clock) = primed(vec![Ok(reply(200, &body))], 0);
+    let response = adapter.complete(&request()).unwrap();
+    assert!(!response.assistant_content.contains(SENTINEL));
+    assert!(response.assistant_content.contains("[REDACTED]"));
+    assert!(!String::from_utf8_lossy(response.raw_response.as_bytes()).contains(SENTINEL));
+
+    // Model and request-id echoes are filtered too.
+    let mut value = good_value();
+    value["model"] = json!(SENTINEL);
+    value["id"] = json!(SENTINEL);
+    let (mut adapter, _clock) = primed(vec![Ok(reply(200, &body_of(&value)))], 0);
+    let error = adapter.complete(&request()).unwrap_err();
+    assert_eq!(error.code, ProviderCode::ModelSubstituted);
+    let received = error.received.unwrap();
+    assert_eq!(received.returned_model, "[REDACTED]");
+    assert_eq!(received.provider_request_id, None);
+    assert!(!String::from_utf8_lossy(received.raw_response.as_bytes()).contains(SENTINEL));
+}
+
+#[test]
+fn structure_diagnostic_is_bounded_and_redacted() {
+    let mut value = json!({});
+    value[format!("{SENTINEL}{}", "k".repeat(10_000))] = json!({"nested": [1, 2, 3]});
+    for i in 0..40 {
+        value[format!("field{i}")] = json!({"a": {"b": {"c": {"d": i}}}});
+    }
+    let diagnostic = structure_diagnostic(&body_of(&value), SENTINEL);
+    assert!(diagnostic.len() <= 4096, "{}", diagnostic.len());
+    assert!(!diagnostic.contains(SENTINEL));
+}
+
+#[test]
+fn positive_or_malformed_cost_on_200_is_a_billing_signal() {
+    for cost in [json!(0.01), json!("0.5"), json!("not-money"), json!(-1)] {
+        let mut value = good_value();
+        value["cost_usd"] = cost.clone();
+        let (mut adapter, clock) = primed(vec![Ok(reply(200, &body_of(&value)))], 0);
+        let error = adapter.complete(&request()).unwrap_err();
+        assert_eq!(error.code, ProviderCode::FreeTierIneligible, "{cost}");
+        assert!(error.received.is_some());
+        let quota = adapter.quota_status().unwrap();
+        assert_eq!(quota.free_eligibility, FreeEligibility::Ineligible);
+        assert!(!quota.generation_ready());
+        clock.advance(Duration::from_secs(60));
+        let error = adapter.complete(&request()).unwrap_err();
+        assert_eq!(error.certainty, DeliveryCertainty::NotDispatched);
+    }
+    // Explicit zero cost stays a normal free candidate.
+    let mut value = good_value();
+    value["cost_usd"] = json!(0);
+    let (mut adapter, _clock) = primed(vec![Ok(reply(200, &body_of(&value)))], 0);
+    assert!(adapter.complete(&request()).is_ok());
+}
+
+#[test]
+fn status_402_is_billing_regardless_of_envelope_code() {
+    assert_eq!(
+        classify(402, "quota_exceeded"),
+        (
+            ProviderCategory::Authentication,
+            ProviderCode::FreeTierIneligible
+        )
+    );
+    let body = br#"{"error":{"code":"quota_exceeded","message":"pay"}}"#;
+    let (mut adapter, _clock) = primed(vec![Ok(reply(402, body))], 0);
+    let error = adapter.complete(&request()).unwrap_err();
+    assert_eq!(error.code, ProviderCode::FreeTierIneligible);
+    assert_eq!(
+        adapter.quota_status().unwrap().free_eligibility,
+        FreeEligibility::Ineligible
+    );
+}
+
+#[test]
+fn body_failure_classifies_by_failure_kind_on_clean_200() {
+    for (failure, category, code, certainty) in [
+        (
+            BodyFailure::Incomplete,
+            ProviderCategory::Transport,
+            ProviderCode::BodyIncomplete,
+            DeliveryCertainty::OutcomeUnknown,
+        ),
+        (
+            BodyFailure::Timeout,
+            ProviderCategory::Timeout,
+            ProviderCode::Timeout,
+            DeliveryCertainty::OutcomeUnknown,
+        ),
+        (
+            BodyFailure::Oversized,
+            ProviderCategory::MalformedResponse,
+            ProviderCode::ResponseTooLarge,
+            DeliveryCertainty::ResponseReceived,
+        ),
+    ] {
+        let mut truncated = reply(200, &fixture("good.json"));
+        truncated.body_failure = Some(failure);
+        let (mut adapter, _clock) = primed(vec![Ok(truncated)], 0);
+        let error = adapter.complete(&request()).unwrap_err();
+        assert_eq!(
+            (error.category, error.code, error.certainty),
+            (category, code, certainty)
+        );
+    }
+    // A truncated 402 is still billing, not a transport failure.
+    let mut truncated = reply(402, &fixture("error-402.json"));
+    truncated.body_failure = Some(BodyFailure::Incomplete);
+    let (mut adapter, _clock) = primed(vec![Ok(truncated)], 0);
+    assert_eq!(
+        adapter.complete(&request()).unwrap_err().code,
+        ProviderCode::FreeTierIneligible
+    );
+}
+
+#[test]
+fn extra_choices_wrong_role_and_tool_calls_are_rejected() {
+    let mut value = good_value();
+    let choice = value["choices"][0].clone();
+    value["choices"] = json!([choice.clone(), choice]);
+    let (mut adapter, _clock) = primed(vec![Ok(reply(200, &body_of(&value)))], 0);
+    assert_eq!(
+        adapter.complete(&request()).unwrap_err().code,
+        ProviderCode::MalformedResponse
+    );
+
+    let mut value = good_value();
+    value["choices"][0]["message"]["role"] = json!("user");
+    let (mut adapter, _clock) = primed(vec![Ok(reply(200, &body_of(&value)))], 0);
+    assert_eq!(
+        adapter.complete(&request()).unwrap_err().code,
+        ProviderCode::MalformedResponse
+    );
+
+    let mut value = good_value();
+    value["choices"][0]["message"]["tool_calls"] =
+        json!([{"id": "call-1", "function": {"name": "f"}}]);
+    let (mut adapter, _clock) = primed(vec![Ok(reply(200, &body_of(&value)))], 0);
+    assert_eq!(
+        adapter.complete(&request()).unwrap_err().code,
+        ProviderCode::ToolRequest
+    );
+}
+
+#[test]
+fn capabilities_billing_signal_arms_the_block() {
+    let (mut adapter, _clock) = make_adapter(vec![Ok(reply(402, &fixture("error-402.json")))], 0);
+    assert_eq!(
+        adapter.capabilities(MODEL).unwrap_err().code,
+        ProviderCode::FreeTierIneligible
+    );
+    let quota = adapter.quota_status().unwrap();
+    assert_eq!(quota.free_eligibility, FreeEligibility::Ineligible);
+    assert!(!quota.generation_ready());
+}
+
+#[test]
+fn rearmed_billing_block_survives_restart_construction() {
+    let clock = Arc::new(TestClock::new(
+        "2026-12-16T03:00:00Z".parse::<DateTime<Utc>>().unwrap(),
+    ));
+    let mut adapter = Inferway::new_rearmed(
+        settings(),
+        SecretString::new(SENTINEL.to_owned()).unwrap(),
+        clock,
+        0,
+        true,
+    );
+    let quota = adapter.quota_status().unwrap();
+    assert_eq!(quota.free_eligibility, FreeEligibility::Ineligible);
+    assert_eq!(quota.free_proof, FreeProof::Unproven);
+    // Refuses locally before any transport use.
+    let error = adapter.complete(&request()).unwrap_err();
+    assert_eq!(error.code, ProviderCode::FreeTierIneligible);
+    assert_eq!(error.certainty, DeliveryCertainty::NotDispatched);
+}
+
+struct AdvancingTransport {
+    clock: Arc<TestClock>,
+    calls: Arc<std::sync::Mutex<Vec<(String, Duration)>>>,
+}
+impl Transport for AdvancingTransport {
+    fn call(
+        &mut self,
+        _key: &SecretString,
+        method: &str,
+        _url: &str,
+        _body: Option<&Value>,
+        timeout: Duration,
+        _max_bytes: usize,
+    ) -> Result<Reply, ProviderError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((method.to_owned(), timeout));
+        // The metadata GET consumes more than the request's remaining time.
+        self.clock.advance(Duration::from_secs(10));
+        Ok(reply(200, &fixture("models.json")))
+    }
+}
+
+#[test]
+fn metadata_get_is_deadline_bounded_and_dispatch_rechecks_deadline() {
+    let clock = Arc::new(TestClock::new(
+        "2026-12-16T03:00:00Z".parse::<DateTime<Utc>>().unwrap(),
+    ));
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut adapter = Inferway::with_transport(
+        settings(),
+        SecretString::new(SENTINEL.to_owned()).unwrap(),
+        clock.clone(),
+        0,
+        Box::new(AdvancingTransport {
+            clock: clock.clone(),
+            calls: calls.clone(),
+        }),
+    );
+    let mut req = request();
+    req.deadline = "2026-12-16T03:00:05Z".parse().unwrap();
+    let error = adapter.complete(&req).unwrap_err();
+    assert_eq!(error.code, ProviderCode::DeadlineExceeded);
+    assert_eq!(error.certainty, DeliveryCertainty::NotDispatched);
+    // Only the metadata GET ran, bounded by the 5s remaining (not the
+    // 15s metadata timeout); no POST dispatched past the deadline.
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "GET");
+    assert_eq!(calls[0].1, Duration::from_secs(5));
+}
+
+#[test]
+fn http_transport_does_not_follow_redirects() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        listener.set_nonblocking(false).unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let mut chunk = [0_u8; 1024];
+        loop {
+            let count = stream.read(&mut chunk).unwrap();
+            if count == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..count]);
+            if bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let response = format!(
+            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{addr}/evil\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+        // A followed redirect would arrive as a second connection.
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        let mut second = false;
+        while std::time::Instant::now() < deadline {
+            if listener.accept().is_ok() {
+                second = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        (String::from_utf8_lossy(&bytes).into_owned(), second)
+    });
+    let mut transport = HttpTransport {
+        connect_timeout: Duration::from_secs(1),
+    };
+    let key = SecretString::new(SENTINEL.to_owned()).unwrap();
+    let body = json!({"model": MODEL, "messages": []});
+    let reply = transport
+        .call(
+            &key,
+            "POST",
+            &format!("http://{addr}/chat/completions"),
+            Some(&body),
+            Duration::from_secs(3),
+            65536,
+        )
+        .unwrap();
+    assert_eq!(reply.status, 307);
+    let (sent, second) = server.join().unwrap();
+    assert!(sent.starts_with("POST /chat/completions"), "{sent}");
+    assert!(!second, "redirect target must never be contacted");
 }

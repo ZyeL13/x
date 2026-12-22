@@ -3,7 +3,9 @@
 //! supplies `inputs/trends.json` and attests each entry. A missing file is
 //! zero candidates, not an error. A malformed file fails closed: no briefs
 //! from it, and the error is recorded in the cycle rejection log.
-use super::{truncate_chars, CollectOutcome, SourceAdapter, SourceCandidate, SourceError};
+use super::{
+    is_example_marker, truncate_chars, CollectOutcome, SourceAdapter, SourceCandidate, SourceError,
+};
 use crate::research::brief::{SourceKind, VerificationMethod};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -77,6 +79,16 @@ impl SourceAdapter for XManualAdapter {
                 "trends file holds more than 50 entries; refusing it whole (fail closed)",
             ));
         }
+        // Collect-time validation is the import-time validation: a
+        // file that `research import` would refuse (bad URL, oversized
+        // fields, EXAMPLE entries) yields no candidates here either,
+        // instead of weaker collect-time truncation.
+        if let Err(detail) = validate_trends(&file) {
+            return Err(SourceError::new(
+                "x_manual",
+                format!("invalid trends file, no briefs from it (fail closed): {detail}"),
+            ));
+        }
         let mut candidates = Vec::new();
         for trend in file.trends {
             let published = DateTime::parse_from_rfc3339(&trend.published_at)
@@ -113,15 +125,10 @@ impl SourceAdapter for XManualAdapter {
     }
 }
 
-/// Strict validation of a trends file for `research import`: same rules
-/// the adapter applies at collect time, plus field bounds the adapter
-/// only truncates. Returns the entry count.
-pub fn validate_trends_bytes(bytes: &[u8]) -> Result<usize, String> {
-    if bytes.len() > 256 * 1024 {
-        return Err("trends file exceeds 256 KiB".into());
-    }
-    let file: TrendsFile =
-        serde_json::from_slice(bytes).map_err(|e| format!("malformed trends file: {e}"))?;
+/// Strict validation of a trends file, shared by `research import`
+/// and collect time: field bounds, HTTPS URL shape, parseable dates,
+/// and the EXAMPLE-entry guard. Returns the entry count.
+fn validate_trends(file: &TrendsFile) -> Result<usize, String> {
     if file.schema_version != 1 {
         return Err(format!(
             "trends schema_version must be 1, got {}",
@@ -132,6 +139,20 @@ pub fn validate_trends_bytes(bytes: &[u8]) -> Result<usize, String> {
         return Err("trends file holds more than 50 entries".into());
     }
     for trend in &file.trends {
+        if is_example_marker(
+            Some(&trend.attested_by),
+            &[
+                &trend.topic,
+                &trend.what_happened,
+                trend.why_it_matters.as_deref().unwrap_or(""),
+                trend.note.as_deref().unwrap_or(""),
+            ],
+        ) {
+            return Err(format!(
+                "trend {:?} is an EXAMPLE entry; replace it with a real human-attested trend",
+                trend.topic
+            ));
+        }
         if !crate::app::two_engines::valid_shared_url(&trend.url) {
             return Err(format!(
                 "trend {:?} url must be an HTTPS URL of at most 512 bytes",
@@ -157,4 +178,15 @@ pub fn validate_trends_bytes(bytes: &[u8]) -> Result<usize, String> {
             .map_err(|_| format!("trend {:?} has an unparseable published_at", trend.topic))?;
     }
     Ok(file.trends.len())
+}
+
+/// Strict validation of a trends file for `research import`.
+/// Returns the entry count.
+pub fn validate_trends_bytes(bytes: &[u8]) -> Result<usize, String> {
+    if bytes.len() > 256 * 1024 {
+        return Err("trends file exceeds 256 KiB".into());
+    }
+    let file: TrendsFile =
+        serde_json::from_slice(bytes).map_err(|e| format!("malformed trends file: {e}"))?;
+    validate_trends(&file)
 }

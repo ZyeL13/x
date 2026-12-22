@@ -11,7 +11,7 @@ use super::*;
 use crate::clock::Clock;
 use crate::config::{SecretString, Settings};
 use chrono::{DateTime, TimeDelta, Utc};
-use reqwest::blocking::Client;
+use reqwest::{blocking::Client, redirect::Policy};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -80,7 +80,32 @@ impl Inferway {
         clock: Arc<dyn Clock>,
         counted_today: u64,
     ) -> Self {
-        Self::with_transport(settings, key, clock, counted_today, Box::new(HttpTransport))
+        Self::new_rearmed(settings, key, clock, counted_today, false)
+    }
+    /// Construct with the billing block re-armed from a persisted signal.
+    /// The block itself is adapter memory; the caller owns persistence
+    /// (e.g. a stored attempt whose error code was FREE_TIER_INELIGIBLE or
+    /// whose reported cost was positive) and passes `billing_blocked` so a
+    /// restart cannot silently restore eligibility after a billing signal.
+    pub fn new_rearmed(
+        settings: Settings,
+        key: SecretString,
+        clock: Arc<dyn Clock>,
+        counted_today: u64,
+        billing_blocked: bool,
+    ) -> Self {
+        let connect_timeout = Duration::from_secs(settings.http.connect_timeout_seconds.max(1));
+        let mut adapter = Self::with_transport(
+            settings,
+            key,
+            clock,
+            counted_today,
+            Box::new(HttpTransport { connect_timeout }),
+        );
+        if billing_blocked {
+            adapter.block = Some(Block::Billing);
+        }
+        adapter
     }
     fn with_transport(
         settings: Settings,
@@ -120,6 +145,38 @@ impl Inferway {
     fn count(&mut self, tokens: u64) {
         self.counted_tokens = self.counted_tokens.saturating_add(tokens);
     }
+    /// Arm the fail-closed block from any observed error, whichever call
+    /// surfaced it (completion or the capabilities GET inside it). A
+    /// positive reported cost on a retained candidate is a billing signal
+    /// even when the error itself classified as something else.
+    fn note_error_block(&mut self, error: &ProviderError, now: DateTime<Utc>) {
+        let positive_cost = error
+            .received
+            .as_deref()
+            .and_then(|received| received.reported_cost_usd)
+            .is_some_and(|cost| cost > rust_decimal::Decimal::ZERO);
+        match error.code {
+            ProviderCode::FreeTierIneligible => self.block = Some(Block::Billing),
+            _ if positive_cost => self.block = Some(Block::Billing),
+            ProviderCode::DailyQuota => {
+                self.block = Some(Block::FreeQuotaExhausted {
+                    until: error.reset_at.unwrap_or_else(|| next_utc_midnight(now)),
+                });
+            }
+            _ => {}
+        }
+    }
+    fn safe_id(&self, value: Option<&String>) -> Option<String> {
+        value
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 128
+                    && !s.contains(self.key.expose())
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            })
+            .cloned()
+    }
     fn response_error(&self, reply: &Reply, envelope: Option<&str>) -> ProviderError {
         let code = envelope
             .map(str::to_owned)
@@ -139,21 +196,51 @@ impl Inferway {
                 .get("x-ratelimit-reset")
                 .and_then(|value| parse_reset(value));
         }
-        error.diagnostic = PrivateBytes::new(structure_diagnostic(&reply.body).into_bytes());
+        error.provider_request_id = self.safe_id(reply.headers.get("x-request-id"));
+        error.diagnostic =
+            PrivateBytes::new(structure_diagnostic(&reply.body, self.key.expose()).into_bytes());
         error
     }
-}
-
-impl ModelProvider for Inferway {
-    fn identity(&self) -> ProviderIdentity {
-        ProviderIdentity {
-            name: "inferway",
-            adapter_version: "1",
+    /// Error for a reply whose body did not arrive whole. Envelope/status
+    /// classification wins when present (a truncated 402 is still billing);
+    /// only an otherwise-clean 2xx is classified by the body failure:
+    /// incomplete/timeout bodies are transport failures with unknown
+    /// outcome, oversize is malformed with the response received.
+    fn body_failure_error(&self, reply: &Reply, envelope: Option<&str>) -> ProviderError {
+        if envelope.is_some() || !(200..300).contains(&reply.status) {
+            return self.response_error(reply, envelope);
         }
+        let (category, code, certainty) = match reply.body_failure {
+            Some(BodyFailure::Oversized) => (
+                ProviderCategory::MalformedResponse,
+                ProviderCode::ResponseTooLarge,
+                DeliveryCertainty::ResponseReceived,
+            ),
+            Some(BodyFailure::Timeout) => (
+                ProviderCategory::Timeout,
+                ProviderCode::Timeout,
+                DeliveryCertainty::OutcomeUnknown,
+            ),
+            _ => (
+                ProviderCategory::Transport,
+                ProviderCode::BodyIncomplete,
+                DeliveryCertainty::OutcomeUnknown,
+            ),
+        };
+        let mut error = provider_error(category, code, certainty);
+        error.http_status = Some(reply.status);
+        error.provider_request_id = self.safe_id(reply.headers.get("x-request-id"));
+        error.diagnostic =
+            PrivateBytes::new(structure_diagnostic(&reply.body, self.key.expose()).into_bytes());
+        error
     }
-    fn capabilities(
+    /// Capabilities, with the metadata GET bounded by `max_timeout` when
+    /// the caller has a deadline (a completion must not spend its whole
+    /// remaining budget, or dispatch past its deadline, on metadata).
+    fn capabilities_within(
         &mut self,
         selected_model: &str,
+        max_timeout: Option<Duration>,
     ) -> Result<ProviderCapabilities, ProviderError> {
         if selected_model != MODEL {
             return Err(provider_error(
@@ -187,24 +274,55 @@ impl ModelProvider for Inferway {
             );
             return Err(error);
         }
+        let timeout = Duration::from_secs(self.settings.http.metadata_timeout_seconds)
+            .min(max_timeout.unwrap_or(Duration::MAX));
+        if timeout.is_zero() {
+            return Err(provider_error(
+                ProviderCategory::InvalidRequest,
+                ProviderCode::DeadlineExceeded,
+                DeliveryCertainty::NotDispatched,
+            ));
+        }
         self.last_metadata_start = Some(now);
         let reply = self.transport.call(
             &self.key,
             "GET",
             &format!("{BASE}/models"),
             None,
-            Duration::from_secs(self.settings.http.metadata_timeout_seconds),
+            timeout,
             self.settings.http.completion_max_bytes,
         )?;
-        if reply.body_failure.is_some()
-            || !(200..300).contains(&reply.status)
-            || error_envelope(&reply.body).is_some()
+        let envelope = error_envelope(&reply.body);
+        if reply.body_failure.is_some() || !(200..300).contains(&reply.status) || envelope.is_some()
         {
-            return Err(self.response_error(&reply, None));
+            let error = if reply.body_failure.is_some() {
+                self.body_failure_error(&reply, envelope.as_deref())
+            } else {
+                self.response_error(&reply, envelope.as_deref())
+            };
+            // A billing/quota signal on the metadata GET arms the same
+            // fail-closed block as one on a completion.
+            self.note_error_block(&error, self.clock.now_utc());
+            return Err(error);
         }
         let capabilities = parse_models(&reply)?;
-        self.capabilities = Some((now, capabilities.clone()));
+        self.capabilities = Some((self.clock.monotonic(), capabilities.clone()));
         Ok(capabilities)
+    }
+}
+
+impl ModelProvider for Inferway {
+    fn identity(&self) -> ProviderIdentity {
+        ProviderIdentity {
+            name: "inferway",
+            adapter_version: "1",
+        }
+    }
+    fn capabilities(
+        &mut self,
+        selected_model: &str,
+    ) -> Result<ProviderCapabilities, ProviderError> {
+        self.capabilities_within(selected_model, None)
     }
     fn quota_status(&mut self) -> Result<QuotaStatus, ProviderError> {
         // No provider metadata exists to fetch: readiness is the local
@@ -262,10 +380,13 @@ impl ModelProvider for Inferway {
             .len()
             .saturating_add(request.user_evidence.len());
         if input_bytes > self.settings.generation.input_max_bytes
-            || request.system_instruction.is_empty()
-            || request.user_evidence.is_empty()
+            || request.system_instruction.trim().is_empty()
+            || request.user_evidence.trim().is_empty()
+            || request.expected_schema.name.trim().is_empty()
             || request.expected_schema.version == 0
             || request.attempt_id.is_empty()
+            || request.attempt_id.len() > 128
+            || request.max_output_tokens == 0
         {
             return Err(provider_error(
                 ProviderCategory::InvalidRequest,
@@ -323,7 +444,27 @@ impl ModelProvider for Inferway {
             );
             return Err(error);
         }
-        let capabilities = self.capabilities(MODEL)?;
+        // The metadata GET is bounded by the request deadline, and the
+        // deadline is re-checked with a fresh clock afterwards: dispatch
+        // must never happen at or past it on a stale `now`.
+        let remaining_before_metadata = request
+            .deadline
+            .signed_duration_since(now)
+            .to_std()
+            .unwrap_or_default();
+        let capabilities = self.capabilities_within(MODEL, Some(remaining_before_metadata))?;
+        let now = self.clock.now_utc();
+        self.rollover(now);
+        if now >= request.deadline {
+            let mut error = provider_error(
+                ProviderCategory::InvalidRequest,
+                ProviderCode::DeadlineExceeded,
+                DeliveryCertainty::NotDispatched,
+            );
+            error.diagnostic =
+                PrivateBytes::new(b"The local completion deadline expired.".to_vec());
+            return Err(error);
+        }
         let ttl = Duration::from_secs(self.settings.provider.metadata_cache_seconds);
         if capabilities.available != Some(true)
             || self
@@ -383,9 +524,10 @@ impl ModelProvider for Inferway {
             }
         };
         let result = self.parse_completion(&reply, effective, request.max_output_tokens);
-        // Count reported usage whenever the body carried it; count the
-        // worst-case estimate only when consumption is genuinely unknown
-        // (a 2xx body without usage). Known refusals charge nothing.
+        // Count reported usage whenever the body carried it. Without
+        // usage, consumption is unknown on every dispatched outcome —
+        // including non-2xx, where generation may still have run — so the
+        // worst-case estimate counts. Never under-count against the cap.
         let usage_tokens = match &result {
             Ok(response) => usage_total(&response.usage),
             Err(error) => error
@@ -395,19 +537,10 @@ impl ModelProvider for Inferway {
         };
         match usage_tokens {
             Some(tokens) => self.count(tokens),
-            None if (200..300).contains(&reply.status) => self.count(estimate),
-            None => {}
+            None => self.count(estimate),
         }
         if let Err(error) = &result {
-            match error.code {
-                ProviderCode::FreeTierIneligible => self.block = Some(Block::Billing),
-                ProviderCode::DailyQuota => {
-                    self.block = Some(Block::FreeQuotaExhausted {
-                        until: error.reset_at.unwrap_or_else(|| next_utc_midnight(now)),
-                    });
-                }
-                _ => {}
-            }
+            self.note_error_block(error, now);
         }
         result
     }
@@ -476,6 +609,8 @@ struct CompletionWire {
 }
 #[derive(Debug, Deserialize)]
 struct ChoiceWire {
+    #[serde(default)]
+    index: Option<u32>,
     message: MessageWire,
     #[serde(default)]
     finish_reason: Option<String>,
@@ -483,9 +618,24 @@ struct ChoiceWire {
 #[derive(Debug, Deserialize)]
 struct MessageWire {
     #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
     content: Option<String>,
     #[serde(default)]
     refusal: Option<Value>,
+    #[serde(default)]
+    tool_calls: Option<Value>,
+    #[serde(default)]
+    function_call: Option<Value>,
+}
+
+fn meaningful(value: &Option<Value>) -> bool {
+    value.as_ref().is_some_and(|v| match v {
+        Value::Null => false,
+        Value::Array(items) => !items.is_empty(),
+        Value::String(s) => !s.is_empty(),
+        _ => true,
+    })
 }
 #[derive(Debug, Deserialize)]
 struct UsageWire {
@@ -517,7 +667,11 @@ impl Inferway {
         let envelope = error_envelope(&reply.body);
         if reply.body_failure.is_some() || !(200..300).contains(&reply.status) || envelope.is_some()
         {
-            let mut error = self.response_error(reply, envelope.as_deref());
+            let mut error = if reply.body_failure.is_some() {
+                self.body_failure_error(reply, envelope.as_deref())
+            } else {
+                self.response_error(reply, envelope.as_deref())
+            };
             if let Ok(wire) = serde_json::from_slice::<CompletionWire>(&reply.body) {
                 if wire.model == MODEL {
                     if let Some(choice) = wire.choices.first() {
@@ -542,10 +696,49 @@ impl Inferway {
             error.received = Some(Box::new(candidate.clone()));
             error
         };
+        // A positive reported cost on a 200 is a billing signal: the free
+        // proof is void and the candidate must never become a draft. An
+        // unparseable/negative/out-of-magnitude cost cannot prove free
+        // either, so it fails closed the same way.
+        let cost_is_free = match wire.cost_usd.as_ref().map(money) {
+            None | Some(Ok(None)) => true,
+            Some(Ok(Some(cost))) => cost == rust_decimal::Decimal::ZERO,
+            Some(Err(())) => false,
+        };
+        if !cost_is_free {
+            return Err(received(
+                ProviderCategory::Authentication,
+                ProviderCode::FreeTierIneligible,
+            ));
+        }
+        if wire.choices.len() != 1 {
+            return Err(received(
+                ProviderCategory::MalformedResponse,
+                ProviderCode::MalformedResponse,
+            ));
+        }
         if wire.model != MODEL {
             return Err(received(
                 ProviderCategory::UnavailableModel,
                 ProviderCode::ModelSubstituted,
+            ));
+        }
+        if choice.index.is_some_and(|index| index != 0)
+            || choice
+                .message
+                .role
+                .as_deref()
+                .is_some_and(|role| role != "assistant")
+        {
+            return Err(received(
+                ProviderCategory::MalformedResponse,
+                ProviderCode::MalformedResponse,
+            ));
+        }
+        if meaningful(&choice.message.tool_calls) || meaningful(&choice.message.function_call) {
+            return Err(received(
+                ProviderCategory::MalformedResponse,
+                ProviderCode::ToolRequest,
             ));
         }
         let usage = &candidate.usage;
@@ -627,9 +820,19 @@ impl Inferway {
         let header = |name: &str| reply.headers.get(name).cloned();
         CompletionResponse {
             raw_response: PrivateBytes::new(retained_raw(&reply.body, self.key.expose())),
-            assistant_content: choice.message.content.clone().unwrap_or_default(),
-            returned_model: wire.model.clone(),
-            provider_request_id: header("x-request-id").or_else(|| wire.id.clone()),
+            // Retained fields are filtered like the raw body: a provider
+            // echo of the key (JSON-escaped on the wire, literal after
+            // parsing) must not persist in content/model/request-id.
+            assistant_content: choice
+                .message
+                .content
+                .clone()
+                .unwrap_or_default()
+                .replace(self.key.expose(), "[REDACTED]"),
+            returned_model: wire.model.replace(self.key.expose(), "[REDACTED]"),
+            provider_request_id: self
+                .safe_id(reply.headers.get("x-request-id"))
+                .or_else(|| self.safe_id(wire.id.as_ref())),
             finish: match choice.finish_reason.as_deref() {
                 Some("stop") => FinishCategory::Complete,
                 Some("length") => FinishCategory::Length,
@@ -673,15 +876,48 @@ impl Inferway {
 }
 
 /// Retained provenance: key-redacted, with reasoning fields stripped so
-/// chain-of-thought is never stored or surfaced. Falls back to the redacted
-/// body when it is not JSON (error pages).
+/// chain-of-thought is never stored or surfaced. Redaction runs on the
+/// parsed JSON (keys and string values), so a JSON-escaped (`\uXXXX`)
+/// echo of the key is caught after decoding instead of becoming the
+/// literal key on re-serialization. Non-JSON bodies fall back to literal
+/// redaction, unless they contain a backslash, where a reversible escaped
+/// credential could hide in a partial string: those are not retained.
 fn retained_raw(body: &[u8], key: &str) -> Vec<u8> {
-    let redacted = redact(body, key);
-    let Ok(mut value) = serde_json::from_slice::<Value>(&redacted) else {
-        return redacted;
-    };
-    strip_reasoning(&mut value);
-    serde_json::to_vec(&value).unwrap_or(redacted)
+    if let Ok(mut value) = serde_json::from_slice::<Value>(body) {
+        strip_reasoning(&mut value);
+        scrub_secret(&mut value, key);
+        return serde_json::to_vec(&value).unwrap_or_else(|_| redact(body, key));
+    }
+    if body.contains(&b'\\') {
+        return b"[unstructured response redacted]".to_vec();
+    }
+    redact(body, key)
+}
+
+fn scrub_secret(value: &mut Value, secret: &str) {
+    if secret.is_empty() {
+        return;
+    }
+    match value {
+        Value::String(text) => {
+            if text.contains(secret) {
+                *text = text.replace(secret, "[REDACTED]");
+            }
+        }
+        Value::Object(map) => {
+            let old = std::mem::take(map);
+            for (key, mut child) in old {
+                scrub_secret(&mut child, secret);
+                map.insert(key.replace(secret, "[REDACTED]"), child);
+            }
+        }
+        Value::Array(items) => {
+            for child in items {
+                scrub_secret(child, secret);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn strip_reasoning(value: &mut Value) {
@@ -721,6 +957,11 @@ fn error_envelope(body: &[u8]) -> Option<String> {
 fn classify(status: u16, code: &str) -> (ProviderCategory, ProviderCode) {
     use ProviderCategory as Category;
     use ProviderCode as Code;
+    // HTTP 402 is billing regardless of the envelope code: an envelope
+    // like `quota_exceeded` must not reclassify it as a pausable quota.
+    if status == 402 {
+        return (Category::Authentication, Code::FreeTierIneligible);
+    }
     match code {
         "payment_required"
         | "insufficient_quota"
@@ -780,7 +1021,9 @@ fn money(value: &Value) -> Result<Option<rust_decimal::Decimal>, ()> {
         Value::Number(number) => number.to_string().parse().map_err(|_| ())?,
         _ => return Err(()),
     };
-    if decimal < rust_decimal::Decimal::ZERO {
+    // Bounded magnitude, same rationale as Coarena money parsing: an
+    // out-of-range reported cost is malformed, never arithmetic input.
+    if decimal < rust_decimal::Decimal::ZERO || decimal > rust_decimal::Decimal::from(1_000_000) {
         return Err(());
     }
     Ok(Some(decimal))
@@ -826,8 +1069,8 @@ fn redact(body: &[u8], key: &str) -> Vec<u8> {
 
 /// Structure-only diagnostic: field names and types, never values, so a
 /// provider echo cannot leak prompt or key material into logs.
-fn structure_diagnostic(body: &[u8]) -> String {
-    fn shape(value: &Value, depth: usize) -> String {
+fn structure_diagnostic(body: &[u8], secret: &str) -> String {
+    fn shape(value: &Value, depth: usize, secret: &str) -> String {
         if depth > 3 {
             return "…".to_owned();
         }
@@ -836,7 +1079,18 @@ fn structure_diagnostic(body: &[u8]) -> String {
                 let fields: Vec<String> = map
                     .iter()
                     .take(16)
-                    .map(|(key, child)| format!("{key}:{}", shape(child, depth + 1)))
+                    .map(|(key, child)| {
+                        // Field names are provider-controlled: redact the
+                        // secret (decoded form, so escaped echoes count)
+                        // and bound each name's length.
+                        let redacted = if secret.is_empty() {
+                            key.clone()
+                        } else {
+                            key.replace(secret, "[REDACTED]")
+                        };
+                        let bounded: String = redacted.chars().take(64).collect();
+                        format!("{bounded}:{}", shape(child, depth + 1, secret))
+                    })
                     .collect();
                 format!("{{{}}}", fields.join(","))
             }
@@ -844,7 +1098,7 @@ fn structure_diagnostic(body: &[u8]) -> String {
                 "[{}]",
                 items
                     .first()
-                    .map_or_else(String::new, |item| shape(item, depth + 1))
+                    .map_or_else(String::new, |item| shape(item, depth + 1, secret))
             ),
             Value::String(_) => "string".to_owned(),
             Value::Number(_) => "number".to_owned(),
@@ -852,10 +1106,16 @@ fn structure_diagnostic(body: &[u8]) -> String {
             Value::Null => "null".to_owned(),
         }
     }
-    match serde_json::from_slice::<Value>(body) {
-        Ok(value) => format!("Inferway error body shape: {}", shape(&value, 0)),
+    let diagnostic = match serde_json::from_slice::<Value>(body) {
+        Ok(value) => format!("Inferway error body shape: {}", shape(&value, 0, secret)),
         Err(_) => "Inferway error body was not JSON.".to_owned(),
+    };
+    // Hard bound regardless of nesting/field-name shapes.
+    let mut bounded: String = diagnostic.chars().take(4096).collect();
+    if !secret.is_empty() {
+        bounded = bounded.replace(secret, "[REDACTED]");
     }
+    bounded
 }
 
 #[derive(Debug)]
@@ -870,6 +1130,7 @@ struct Reply {
 enum BodyFailure {
     Incomplete,
     Oversized,
+    Timeout,
 }
 
 trait Transport: Send {
@@ -884,7 +1145,31 @@ trait Transport: Send {
     ) -> Result<Reply, ProviderError>;
 }
 
-struct HttpTransport;
+struct HttpTransport {
+    connect_timeout: Duration,
+}
+
+/// Hardened client, mirroring Coarena/Telegram: bounded connect, no
+/// redirects (a 307/308 would resend the prompt body to another host and
+/// accept its response as Inferway's), no implicit retries, no ambient
+/// proxy from the environment.
+fn http_client(timeout: Duration, connect_timeout: Duration) -> Result<Client, ProviderError> {
+    Client::builder()
+        .connect_timeout(connect_timeout.min(timeout))
+        .timeout(timeout)
+        .redirect(Policy::none())
+        .retry(reqwest::retry::never())
+        .no_proxy()
+        .user_agent(USER_AGENT)
+        .build()
+        .map_err(|_| {
+            provider_error(
+                ProviderCategory::Transport,
+                ProviderCode::Transport,
+                DeliveryCertainty::NotDispatched,
+            )
+        })
+}
 
 impl Transport for HttpTransport {
     fn call(
@@ -897,17 +1182,7 @@ impl Transport for HttpTransport {
         max_bytes: usize,
     ) -> Result<Reply, ProviderError> {
         let started = std::time::Instant::now();
-        let client = Client::builder()
-            .timeout(timeout)
-            .user_agent(USER_AGENT)
-            .build()
-            .map_err(|_| {
-                provider_error(
-                    ProviderCategory::Transport,
-                    ProviderCode::Transport,
-                    DeliveryCertainty::NotDispatched,
-                )
-            })?;
+        let client = http_client(timeout, self.connect_timeout)?;
         let mut request = if method == "GET" {
             client.get(url)
         } else {
@@ -918,16 +1193,19 @@ impl Transport for HttpTransport {
             request = request.json(body);
         }
         let mut response = request.send().map_err(|error| {
-            let certainty = if error.is_connect() {
+            let certainty = if error.is_connect() || error.is_builder() {
                 DeliveryCertainty::NotDispatched
             } else {
                 DeliveryCertainty::OutcomeUnknown
             };
-            let mut provider = provider_error(
-                ProviderCategory::Transport,
-                ProviderCode::Transport,
-                certainty,
-            );
+            // Timeouts classify as Timeout, mirroring Coarena, so retry
+            // handling can tell them from generic transport failures.
+            let (category, code) = if error.is_timeout() {
+                (ProviderCategory::Timeout, ProviderCode::Timeout)
+            } else {
+                (ProviderCategory::Transport, ProviderCode::Transport)
+            };
+            let mut provider = provider_error(category, code, certainty);
             provider.diagnostic = PrivateBytes::new(
                 if error.is_timeout() {
                     "Inferway request timed out."
@@ -969,6 +1247,14 @@ impl Transport for HttpTransport {
                 Some(BodyFailure::Oversized)
             }
             Ok(_) => None,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                Some(BodyFailure::Timeout)
+            }
             Err(_) => Some(BodyFailure::Incomplete),
         };
         Ok(Reply {

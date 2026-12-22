@@ -79,7 +79,6 @@ pub fn evaluate(
     let mut passed: BTreeMap<String, bool> = BTreeMap::new();
     let mut repair_errors = Vec::new();
     let mut any_repairable_failure = false;
-    let mut any_unrepairable_failure = false;
     for candidate in &plan.candidates {
         let Some(brief) = brief_by_id.get(candidate.brief_id.as_str()) else {
             // Unknown brief: a schema-level failure for this candidate.
@@ -157,8 +156,6 @@ pub fn evaluate(
         if !report.passed {
             if PersonaValidator::repairable(&report) {
                 any_repairable_failure = true;
-            } else {
-                any_unrepairable_failure = true;
             }
             for violation in &report.violations {
                 repair_errors.push(format!(
@@ -173,6 +170,49 @@ pub fn evaluate(
             report,
         });
     }
+    // Duplicate rendered copy within one plan makes chosen-candidate
+    // identity ambiguous downstream (the stored revision names its
+    // candidate by copy), so every candidate sharing a rendered copy
+    // fails PE-ORIGINALITY: the chosen candidate's copy is then
+    // unique in the plan by construction, and a repair can rewrite
+    // the duplicates apart.
+    {
+        let mut by_copy: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (index, evaluation) in candidates.iter().enumerate() {
+            if let Some(rendered) = &evaluation.rendered {
+                by_copy
+                    .entry(rendered.text.clone())
+                    .or_default()
+                    .push(index);
+            }
+        }
+        let duplicated: Vec<usize> = by_copy
+            .values()
+            .filter(|indexes| indexes.len() > 1)
+            .flatten()
+            .copied()
+            .collect();
+        for index in duplicated {
+            let evaluation = &mut candidates[index];
+            let len = evaluation
+                .rendered
+                .as_ref()
+                .map(|rendered| rendered.text.len())
+                .unwrap_or(0);
+            evaluation.report.reject(
+                "PE-ORIGINALITY",
+                "copy",
+                0..len,
+                "Another candidate in this plan renders to identical copy; each candidate must be a distinct post.",
+            );
+            passed.insert(evaluation.candidate.candidate_id.clone(), false);
+            any_repairable_failure = true;
+            repair_errors.push(format!(
+                "{} PE-ORIGINALITY: rendered copy duplicates another candidate in this plan.",
+                evaluation.candidate.candidate_id
+            ));
+        }
+    }
     let verdict_errors = verdict::verdict_errors(&plan);
     for error in &verdict_errors {
         repair_errors.push(format!("PE-VERDICT: {error}"));
@@ -183,12 +223,15 @@ pub fn evaluate(
         None => (None, false),
     };
     // Repair is worthwhile only when nothing chosen can stand, or the
-    // verdict itself is incomplete, and the failures are of kinds a new
-    // model call could fix. A chosen passing candidate needs no repair
-    // even if alternates failed.
+    // verdict itself is incomplete, and at least one failure is of a
+    // kind a new model call could fix. A chosen passing candidate
+    // needs no repair even if alternates failed. One candidate's
+    // unrepairable failure (duplicate/currentness) must not block
+    // repair for the whole plan: the repair rewrites the plan, and
+    // its feedback names the unrepairable candidate so the rewrite
+    // can route around it (different brief, different copy).
     let repairable = (chosen_candidate_id.is_none() || !verdict_errors.is_empty())
-        && (any_repairable_failure || !verdict_errors.is_empty())
-        && !any_unrepairable_failure;
+        && (any_repairable_failure || !verdict_errors.is_empty());
     PersonaEvaluation {
         plan: Some(plan),
         schema_error: None,

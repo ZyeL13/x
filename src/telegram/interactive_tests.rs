@@ -912,3 +912,280 @@ fn client_sends_markup_answers_and_polls_callbacks() {
         json!(["message", "callback_query"])
     );
 }
+
+fn reply_message(
+    store: &mut Store,
+    update_id: i64,
+    text: &str,
+    draft: i64,
+    revision: u32,
+    message_id: i64,
+    at: i64,
+) -> Vec<Outbound> {
+    let edited = format!(
+        "Review {} draft {draft} revision {revision} part 1/1\nCard text.",
+        namespace(store)
+    );
+    insert(
+        store,
+        json!({"update_id": update_id, "message": {
+            "from": {"id": 12345, "is_bot": false},
+            "chat": {"id": 12345, "type": "private"},
+            "text": text,
+            "reply_to_message": {
+                "from": {"id": 99, "is_bot": true},
+                "message_id": message_id,
+                "text": edited,
+            },
+        }}),
+    );
+    process(store, at)
+}
+
+fn inbox_outcome(store: &Store, update_id: i64) -> (Option<String>, Option<String>) {
+    store
+        .read()
+        .query_row(
+            "SELECT outcome,parsing_result FROM telegram_inbox WHERE update_id=?1",
+            [update_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+}
+
+#[test]
+fn corrupt_inbox_row_is_quarantined_and_later_rows_still_process() {
+    // N4: one unprocessable row poisoned every drain and restart.
+    let (_root, mut store) = awaiting_legacy();
+    store
+        .read()
+        .execute(
+            "INSERT INTO telegram_inbox(bot_id,update_id,raw,received_at) VALUES(99,1,?1,?2)",
+            rusqlite::params![b"not-json".as_slice(), now()],
+        )
+        .unwrap();
+    let outbound = message(&mut store, 2, "/status", now());
+    assert!(
+        replies(&outbound)[0].contains("Controller:"),
+        "later row must process: {:?}",
+        replies(&outbound)
+    );
+    let (outcome, result) = inbox_outcome(&store, 1);
+    assert_eq!(outcome.as_deref(), Some("quarantined"));
+    assert!(result.unwrap().contains("HANDLER_ERROR"));
+    assert_eq!(inbox_outcome(&store, 2).0.as_deref(), Some("applied"));
+    // Restart/re-drain is stable: nothing unhandled remains.
+    assert_eq!(
+        scalar(
+            &store,
+            "SELECT count(*) FROM telegram_inbox WHERE handled_at IS NULL"
+        ),
+        0
+    );
+    process(&mut store, now());
+}
+
+/// Clone a draft/revision (revisions are trigger-immutable, so a
+/// poisoned fixture is inserted, never updated into place) with a
+/// delivered review package whose controls message is `controls`.
+fn clone_draft(
+    store: &Store,
+    from: i64,
+    to: i64,
+    plan_json: Option<&str>,
+    snapshot: Option<i64>,
+    controls: i64,
+) {
+    let c = store.read();
+    // drafts.job_id is unique: clone the job (with its context) too.
+    c.execute(
+        "INSERT INTO jobs(id,format,lane,stage,not_before,expires_at,created_at,context_json) SELECT ?2*10+7,j.format,j.lane,'complete',j.not_before,j.expires_at,j.created_at,j.context_json FROM drafts d JOIN jobs j ON j.id=d.job_id WHERE d.id=?1",
+        rusqlite::params![from, to],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO drafts(id,format,lane,job_id,lifecycle,created_at,expires_at) SELECT ?2,format,lane,?2*10+7,'awaiting_review',created_at,expires_at FROM drafts WHERE id=?1",
+        rusqlite::params![from, to],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO short_revisions(draft_id,revision,attempt_id,snapshot_id,candidate,plan_json,copy,source_map,prompt_hash,renderer_version,validator_version,policy_hash,content_hash,author_kind,valid,created_at) SELECT ?2,revision,attempt_id,coalesce(?4,snapshot_id),candidate,coalesce(?3,plan_json),copy,source_map,prompt_hash,renderer_version,validator_version,policy_hash,'clone-hash-' || ?2,author_kind,valid,created_at FROM short_revisions WHERE draft_id=?1 AND revision=1",
+        rusqlite::params![from, to, plan_json, snapshot],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO attempts(id,operation,job_id,expected_version,request_hash,request_json,started_at) VALUES(?1*10+8,'model',?1*10+7,1,'hash','{}',?2)",
+        rusqlite::params![to, now()],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO validation_reports(job_id,attempt_id,format,draft_id,revision,schema_version,policy_hash,passed,report_json,checked_at) SELECT ?2*10+7,?2*10+8,format,?2,revision,schema_version,policy_hash,passed,report_json,checked_at FROM validation_reports WHERE draft_id=?1 AND revision=1 ORDER BY id DESC LIMIT 1",
+        rusqlite::params![from, to],
+    )
+    .unwrap();
+    c.execute("UPDATE drafts SET current_revision=1 WHERE id=?1", [to])
+        .unwrap();
+    c.execute(
+        "INSERT INTO outbox_deliveries(draft_id,revision,package_purpose,package_hash,destination_fingerprint,state,expires_at) VALUES(?1,1,'review','hash','fixture-destination','delivered',?2)",
+        rusqlite::params![to, now() + 86_400_000],
+    )
+    .unwrap();
+    let delivery = c.last_insert_rowid();
+    for (sequence, purpose) in [(0, "review_card"), (1, "copy"), (2, "controls")] {
+        c.execute(
+            "INSERT INTO outbox_parts(delivery_id,sequence,purpose,payload,payload_hash,state,not_before,telegram_message_id) VALUES(?1,?2,?3,'fixture payload','hash','sent',?4,?5)",
+            rusqlite::params![delivery, sequence, purpose, now(), controls - 2 + sequence],
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn payload_from_review_action_rejects_per_action_and_drain_continues() {
+    // R2: apply_action did not catch Payload; a wrong-shape stored
+    // plan propagated out of the drain and blocked every later row.
+    let (_root, mut store) = awaiting_legacy();
+    clone_draft(&store, 1, 2, Some("{\"bogus\":1}"), None, 202);
+    let outbound = tap_ok(&mut store, 1, CallbackAction::Approve, 0, 2, 1, 202);
+    assert_eq!(lifecycle(&store, 2), "awaiting_review");
+    assert!(answers(&outbound)[0]
+        .as_deref()
+        .unwrap()
+        .contains("Blocked by a prerequisite"));
+    let (outcome, result) = inbox_outcome(&store, 1);
+    assert_eq!(outcome.as_deref(), Some("rejected"));
+    assert!(result.unwrap().contains("REVIEW_PREREQUISITE_BLOCKED"));
+    // Later rows still process.
+    let outbound = message(&mut store, 2, "/status", now());
+    assert!(replies(&outbound)[0].contains("Controller:"));
+}
+
+#[test]
+fn text_reject_and_regenerate_respect_four_hour_review_gate() {
+    // N18: owner text reject/regenerate applied after the deadline,
+    // before the sweep; callbacks already failed closed.
+    const HOUR: i64 = 3_600_000;
+    let (_root, mut store) = awaiting_legacy();
+    let jobs = scalar(&store, "SELECT count(*) FROM jobs");
+    reply_message(
+        &mut store,
+        1,
+        "reject too late",
+        1,
+        1,
+        102,
+        now() + 4 * HOUR + 1,
+    );
+    assert_eq!(lifecycle(&store, 1), "awaiting_review");
+    assert!(inbox_outcome(&store, 1)
+        .1
+        .unwrap()
+        .contains("REVIEW_EXPIRED"));
+    reply_message(&mut store, 2, "regenerate", 1, 1, 102, now() + 4 * HOUR + 2);
+    assert_eq!(lifecycle(&store, 1), "awaiting_review");
+    assert_eq!(
+        scalar(&store, "SELECT count(*) FROM jobs"),
+        jobs,
+        "no regeneration job admitted after the deadline"
+    );
+    assert!(inbox_outcome(&store, 2)
+        .1
+        .unwrap()
+        .contains("REVIEW_EXPIRED"));
+    // Inside the window the same text path still works.
+    reply_message(
+        &mut store,
+        3,
+        "reject still relevant",
+        1,
+        1,
+        102,
+        now() + 4 * HOUR - 60_000,
+    );
+    assert_eq!(lifecycle(&store, 1), "rejected");
+}
+
+#[test]
+fn pending_reject_inside_prompt_ttl_still_respects_review_gate() {
+    // N18: prompt opened before the deadline, reason sent after it
+    // but inside the 15-minute prompt TTL.
+    const HOUR: i64 = 3_600_000;
+    let (_root, mut store) = awaiting_legacy();
+    tap_at(
+        &mut store,
+        1,
+        CallbackAction::Reject,
+        1,
+        1,
+        102,
+        now() + 4 * HOUR - 5 * 60_000,
+    );
+    let outbound = message(
+        &mut store,
+        2,
+        "Sudah tidak relevan",
+        now() + 4 * HOUR + 60_000,
+    );
+    assert_eq!(lifecycle(&store, 1), "awaiting_review");
+    assert!(replies(&outbound)[0].contains("Review window expired"));
+    assert!(inbox_outcome(&store, 2)
+        .1
+        .unwrap()
+        .contains("REVIEW_EXPIRED"));
+}
+
+fn poisoned_snapshot_clone(store: &Store, draft: i64) -> i64 {
+    let snapshot: i64 = store
+        .read()
+        .query_row(
+            "SELECT snapshot_id FROM short_revisions WHERE draft_id=?1 AND revision=1",
+            [draft],
+            |r| r.get(0),
+        )
+        .unwrap();
+    store
+        .read()
+        .execute(
+            "INSERT INTO source_snapshots(snapshot_key,schema_version,normalization_version,lane,source,parameters,fetched_at,source_open,source_close,normalized_json,ledger_json,raw,raw_hash,content_hash,normalized_hash) SELECT 'poisoned-anchor-' || ?2,schema_version,normalization_version,lane,source,parameters,fetched_at,source_open,source_close,normalized_json,ledger_json,raw,raw_hash,'poisoned',normalized_hash FROM source_snapshots WHERE id=?1",
+            rusqlite::params![snapshot, draft],
+        )
+        .unwrap();
+    store.read().last_insert_rowid()
+}
+
+#[test]
+fn persona_draft_with_poisoned_anchor_stays_approvable_and_promotable() {
+    // R6: the anchor load ran before the persona branch, so a
+    // poisoned anchor stuck a valid-briefs persona draft until the
+    // window ended (deliver::current stayed true, no expiry).
+    let (_root, mut store) = awaiting_persona();
+    let poisoned = poisoned_snapshot_clone(&store, 900);
+    clone_draft(&store, 900, 901, None, Some(poisoned), 602);
+    // The clone carries the same copy; retire the original package so
+    // PE-DUPLICATE does not (correctly) reject against it.
+    store
+        .read()
+        .execute(
+            "UPDATE outbox_deliveries SET state='canceled' WHERE draft_id=900",
+            [],
+        )
+        .unwrap();
+    tap_ok(&mut store, 1, CallbackAction::Approve, 0, 901, 1, 602);
+    assert_eq!(
+        lifecycle(&store, 901),
+        "ready",
+        "inbox outcome: {:?}",
+        inbox_outcome(&store, 1)
+    );
+
+    let (_root, mut store) = awaiting_persona();
+    let poisoned = poisoned_snapshot_clone(&store, 900);
+    clone_draft(&store, 900, 901, None, Some(poisoned), 602);
+    tap_ok(&mut store, 1, CallbackAction::Promote, 1, 901, 1, 602);
+    assert_eq!(
+        scalar(&store, "SELECT current_revision FROM drafts WHERE id=901"),
+        2,
+        "promote of alternate c2 applies despite poisoned anchor"
+    );
+    assert_eq!(lifecycle(&store, 901), "awaiting_delivery");
+}

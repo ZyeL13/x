@@ -5,7 +5,10 @@
 
 use crate::{
     config::PersonaSettings,
-    domain::{draft::CurrentnessStage, evidence::EvidenceSnapshot},
+    domain::{
+        draft::{CurrentnessStage, DeliveredCopy},
+        evidence::{EvidenceSnapshot, Lane},
+    },
     editorial::persona::{
         plan::Candidate, render, validate::DeliveredHash, PersonaContext, PersonaPlan,
     },
@@ -66,25 +69,144 @@ pub fn briefs_from_context(
 }
 
 /// Delivered short copies for PE-DUPLICATE: every short revision whose
-/// review package was delivered, newest first, bounded.
+/// review package was delivered, newest first, bounded at the newest
+/// 2,000 delivered revisions (raised from 500; the bound is a memory
+/// guard, and copies older than the newest 2,000 deliveries are the
+/// documented residual duplicate window). Each entry carries both
+/// the raw content hash and the normalized-copy hash, so PE-DUPLICATE
+/// is an exact normalized match (ARCH 8.2), not raw-byte equality.
 pub fn delivered_hashes(c: &Connection) -> Result<Vec<DeliveredHash>, StoreError> {
-    let rows: Vec<(String, i64, u32)> = c
+    let rows: Vec<(String, String, i64, u32)> = c
         .prepare(
-            "SELECT r.content_hash, d.id, r.revision FROM drafts d \
+            "SELECT r.content_hash, r.copy, d.id, r.revision FROM drafts d \
              JOIN short_revisions r ON r.draft_id = d.id \
              JOIN outbox_deliveries o ON o.draft_id = d.id AND o.revision = r.revision \
              WHERE o.package_purpose = 'review' AND o.state = 'delivered' \
-             ORDER BY d.id DESC, r.revision DESC LIMIT 500",
+             ORDER BY d.id DESC, r.revision DESC LIMIT 2000",
         )?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
         .collect::<Result<_, _>>()?;
     Ok(rows
         .into_iter()
-        .map(|(hash, draft, revision)| DeliveredHash {
+        .map(|(hash, copy, draft, revision)| DeliveredHash {
             hash,
+            normalized_hash: crate::editorial::primitives::text::normalized_copy_hash(&copy),
             revision_id: format!("{draft}:{revision}"),
         })
         .collect())
+}
+
+/// Delivered legacy copies for SP/AR-DUPLICATE: every short/article
+/// revision whose review package was delivered, newest first, bounded
+/// at the newest 2,000 delivered revisions across both formats (the
+/// same documented residual window as `delivered_hashes`). The hash
+/// is the normalized-copy hash, so duplicate detection is an exact
+/// normalized match, not raw-byte equality. `exclude` drops one
+/// draft/revision: review actions on an already-delivered revision
+/// must not fail duplicate validation against themselves.
+pub fn delivered_copies(
+    c: &Connection,
+    exclude: Option<(i64, u32)>,
+) -> Result<Vec<DeliveredCopy>, StoreError> {
+    let rows: Vec<(String, String, String, i64, u32)> = c
+        .prepare(
+            "SELECT format, lane, copy, draft_id, revision FROM ( \
+               SELECT d.format AS format, d.lane AS lane, r.copy AS copy, \
+                      d.id AS draft_id, r.revision AS revision, r.created_at AS created_at \
+               FROM drafts d \
+               JOIN short_revisions r ON r.draft_id = d.id \
+               JOIN outbox_deliveries o ON o.draft_id = d.id AND o.revision = r.revision \
+               WHERE o.package_purpose = 'review' AND o.state = 'delivered' \
+               UNION ALL \
+               SELECT d.format, d.lane, r.copy, d.id, r.revision, r.created_at \
+               FROM drafts d \
+               JOIN article_revisions r ON r.draft_id = d.id \
+               JOIN outbox_deliveries o ON o.draft_id = d.id AND o.revision = r.revision \
+               WHERE o.package_purpose = 'review' AND o.state = 'delivered' \
+             ) ORDER BY created_at DESC, draft_id DESC, revision DESC LIMIT 2000",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, _, _, draft, revision)| exclude != Some((*draft, *revision)))
+        .filter_map(|(format, lane, copy, draft, revision)| {
+            Some(DeliveredCopy {
+                lane: match lane.as_str() {
+                    "market" => Lane::Market,
+                    "opportunity" => Lane::Opportunity,
+                    _ => return None,
+                },
+                format: match format.as_str() {
+                    "short" => "short",
+                    "article" => "article",
+                    _ => return None,
+                },
+                hash: crate::editorial::primitives::text::normalized_copy_hash(&copy),
+                revision_id: format!("{draft}:{revision}"),
+            })
+        })
+        .collect())
+}
+
+/// Least-recently-delivered market pair rotation input for the legacy
+/// short lane (`ShortBrief::market`): symbol -> latest delivered
+/// revision time, from delivered short revisions whose stored plan
+/// names a factual frame (`<SYMBOL>.<field>`). Bounded scan of the
+/// newest 2,000 delivered revisions. Persona plans are skipped: their
+/// chosen candidate is not named by the plan alone, and guessing a
+/// pair from alternates would corrupt rotation. Production call
+/// sites must pass this map at generation time instead of an empty
+/// map, or rotation is dead and the lexical-first pair always wins.
+pub fn delivered_market_pairs(
+    c: &Connection,
+) -> Result<BTreeMap<String, chrono::DateTime<chrono::Utc>>, StoreError> {
+    let rows: Vec<(String, i64)> = c
+        .prepare(
+            "SELECT r.plan_json, r.created_at FROM drafts d \
+             JOIN short_revisions r ON r.draft_id = d.id \
+             JOIN outbox_deliveries o ON o.draft_id = d.id AND o.revision = r.revision \
+             WHERE o.package_purpose = 'review' AND o.state = 'delivered' \
+             ORDER BY r.created_at DESC, d.id DESC, r.revision DESC LIMIT 2000",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut pairs: BTreeMap<String, chrono::DateTime<chrono::Utc>> = BTreeMap::new();
+    for (plan_json, created_at) in rows {
+        let Ok(value) = serde_json::from_str::<Value>(&plan_json) else {
+            continue;
+        };
+        let Some(frame_id) = value["factual_frame_id"].as_str() else {
+            continue;
+        };
+        let Some((symbol, _field)) = frame_id.split_once('.') else {
+            continue;
+        };
+        if symbol.is_empty() {
+            continue;
+        }
+        if let Ok(at) = utc(created_at) {
+            pairs
+                .entry(symbol.to_string())
+                .and_modify(|existing| {
+                    if at > *existing {
+                        *existing = at;
+                    }
+                })
+                .or_insert(at);
+        }
+    }
+    Ok(pairs)
 }
 
 /// Build the Persona validation context from stored state: delivered
@@ -129,22 +251,41 @@ pub fn persona_context(
     })
 }
 
-/// The candidate of a PersonaPlan whose rendered copy equals `copy`, if
-/// any. This is how the chosen/alternate identity of a stored revision is
-/// recovered: `plan_json` holds the whole plan, the revision copy names
-/// the candidate that became (or was promoted to) current.
+/// The candidate of a PersonaPlan with this exact candidate ID, if
+/// any. Identity by ID is the unambiguous path; prefer it wherever a
+/// stored candidate record names the ID (promote revisions store the
+/// candidate object itself).
+pub fn candidate_by_id<'a>(plan: &'a PersonaPlan, candidate_id: &str) -> Option<&'a Candidate> {
+    plan.candidates
+        .iter()
+        .find(|candidate| candidate.candidate_id == candidate_id)
+}
+
+/// The candidate of a PersonaPlan whose rendered copy equals `copy`,
+/// but only when exactly one candidate renders to that copy. When
+/// several candidates share the rendered copy the identity is
+/// ambiguous and this returns `None` (fail closed) instead of
+/// attributing category/scores/promote state to the first match.
+/// New plans cannot contain duplicate rendered copy at all
+/// (PE-ORIGINALITY in persona evaluation); this guards stored plans
+/// from before that rule.
 pub fn chosen_candidate<'a>(
     plan: &'a PersonaPlan,
     briefs: &[ResearchBrief],
     copy: &str,
 ) -> Option<&'a Candidate> {
-    plan.candidates.iter().find(|candidate| {
+    let mut matches = plan.candidates.iter().filter(|candidate| {
         briefs
             .iter()
             .find(|brief| brief.brief_id == candidate.brief_id)
             .and_then(|brief| render::render(candidate, brief).ok())
             .is_some_and(|rendered| rendered.text == copy)
-    })
+    });
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(first)
 }
 
 /// Parse a stored plan_json as a PersonaPlan; `None` for legacy
@@ -233,7 +374,10 @@ pub fn category_distribution(c: &Connection) -> Result<BTreeMap<Category, usize>
 }
 
 /// Prior briefs from the audit log for the saturation window: every
-/// `research.brief_emitted` brief inside `days`, newest first, bounded.
+/// `research.brief_emitted` brief inside `days`, newest first, bounded
+/// at 5,000 audit rows / 2,000 briefs (raised from 500/200, which
+/// truncated a 90-day window at high brief volume; the bound remains
+/// a documented memory guard).
 /// Briefs from `exclude_cycle` are skipped (a re-run never saturates
 /// against itself).
 pub fn prior_briefs(
@@ -246,7 +390,7 @@ pub fn prior_briefs(
     let rows: Vec<String> = c
         .prepare(
             "SELECT details FROM audit_events WHERE event_type = 'research.brief_emitted' \
-             AND at_utc >= ?1 ORDER BY id DESC LIMIT 500",
+             AND at_utc >= ?1 ORDER BY id DESC LIMIT 5000",
         )?
         .query_map([since], |row| row.get(0))?
         .collect::<Result<_, _>>()?;
@@ -265,7 +409,7 @@ pub fn prior_briefs(
                 briefs.push(brief);
             }
         }
-        if briefs.len() >= 200 {
+        if briefs.len() >= 2000 {
             break;
         }
     }
@@ -317,7 +461,10 @@ pub fn valid_shared_url(url: &str) -> bool {
             .bytes()
             .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
         && url[8..].split('/').next().is_some_and(|host| {
-            host.contains('.') && !host.starts_with('.') && !host.ends_with('.')
+            !host.contains('@')
+                && host.contains('.')
+                && !host.starts_with('.')
+                && !host.ends_with('.')
         })
 }
 
@@ -329,6 +476,15 @@ pub struct PersonaRevision {
     pub copy: String,
     pub context: Value,
     pub human_edit: bool,
+    /// The model's verdict pick, when a plan is stored. Card surfaces
+    /// must attribute `plan.verdict.reason` to this candidate, not to
+    /// the shown candidate, when the two differ.
+    pub model_best_candidate_id: Option<String>,
+    /// True when the shown candidate is not the model's verdict pick
+    /// (pipeline re-rank overrode it, or a human promoted an
+    /// alternate): the verdict reason does not justify the shown
+    /// candidate and must be labeled corrected/overridden on the card.
+    pub verdict_corrected: bool,
 }
 
 /// Resolve a short revision as a persona revision (PersonaPlan or
@@ -339,16 +495,24 @@ pub fn persona_revision(
     draft: i64,
     revision: u32,
 ) -> Result<Option<PersonaRevision>, StoreError> {
-    let row: Option<(String, String, i64, String)> = c
+    let row: Option<(String, String, String, i64, String)> = c
         .query_row(
-            "SELECT r.copy, r.plan_json, r.snapshot_id, j.context_json FROM drafts d \
+            "SELECT r.copy, r.plan_json, r.candidate, r.snapshot_id, j.context_json FROM drafts d \
              JOIN short_revisions r ON r.draft_id = d.id AND r.revision = ?2 \
              JOIN jobs j ON j.id = d.job_id WHERE d.id = ?1",
             params![draft, revision],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((copy, plan_json, snapshot_id, context_json)) = row else {
+    let Some((copy, plan_json, candidate_json, snapshot_id, context_json)) = row else {
         return Ok(None);
     };
     let context: Value = serde_json::from_str(&context_json).unwrap_or(Value::Null);
@@ -366,7 +530,25 @@ pub fn persona_revision(
         Err(error) => return Err(error),
     };
     if let Some(plan) = persona_plan(&plan_json) {
-        let Some(candidate) = chosen_candidate(&plan, &briefs, &copy).cloned() else {
+        // Identity by candidate ID first: promote revisions store the
+        // candidate object itself in the candidate column, naming the
+        // exact ID even when another candidate renders identical
+        // copy. The ID is trusted only when that candidate renders
+        // to the stored copy. Initial revisions store the whole plan
+        // there, so they fall back to unique-copy matching, which
+        // fails closed on ambiguity instead of guessing.
+        let by_id = serde_json::from_str::<Candidate>(&candidate_json)
+            .ok()
+            .and_then(|stored| candidate_by_id(&plan, &stored.candidate_id).cloned())
+            .filter(|candidate| {
+                briefs
+                    .iter()
+                    .find(|brief| brief.brief_id == candidate.brief_id)
+                    .and_then(|brief| render::render(candidate, brief).ok())
+                    .is_some_and(|rendered| rendered.text == copy)
+            });
+        let Some(candidate) = by_id.or_else(|| chosen_candidate(&plan, &briefs, &copy).cloned())
+        else {
             return Ok(None);
         };
         let Some(brief) = briefs
@@ -376,6 +558,8 @@ pub fn persona_revision(
         else {
             return Ok(None);
         };
+        let model_best = plan.verdict.best_candidate_id.clone();
+        let verdict_corrected = candidate.candidate_id != model_best;
         return Ok(Some(PersonaRevision {
             candidate,
             brief,
@@ -383,6 +567,8 @@ pub fn persona_revision(
             copy,
             context,
             human_edit: false,
+            model_best_candidate_id: Some(model_best),
+            verdict_corrected,
         }));
     }
     if is_human_edit(&plan_json) {
@@ -400,6 +586,8 @@ pub fn persona_revision(
                     copy,
                     context,
                     human_edit: true,
+                    model_best_candidate_id: None,
+                    verdict_corrected: false,
                 }));
             }
         }

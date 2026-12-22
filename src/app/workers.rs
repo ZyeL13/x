@@ -132,8 +132,14 @@ fn bounded_received(received: ReceivedAttempt) -> ReceivedAttempt {
     use crate::providers::{
         BodyCapture, DeliveryCertainty, PrivateBytes, ProviderCategory, ProviderCode,
     };
-    let response = match received {
-        ReceivedAttempt::Response(response) => response,
+    // An oversize retained candidate is truncated, but the original
+    // provider error is preserved verbatim (category/code/status/
+    // retry_after/reset_at/certainty): replacing it with a synthetic
+    // MalformedResponse would change retry handling and could re-dispatch
+    // into the same quota/billing state. Only an oversize success gets
+    // the synthetic too-large error.
+    let (mut response, original_error) = match received {
+        ReceivedAttempt::Response(response) => (response, None),
         ReceivedAttempt::Error(mut error) => {
             if error.diagnostic.as_bytes().len() > 4096 {
                 error.diagnostic = PrivateBytes::new(error.diagnostic.as_bytes()[..4096].to_vec());
@@ -147,7 +153,7 @@ fn bounded_received(received: ReceivedAttempt) -> ReceivedAttempt {
                 error.received = Some(response);
                 return ReceivedAttempt::Error(error);
             }
-            response
+            (response, Some(error))
         }
     };
     let raw_len = response.raw_response.as_bytes().len();
@@ -155,7 +161,6 @@ fn bounded_received(received: ReceivedAttempt) -> ReceivedAttempt {
     if raw_len <= 2097152 && content_len <= 65536 {
         return ReceivedAttempt::Response(response);
     }
-    let mut response = response;
     let prefix = response.raw_response.as_bytes()[..raw_len.min(2097152)].to_vec();
     let mut end = content_len.min(65536);
     while !response.assistant_content.is_char_boundary(end) {
@@ -169,15 +174,17 @@ fn bounded_received(received: ReceivedAttempt) -> ReceivedAttempt {
         byte_limit: 2097152,
         captured_sha256: crate::domain::ids::content_hash(response.raw_response.as_bytes()),
     });
-    let mut error = ProviderError::new(
-        ProviderCategory::MalformedResponse,
-        if raw_len > 2097152 {
-            ProviderCode::ResponseTooLarge
-        } else {
-            ProviderCode::ContentTooLarge
-        },
-        DeliveryCertainty::ResponseReceived,
-    );
+    let mut error = original_error.unwrap_or_else(|| {
+        ProviderError::new(
+            ProviderCategory::MalformedResponse,
+            if raw_len > 2097152 {
+                ProviderCode::ResponseTooLarge
+            } else {
+                ProviderCode::ContentTooLarge
+            },
+            DeliveryCertainty::ResponseReceived,
+        )
+    });
     error.received = Some(response);
     ReceivedAttempt::Error(error)
 }
@@ -347,5 +354,73 @@ impl ContentWorker {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::providers::{
+        CompletionResponse, DeliveryCertainty, FinishCategory, PrivateBytes, ProviderCategory,
+        ProviderCode, ResponseMetadata, TokenUsage,
+    };
+    use std::time::Duration;
+
+    fn oversize_response() -> Box<CompletionResponse> {
+        Box::new(CompletionResponse {
+            raw_response: PrivateBytes::new(b"{}".to_vec()),
+            assistant_content: "x".repeat(65_537),
+            returned_model: "model".into(),
+            provider_request_id: Some("req-1".into()),
+            finish: FinishCategory::Complete,
+            usage: TokenUsage::default(),
+            reported_cost_usd: None,
+            estimated_cost_usd: None,
+            elapsed: Duration::from_millis(1),
+            effective_output_tokens: 4000,
+            allowance_reduced: false,
+            metadata: ResponseMetadata::default(),
+        })
+    }
+
+    #[test]
+    fn bounded_received_preserves_original_error_on_oversize() {
+        let retry_after: chrono::DateTime<chrono::Utc> = "2026-12-23T00:00:00Z".parse().unwrap();
+        let mut error = ProviderError::new(
+            ProviderCategory::DailyQuota,
+            ProviderCode::DailyQuota,
+            DeliveryCertainty::ResponseReceived,
+        );
+        error.http_status = Some(429);
+        error.retry_after = Some(retry_after);
+        error.reset_at = Some(retry_after);
+        error.provider_request_id = Some("req-1".into());
+        error.received = Some(oversize_response());
+        let ReceivedAttempt::Error(error) = bounded_received(ReceivedAttempt::Error(error)) else {
+            panic!("expected error");
+        };
+        // Original classification and timing survive truncation.
+        assert_eq!(error.category, ProviderCategory::DailyQuota);
+        assert_eq!(error.code, ProviderCode::DailyQuota);
+        assert_eq!(error.http_status, Some(429));
+        assert_eq!(error.retry_after, Some(retry_after));
+        assert_eq!(error.reset_at, Some(retry_after));
+        assert_eq!(error.certainty, DeliveryCertainty::ResponseReceived);
+        assert_eq!(error.provider_request_id.as_deref(), Some("req-1"));
+        let received = error.received.unwrap();
+        assert_eq!(received.assistant_content.len(), 65_536);
+        assert!(!received.metadata.body_capture.unwrap().complete);
+    }
+
+    #[test]
+    fn bounded_received_oversize_success_still_synthesizes_too_large() {
+        let ReceivedAttempt::Error(error) =
+            bounded_received(ReceivedAttempt::Response(oversize_response()))
+        else {
+            panic!("expected error");
+        };
+        assert_eq!(error.category, ProviderCategory::MalformedResponse);
+        assert_eq!(error.code, ProviderCode::ContentTooLarge);
+        assert_eq!(error.certainty, DeliveryCertainty::ResponseReceived);
     }
 }

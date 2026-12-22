@@ -100,13 +100,22 @@ pub fn classify(operation: Operation, failure: Failure) -> Classification {
     }
     if matches!(
         failure.kind,
-        F::Authentication
-            | F::UnavailableModel
-            | F::UnsupportedCapability
-            | F::ModelSubstituted
-            | F::WebhookConflict
+        F::Authentication | F::UnavailableModel | F::UnsupportedCapability | F::ModelSubstituted
     ) {
         return C::Blocked;
+    }
+    // A getUpdates 409 (WebhookConflict) is usually transient: a deploy
+    // overlap or a brief second poller. Polling retries with bounded
+    // backoff instead of blocking until restart (M3). Setup keeps
+    // treating it as blocked: a configured webhook URL is an operator
+    // configuration problem, not a transient overlap. Sends likewise
+    // stay blocked; a 409 there is not a polling race.
+    if failure.kind == F::WebhookConflict {
+        return if operation == O::TelegramReceive {
+            C::Transient
+        } else {
+            C::Blocked
+        };
     }
     match operation {
         O::ModelPost => match failure.kind {
@@ -143,7 +152,18 @@ pub fn classify(operation: Operation, failure: Failure) -> Classification {
             }
             _ => C::Permanent,
         },
-        O::TelegramReceive | O::TelegramSetup => match failure.kind {
+        O::TelegramReceive => match failure.kind {
+            F::Http(401 | 403) => C::Blocked,
+            // Raw 409 that did not arrive as WebhookConflict: same
+            // transient polling race, same bounded backoff (M3).
+            F::Transport
+            | F::Timeout
+            | F::RateLimit
+            | F::FloodControl
+            | F::Http(408 | 409 | 429 | 500..=599) => C::Transient,
+            _ => C::Permanent,
+        },
+        O::TelegramSetup => match failure.kind {
             F::Http(401 | 403 | 409) => C::Blocked,
             F::Transport
             | F::Timeout
@@ -427,7 +447,48 @@ impl Default for Services {
         }
     }
 }
+/// Blocker recorded when persisted `breakers_json` cannot be parsed.
+/// Distinct from `daily_quota`: quota state is unknown, so every
+/// service fails closed as blocked until a recorded outcome (the
+/// metadata diagnostic path for the provider) or an operator repair
+/// replaces the corrupt record. It is never silently cleared: the
+/// `service_outcome` audit event carries this blocker in its
+/// before-state, and health surfaces it as an active blocker.
+pub const BREAKERS_CORRUPT_BLOCKER: &str = "breakers_corrupt_quota_unknown";
+
 impl Services {
+    /// Fail-closed state for a corrupt persisted record: both
+    /// services blocked with no expiry, so a daily-quota blocker
+    /// that may have been inside the corrupt record is never
+    /// silently dropped.
+    pub fn corrupt_blocked() -> Self {
+        let blocked = || ServiceState {
+            blocker: Some(BREAKERS_CORRUPT_BLOCKER.into()),
+            ..ServiceState::default()
+        };
+        Self {
+            schema_version: 1,
+            market: blocked(),
+            provider: blocked(),
+        }
+    }
+    /// Parse persisted `breakers_json`. The initial schema-only
+    /// payload (no `market`) is the empty state; anything else that
+    /// does not parse into `Services` is corrupt and fails closed
+    /// instead of erroring every caller into a crash loop.
+    pub fn parse_persisted(raw: &str) -> Self {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return Self::corrupt_blocked();
+        };
+        if value.get("market").is_none() {
+            return if value.is_object() {
+                Self::default()
+            } else {
+                Self::corrupt_blocked()
+            };
+        }
+        serde_json::from_value(value).unwrap_or_else(|_| Self::corrupt_blocked())
+    }
     pub fn service(&mut self, operation: Operation) -> &mut ServiceState {
         if operation == Operation::MarketGet {
             &mut self.market
@@ -441,11 +502,9 @@ impl crate::storage::sqlite::Store {
         let raw: String =
             self.connection
                 .query_row("SELECT breakers_json FROM service_state", [], |r| r.get(0))?;
-        let value: serde_json::Value = serde_json::from_str(&raw)?;
-        if value.get("market").is_none() {
-            return Ok(Services::default());
-        }
-        Ok(serde_json::from_value(value)?)
+        // Corrupt persisted state fails closed (blocked,
+        // quota-unknown) instead of erroring into a crash loop.
+        Ok(Services::parse_persisted(&raw))
     }
     /// The intent, daily reservation, spacing and half-open probe reservation commit together.
     pub fn reserve_operation(
@@ -992,6 +1051,43 @@ mod tests {
         );
     }
     #[test]
+    fn getupdates_409_retries_with_bounded_backoff_not_permanent_block() {
+        // M3: a transient getUpdates 409 (deploy overlap / brief second
+        // poller) must retry, never classify Blocked, at any attempt
+        // count; the delay stays capped at the last backoff step.
+        for kind in [FailureKind::WebhookConflict, FailureKind::Http(409)] {
+            assert_eq!(
+                classify(Operation::TelegramReceive, failure(kind)),
+                Classification::Transient
+            );
+            for attempts in [1, 2, 3, 50] {
+                let mut c = context();
+                c.dispatched_attempts = attempts;
+                let RetryDecision::RetryAt(due) =
+                    decide(Operation::TelegramReceive, failure(kind), &c)
+                else {
+                    panic!("409 poll failure must schedule a retry, attempts={attempts}")
+                };
+                let millis = (due - now()).num_milliseconds();
+                assert!(
+                    (5_000..=72_000).contains(&millis),
+                    "attempts={attempts} delay={millis}"
+                );
+            }
+        }
+        // Setup/send 409s are configuration problems, still blocked.
+        for operation in [Operation::TelegramSetup, Operation::TelegramSend] {
+            assert_eq!(
+                classify(operation, failure(FailureKind::WebhookConflict)),
+                Classification::Blocked
+            );
+            assert_eq!(
+                decide(operation, failure(FailureKind::WebhookConflict), &context()),
+                RetryDecision::Blocked
+            );
+        }
+    }
+    #[test]
     fn parses_delta_and_http_date_without_overflow() {
         assert_eq!(
             parse_retry_after("120", now()),
@@ -1041,5 +1137,36 @@ mod tests {
         assert!(breaker.try_acquire(due));
         breaker.success();
         assert_eq!(breaker.state, BreakerState::Closed);
+    }
+    #[test]
+    fn corrupt_breakers_fail_closed_never_cleared() {
+        // Schema-only initial payload is the empty state.
+        let empty = Services::parse_persisted("{\"schema_version\":1}");
+        assert!(empty.market.blocker.is_none() && empty.provider.blocker.is_none());
+        for raw in [
+            "not json",
+            "[]",
+            "{\"market\":{\"blocker\":123}}",
+            "{\"schema_version\":1,\"market\":null,\"provider\":null}",
+        ] {
+            let services = Services::parse_persisted(raw);
+            assert_eq!(
+                services.market.blocker.as_deref(),
+                Some(BREAKERS_CORRUPT_BLOCKER),
+                "{raw}"
+            );
+            assert_eq!(
+                services.provider.blocker.as_deref(),
+                Some(BREAKERS_CORRUPT_BLOCKER),
+                "{raw}"
+            );
+            assert!(services.market.blocked_until.is_none());
+            assert!(services.provider.blocked_until.is_none());
+        }
+        // A recorded daily-quota blocker round-trips untouched.
+        let mut quota = Services::default();
+        quota.provider.blocker = Some("daily_quota".into());
+        let parsed = Services::parse_persisted(&serde_json::to_string(&quota).unwrap());
+        assert_eq!(parsed.provider.blocker.as_deref(), Some("daily_quota"));
     }
 }

@@ -318,6 +318,23 @@ fn bounded_input(path: &std::path::Path, limit: usize) -> Result<Vec<u8>, AppErr
     }
     Ok(bytes)
 }
+/// The cycle_id already stored under this request_id, if the queued
+/// command is a research cycle. `None` for a fresh request (or no
+/// readable store yet, where enqueue owns the error).
+fn existing_cycle_id(directory: &std::path::Path, request_id: &str) -> Option<String> {
+    use rusqlite::OptionalExtension;
+    let connection = sqlite::reader(directory).ok()?;
+    let payload: Option<String> = connection
+        .query_row(
+            "SELECT payload FROM command_inbox WHERE request_id=?1",
+            [request_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .ok()?;
+    let value: serde_json::Value = serde_json::from_str(&payload?).ok()?;
+    value["command"]["cycle_id"].as_str().map(str::to_string)
+}
 fn execute_stored(
     paths: &ProjectPaths,
     request_id: &str,
@@ -630,7 +647,11 @@ fn execute_stored(
         }
         Command::Research { command } => match command {
             ResearchCommand::Cycle => Some(StoredCommand::ResearchCycle {
-                cycle_id: format!("cycle-{now}"),
+                // A request_id is an idempotency key for one exact
+                // payload: a retry must reuse the stored cycle_id,
+                // not mint a new timestamped one that conflicts.
+                cycle_id: existing_cycle_id(&directory, request_id)
+                    .unwrap_or_else(|| format!("cycle-{now}")),
             }),
             ResearchCommand::Show { cycle_id } => {
                 print_cycle(&directory, &cycle_id)?;
@@ -795,11 +816,21 @@ fn run(paths: &ProjectPaths, once: bool) -> Result<(), AppError> {
                         .unwrap_or_default();
                     let counted =
                         store.provider_tokens_today(settings.provider.name.as_str(), &day_wib)?;
-                    Box::new(crate::providers::inferway::Inferway::new(
+                    // Re-arm the billing block from the persisted
+                    // signal so a restart cannot silently restore
+                    // eligibility after FREE_TIER_INELIGIBLE / a
+                    // positive reported cost.
+                    let billing_blocked =
+                        store.provider_billing_blocked(&settings.provider.model)?;
+                    if billing_blocked {
+                        println!("Provider blocked: a persisted billing signal (free-tier ineligible or positive reported cost) re-armed the fail-closed block.");
+                    }
+                    Box::new(crate::providers::inferway::Inferway::new_rearmed(
                         settings.clone(),
                         key,
                         clock.clone(),
                         counted,
+                        billing_blocked,
                     )) as Box<dyn crate::providers::ModelProvider>
                 }
             }),
@@ -853,7 +884,8 @@ fn print_queue(directory: &std::path::Path) -> Result<(), AppError> {
         state.2.unwrap_or_else(|| "none".into()),
         state.3
     );
-    let mut s=c.prepare("SELECT id,format,lane,stage,not_before,expires_at,terminal_reason FROM jobs ORDER BY id").map_err(StoreError::from)?;
+    // Bounded read: queue is an operator view, not a full export.
+    let mut s=c.prepare("SELECT id,format,lane,stage,not_before,expires_at,terminal_reason FROM jobs ORDER BY id DESC LIMIT 1000").map_err(StoreError::from)?;
     let rows = s
         .query_map([], |r| {
             Ok((
@@ -876,7 +908,7 @@ fn print_queue(directory: &std::path::Path) -> Result<(), AppError> {
     }
     {
         let mut s = c
-            .prepare("SELECT id,current_revision,lifecycle FROM drafts WHERE lifecycle IN ('awaiting_delivery','awaiting_review','ready') ORDER BY id")
+            .prepare("SELECT id,current_revision,lifecycle FROM drafts WHERE lifecycle IN ('awaiting_delivery','awaiting_review','ready') ORDER BY id DESC LIMIT 1000")
             .map_err(StoreError::from)?;
         let drafts = s
             .query_map([], |r| {
@@ -950,16 +982,29 @@ fn initialize(paths: &ProjectPaths) -> Result<(), AppError> {
             )
         })?)
         .map_err(|_| AppError::new(ErrorCode::IoFailed, "Cannot create the settings directory."))?;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&paths.settings)
-            .map_err(|_| {
-                AppError::new(
-                    ErrorCode::IoFailed,
-                    "Cannot create settings without replacing an existing file.",
-                )
-            })?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&paths.settings).map_err(|_| {
+            AppError::new(
+                ErrorCode::IoFailed,
+                "Cannot create settings without replacing an existing file.",
+            )
+        })?;
+        // Creation mode is umask-masked; stamp exactly 0600 (mirroring
+        // private_file) so init under any umask produces settings the
+        // loader's private-file check accepts.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&paths.settings, fs::Permissions::from_mode(0o600)).map_err(
+                |_| AppError::new(ErrorCode::IoFailed, "Cannot stamp settings permissions."),
+            )?;
+        }
         file.write_all(DEFAULT_SETTINGS.as_bytes())
             .and_then(|()| file.sync_all())
             .map_err(|_| AppError::new(ErrorCode::IoFailed, "Cannot persist settings."))?;
@@ -1156,15 +1201,18 @@ fn atomic_write(target: &std::path::Path, bytes: &[u8]) -> Result<(), AppError> 
 /// `research show <cycle-id>`: radar, briefs, and rejections from audit.
 fn print_cycle(directory: &std::path::Path, cycle_id: &str) -> Result<(), AppError> {
     let c = sqlite::reader(directory)?;
+    // Filter to this cycle in SQL and bound the read: one completed
+    // event plus at most briefs_max brief events.
     let mut statement = c
         .prepare(
             "SELECT event_type,details FROM audit_events \
              WHERE event_type IN ('research.cycle_completed','research.brief_emitted') \
-             ORDER BY id",
+               AND json_extract(details,'$.data.cycle_id')=?1 \
+             ORDER BY id LIMIT 100",
         )
         .map_err(StoreError::from)?;
     let rows = statement
-        .query_map([], |row| {
+        .query_map([cycle_id], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })
         .map_err(StoreError::from)?;

@@ -139,7 +139,7 @@ pub struct ReviewCheck {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewChecklist {
-    pub checks: [ReviewCheck; 4],
+    pub checks: [ReviewCheck; 5],
 }
 impl Default for ReviewChecklist {
     fn default() -> Self {
@@ -148,6 +148,10 @@ impl Default for ReviewChecklist {
                 ReviewCheck {
                     id: "voice",
                     assertion: "The voice sounds like me.",
+                },
+                ReviewCheck {
+                    id: "cultivation",
+                    assertion: "The cultivation reference, if any, sounds natural.",
                 },
                 ReviewCheck {
                     id: "meaning",

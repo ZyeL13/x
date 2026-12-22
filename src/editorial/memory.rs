@@ -27,15 +27,7 @@ pub struct SharedCopy {
 /// Normalized comparison text: lowercase, punctuation/emoji stripped,
 /// whitespace collapsed.
 pub fn normalize_text(text: &str) -> String {
-    let mut out = String::new();
-    for c in text.chars() {
-        if c.is_alphanumeric() {
-            out.extend(c.to_lowercase());
-        } else if !out.is_empty() && !out.ends_with(' ') {
-            out.push(' ');
-        }
-    }
-    out.trim().to_string()
+    crate::editorial::primitives::text::normalize_copy(text)
 }
 
 fn sentences(text: &str) -> Vec<String> {
@@ -305,8 +297,38 @@ pub fn warnings_for(
             }
         }
     }
+    // Advisory warnings are capped and prioritized so pattern noise
+    // cannot crowd out a genuine similarity warning on the review
+    // card (which shows only the first few): strongest signal first,
+    // then highest similarity, then newest matched draft. At most
+    // MAX_MEMORY_WARNINGS survive; the rest are dropped, never
+    // blocking either way.
+    fn priority(kind: MemoryWarningKind) -> u8 {
+        match kind {
+            MemoryWarningKind::SimilarWording => 0,
+            MemoryWarningKind::SamePunchline => 1,
+            MemoryWarningKind::SameMetaphor => 2,
+            MemoryWarningKind::SameOpening => 3,
+            MemoryWarningKind::SamePattern => 4,
+        }
+    }
+    warnings.sort_by(|a, b| {
+        priority(a.kind)
+            .cmp(&priority(b.kind))
+            .then_with(|| {
+                b.similarity
+                    .partial_cmp(&a.similarity)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| b.matched_draft_id.cmp(&a.matched_draft_id))
+    });
+    warnings.dedup_by(|a, b| a.kind == b.kind && a.matched_draft_id == b.matched_draft_id);
+    warnings.truncate(MAX_MEMORY_WARNINGS);
     warnings
 }
+
+/// Upper bound on advisory memory warnings attached to one candidate.
+pub const MAX_MEMORY_WARNINGS: usize = 10;
 
 /// Bounded memory summary for the Persona prompt: recent punchlines,
 /// openings, metaphors, patterns, and cultivation-term totals. At most

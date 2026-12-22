@@ -39,7 +39,6 @@ fn numeric_scanner_handles_compounded_cardinals_ordinals_counts_and_symbols() {
         "twenty-first",
         "sebuah",
         "seorang",
-        "single",
         "twice",
         "percent",
         "%",
@@ -53,6 +52,10 @@ fn numeric_scanner_handles_compounded_cardinals_ordinals_counts_and_symbols() {
         assert!(!policy::numeric_spans(value).is_empty(), "{value}");
     }
     for value in [
+        // Standalone "one"/"single" are pronoun/adjective in
+        // commentary, not count assertions (policy false positives).
+        "one",
+        "single",
         "someone",
         "stone",
         "kesatuan",

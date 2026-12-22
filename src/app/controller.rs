@@ -537,7 +537,10 @@ impl Controller {
             now: utc(now)?,
             stage: CurrentnessStage::Generation,
             active_opportunity_version: active,
-            delivered: Vec::new(),
+            // SP/AR-DUPLICATE against delivered copies (normalized
+            // hashes, bounded); an empty set would let generation
+            // re-emit an already-delivered copy.
+            delivered: two_engines::delivered_copies(self.store.read(), None)?,
         })
     }
     fn source_current(&self, snapshot: &EvidenceSnapshot, now: i64) -> Result<bool, StoreError> {
@@ -727,7 +730,7 @@ impl Controller {
         };
         let cycle_id =
             two_engines::cycle_id(&job.context).unwrap_or_else(|| format!("cycle-{now}"));
-        match persona_prompt::build(
+        match persona_prompt::build_bounded(
             &cycle_id,
             &briefs,
             &memory,
@@ -735,6 +738,8 @@ impl Controller {
             job.id.to_string(),
             &self.settings.provider.model,
             utc(job.expires)?,
+            settings.candidates_min,
+            settings.candidates_max,
         ) {
             Ok(request) => Ok(Some(request)),
             Err(_) => {
@@ -864,7 +869,14 @@ impl Controller {
             }
         } else if job.format == "short" {
             let brief = if job.lane == "market" {
-                ShortBrief::market(snapshot, &BTreeMap::new())
+                // Least-recently-delivered pair rotation: generation is
+                // the one site that rotates; an empty map would pin
+                // the lexical-first pair forever. A map read failure
+                // takes the existing brief-error path below.
+                match two_engines::delivered_market_pairs(self.store.read()) {
+                    Ok(pairs) => ShortBrief::market(snapshot, &pairs),
+                    Err(_) => Err("Delivered-pair rotation read failed.".into()),
+                }
             } else {
                 ShortBrief::opportunity(snapshot)
             };
@@ -1164,7 +1176,17 @@ impl Controller {
         }
         if job.format == "short" {
             let brief = if job.lane == "market" {
-                ShortBrief::market(snapshot, &BTreeMap::new())
+                // Reconstruct the frame the stored plan was generated
+                // with; re-rotating here could pick a different pair
+                // and fail a valid candidate. An unparseable plan
+                // falls back to rotation so the validator still
+                // produces its schema-failure report.
+                match received.content().and_then(|content| {
+                    crate::editorial::short::plan::ShortPlan::parse(content.as_bytes()).ok()
+                }) {
+                    Some(plan) => ShortBrief::market_with_frame(snapshot, &plan.factual_frame_id),
+                    None => ShortBrief::market(snapshot, &BTreeMap::new()),
+                }
             } else {
                 ShortBrief::opportunity(snapshot)
             }
@@ -1291,6 +1313,27 @@ impl Controller {
                 },
                 now,
             );
+        }
+        if report.has("SP-DUPLICATE") || report.has("AR-DUPLICATE") {
+            // Identical to an already-delivered copy: a deduplicated
+            // outcome, not a quality failure or a repair candidate
+            // (mirrors the pipeline's Deduplicated journal event and
+            // commit_revision's copy_already_delivered terminal).
+            let revision_id = report
+                .violations
+                .iter()
+                .find(|v| v.rule_id == "SP-DUPLICATE" || v.rule_id == "AR-DUPLICATE")
+                .and_then(|v| {
+                    v.explanation
+                        .split("Already delivered as revision ")
+                        .nth(1)
+                        .and_then(|rest| rest.split(';').next())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "copy_already_delivered".into());
+            self.store
+                .transition(job, "deduplicated", &revision_id, now, now)?;
+            return Ok(());
         }
         if repairable && job.repairs == 0 && job.candidates < 2 && job.attempts < 3 {
             self.store.transition(
@@ -1435,6 +1478,10 @@ impl Controller {
             && two_engines::latest_market_snapshot(self.store.read())?.is_none()
         {
             "no_anchor_snapshot"
+        } else if cycle.status == crate::research::cycle::CycleStatus::BriefsEmittedBelowMin {
+            // Degraded but emitting: briefs still proceed to Persona,
+            // the shortfall is the recorded status, never silent.
+            "briefs_emitted_below_min"
         } else {
             "briefs_emitted"
         };
@@ -1498,7 +1545,7 @@ impl Controller {
                     context["parent_revision"] = parent_revision.clone();
                 }
                 match status {
-                    "briefs_emitted" => {
+                    "briefs_emitted" | "briefs_emitted_below_min" => {
                         let anchor = match &market_snapshot {
                             Some(snapshot) => insert_snapshot(tx, snapshot)?,
                             None => tx.query_row(
@@ -1577,12 +1624,13 @@ impl Controller {
             }
             Outcome::Model(received) => {
                 let job = self.store.job(event.job.ok_or(StoreError::Input)?)?;
-                let active = self.store.save_completion_result(
+                let active = self.store.save_completion_result_with_ceiling(
                     &job,
                     event.attempt,
                     &received,
                     self.settings.provider.name.as_str(),
                     now,
+                    Some(self.settings.provider.max_output_tokens()),
                 )?;
                 if active && matches!(received.as_ref(), ReceivedAttempt::Response(_)) {
                     self.store

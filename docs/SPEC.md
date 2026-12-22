@@ -7,7 +7,7 @@
 - `docs/ARCHITECTURE.md` is the source of truth. It holds the design decisions, the rationale for them, the system boundaries, the data flow, and the trade-offs. This document does not repeat any of that.
 - This document is the execution contract: what to build, in what order, against which interfaces, with which dependencies, and how to tell when a phase is done.
 - Wherever a design question arises, this doc points at the architecture instead of answering it: `[ARCH §x.y]`. If a paragraph here restates architecture reasoning, that is a defect — cut it and replace it with the reference.
-- Every module, dependency, interface, and test count in this doc was verified against the real repository (`/home/hatch/workspace/x`); two-engines update 2026-12-19. Anything that could not be verified is marked as such.
+- Every module, dependency, interface, and test count in this doc was verified against the real repository (`/home/hatch/workspace/x`); two-engines update 2026-12-19; fix-round alignment 2026-12-22 (saturation exemption, opportunity brief binding, stored-input containment, PersonaPlan fence deviation, interactive Telegram, M2 divergence — contracts in ARCH §5.3, §7.4–§7.6, §10.5, §13). Anything that could not be verified is marked as such.
 - Status words: **done** means implemented and passing its phase verification at the time of writing; **in progress** means another lane owns it now; **open** means not started.
 
 ## 1. Module inventory
@@ -71,16 +71,17 @@ Rust source files under `src/`, including the two-engines modules. Status is **d
 | `src/providers/tests.rs` | Provider tests, incl. `InMemoryProvider` / `ScriptedProvider` fakes | done |
 | `src/providers/coarena/tests.rs` | Coarena adapter tests | done |
 | `src/providers/inferway.rs` | Inferway adapter; local daily token budget, never-spend guard | done |
+| `src/providers/inferway/tests.rs` | Inferway adapter tests | done |
 
 ### `src/research/`
 
 | File | Responsibility | Status |
 | --- | --- | --- |
 | `src/research/mod.rs` | Research Engine declarations and re-exports | done |
-| `src/research/brief.rs` | `ResearchBrief`, categories, source kinds, radar entries | done |
+| `src/research/brief.rs` | `ResearchBrief`, categories, source kinds, radar entries; opportunity briefs bind `opportunity_id` + `opportunity_version_hash` (required for opportunity, forbidden otherwise) | done |
 | `src/research/cycle.rs` | `run_cycle`, `default_adapters`, cycle outcome | done |
 | `src/research/verify.rs` | Verification gates and rejection reason codes | done |
-| `src/research/classify.rs` | Fact/speculation split, saturation, brief construction | done |
+| `src/research/classify.rs` | Fact/speculation split, saturation (market/opportunity exempt from prior-brief check, ARCH §7.4), brief construction incl. opportunity binding | done |
 | `src/research/sources.rs` | `ResearchConfig`, source candidate/adapter contracts, bounded fetch | done |
 | `src/research/sources/reddit.rs` | Reddit public JSON adapter | done |
 | `src/research/sources/news.rs` | News RSS adapter | done |
@@ -119,7 +120,7 @@ Rust source files under `src/`, including the two-engines modules. Status is **d
 | `src/editorial/article/tests.rs` | Article pipeline / validator tests | done |
 | `src/editorial/persona/mod.rs` | Persona evaluation, re-rank, verdict correction | done |
 | `src/editorial/persona/prompt.rs` | Persona prompt builder (24 KiB bound, memory summary) | done |
-| `src/editorial/persona/plan.rs` | Strict `PersonaPlan` parsing (5–8 candidates + verdict) | done |
+| `src/editorial/persona/plan.rs` | Strict `PersonaPlan` parsing (5–8 candidates + verdict) with the single outer-fence strip deviation (ARCH §7.5) | done |
 | `src/editorial/persona/render.rs` | Candidate rendering (English market frames, commentary, URL) | done |
 | `src/editorial/persona/validate.rs` | `PersonaValidator` PE-* rules, advisory warnings | done |
 | `src/editorial/persona/verdict.rs` | Verdict checks | done |
@@ -156,6 +157,8 @@ Rust source files under `src/`, including the two-engines modules. Status is **d
 | `src/telegram/review.rs` | Human commands and revision checks | done |
 | `src/telegram/edit.rs` | Reconstructing human input (short / article / editable export) | done |
 | `src/telegram/runtime.rs` | Controller-owned worker coordination | done |
+| `src/telegram/interactive.rs` | Inline-button review card: callback auth, candidate carousel, pending reject/edit prompts | done |
+| `src/telegram/interactive_tests.rs` | Interactive callback/prompts tests | done |
 | `src/telegram/tests.rs` | Telegram tests | done |
 
 Test targets outside `src/` (for the acceptance counts in §4): `tests/integration/mod.rs` + `tests/integration/telegram_cli.rs`, `tests/phase8.rs`, `tests/failure_sim.rs`, `tests/medium_fixes.rs`.
@@ -166,7 +169,7 @@ Exact resolved versions from `Cargo.lock`. No other direct dependency may be add
 
 | Crate | Resolved version | Features (from `Cargo.toml`) | Used for |
 | --- | --- | --- | --- |
-| `reqwest` | 0.13.5 | default-features off; `blocking`, `json`, `rustls` | Blocking HTTPS for Binance, Coarena, Telegram |
+| `reqwest` | 0.13.5 | default-features off; `blocking`, `json`, `rustls` | Blocking HTTPS for Binance, Coarena, Inferway, Telegram, research feeds |
 | `serde` | 1.0.229 | `derive` | Typed versioned structures, strict parsing |
 | `serde_json` | 1.0.157 | — | JSON API bodies, strict plan parsing, settings / opportunity input, audit / export payloads |
 | `clap` | 4.6.10 | `derive` | Typed CLI |
@@ -214,7 +217,7 @@ Supporting types in `src/providers/mod.rs`: `ProviderIdentity` :22, `Support` :2
 
 ### 3.2 Plan schemas
 
-**`PersonaPlan`** — `src/editorial/persona/plan.rs` (`#[serde(deny_unknown_fields)]`): `schema_version` 1; `cycle_id`; `candidates` 5–8 (`candidate_id`, `brief_id`, `category` A–D, `factual_frame_id` or null, `commentary` 1–2 sentences, `emoji`, `angle_explanation`, `scores` relevance/originality/personality/entertainment/context 1–10, `metaphor`, `writing_pattern`); `verdict` (`best_candidate_id`, `reason`, `rejected` covering every other candidate). The whole plan is stored in the revision `plan_json`; alternates are promotable. Human edits store a `{"human_edit": true, "candidate": ...}` wrapper.
+**`PersonaPlan`** — `src/editorial/persona/plan.rs` (`#[serde(deny_unknown_fields)]`): `schema_version` 1; `cycle_id`; `candidates` 5–8 (`candidate_id`, `brief_id`, `category` A–D, `factual_frame_id` or null, `commentary` 1–2 sentences, `emoji`, `angle_explanation`, `scores` relevance/originality/personality/entertainment/context 1–10, `metaphor`, `writing_pattern`); `verdict` (`best_candidate_id`, `reason`, `rejected` covering every other candidate). The whole plan is stored in the revision `plan_json`; alternates are promotable. Human edits store a `{"human_edit": true, "candidate": ...}` wrapper. Parse deviation: one outer markdown fence (empty or `json` tag) is stripped before the strict parse because live Qwen4 fenced a complete valid plan on 2026-12-20; everything else fenced/prose-wrapped still fails, Short/Article still reject fences, and fenced plans count separately in acceptance pass rates — full record in [ARCH §7.5].
 
 **`ShortPlan`** — `src/editorial/short/plan.rs:31` (`#[serde(deny_unknown_fields)]`):
 
@@ -233,7 +236,7 @@ Supporting types in `src/providers/mod.rs`: `ProviderIdentity` :22, `Support` :2
 - `closing: String` — nonempty, ≤2 KiB, single paragraph.
 - `ArticlePlan::parse()` :22 (64 KiB cap, strict JSON); `schema_errors()` :35.
 
-Plan envelopes and field rules: [ARCH §7.1]. Pipeline entry points: `ShortPostPipeline::run_market` `src/editorial/short/pipeline.rs:109`, `run_opportunity` :119, `resume_repair` :206; `ArticlePipeline::run_market` `src/editorial/article/pipeline.rs:109`, `run_opportunity` :118, `resume_repair` :201. See [ARCH §7.2] / [ARCH §7.3].
+Plan envelopes and field rules: [ARCH §7.1]. Pipeline entry points: `ShortPostPipeline::run_market` `src/editorial/short/pipeline.rs:109`, `run_opportunity` :119, `resume_repair` :206; `ArticlePipeline::run_market` `src/editorial/article/pipeline.rs:109`, `run_opportunity` :118, `resume_repair` :201. See [ARCH §7.2] / [ARCH §7.3]. **M2 divergence:** those entry points and `SqliteJournal` have no production caller (pipeline tests + `examples/dry_run.rs` only); the shipped controller re-implements admission/budget/repair/commit, inlines research/persona evaluation, and calls only `evaluate_saved` for legacy candidates. Pipeline tests are contract evidence, not shipped-flow evidence — shipped paths are covered by `two_engines_tests.rs`, `phase5_tests.rs`, `interactive_tests.rs`, and the failure-sim/phase8/medium-fixes targets. Full note: [ARCH §7.6].
 
 ### 3.3 Validators and rule IDs
 
@@ -249,7 +252,7 @@ Plan envelopes and field rules: [ARCH §7.1]. Pipeline entry points: `ShortPostP
 
 `src/storage/sqlite.rs`: `StoreError` :13, `StateLock::acquire` :84, `verify_settings` :159, `integrity` :179, `Store` :225, `Store::open` :235, `read` :269, `initialize` :384, `inspect` :389.
 
-Schema: migrations 1–4 in `src/storage/schema/001.sql`–`004.sql`; schema version 4 is current. Two-engines reuses existing tables: briefs in `audit_events`, cycle state in `jobs.context_json` under `format='short'`/`lane='market'`, shared URL in `review_actions.result.url`. Transaction and lifecycle rules: [ARCH §10.1]–[ARCH §10.6].
+Schema: migrations 1–4 in `src/storage/schema/001.sql`–`004.sql`; schema version 4 is current. Two-engines reuses existing tables: briefs in `audit_events`, cycle state in `jobs.context_json` under `format='short'`/`lane='market'`, shared URL in `review_actions.result.url`. Stored-input containment: `StoreError::is_stored_input()` (`Schema|Input|Payload`) fails/expires only the affected job/draft with `stored_input_invalid`; systemic errors propagate. Transaction and lifecycle rules: [ARCH §10.1]–[ARCH §10.6].
 
 ### 3.5 Telegram package / review protocol
 
@@ -260,7 +263,7 @@ Schema: migrations 1–4 in `src/storage/schema/001.sql`–`004.sql`; schema ver
 - Receiver: `receive::telegram_batch` `src/telegram/receive.rs:112`, `telegram_cursor` :143.
 - Edit reconstruction: `edit::short` `src/telegram/edit.rs:34`, `edit::article` :107, `edit::editable` :229.
 - Runtime: `runtime::start` `src/telegram/runtime.rs:22`, `drain` :62.
-- Review commands are plain-text replies — `approve`, `reject <reason>`, `edit` + replacement text, `regenerate`, `promote <candidate-id>`, `shared [RFC3339] [https-url]` (slash forms name draft + revision). Persona review cards carry radar, verdict, category/scores/alternates, and warning lines via package extra lines. This is an intentional Phase 6 deviation from [ARCH §13] (inline callback buttons were not implemented). Review namespace: 8-byte random, rendered as 16 hex characters; old namespaces are rejected.
+- Review is interactive Telegram plus plain-text replies over one state machine: inline buttons (Approve/Reject/Edit/Regenerate, candidate carousel with Promote on alternates, pending reject/edit prompts) in `src/telegram/interactive.rs`, and text replies `approve`, `reject <reason>`, `edit` + replacement text, `regenerate`, `promote <candidate-id>`, `shared [RFC3339] [https-url]` (slash forms name draft + revision). Persona review cards carry radar, verdict, category/scores/alternates, and warning lines via package extra lines. A delivered draft is approvable for 4 hours from delivery completion (`REVIEW_WINDOW_MS`); opportunity revocation/version change and deadline/verification expiry stay hard inside that window, including on the Persona path via the brief binding. Review namespace: 8-byte random, rendered as 16 hex characters; old namespaces are rejected. Contract: [ARCH §13].
 - Delivery / review rules: [ARCH §13.1]–[ARCH §13.3]. Human adjustment and revision semantics: [ARCH §9].
 
 ### 3.6 CLI commands — `src/app/commands.rs`
@@ -335,7 +338,7 @@ Never run repo-wide `cargo fmt` while other lanes are writing concurrently; form
 
 ### 4.4 Phase 6 — Telegram integration (done)
 
-- Gate: 200 tests passing (194 library + 6 integration). Schema version 3. All four content paths run through human approval against loopback Bot API servers; unauthorized / stale / duplicate reviews rejected; edits and regeneration preserve revision semantics; uncertain sends are never auto-replayed; `/found` reconciliation works. Known intentional deviations from [ARCH §13]: long polling defaults 50 s / 60 s (not 10 s / 20 s); every copy message carries a separated review header; review uses plain-text reply commands, not inline callback buttons. See `NOTES.md` ("Phase 6 Telegram integration").
+- Gate: 200 tests passing (194 library + 6 integration). Schema version 3. All four content paths run through human approval against loopback Bot API servers; unauthorized / stale / duplicate reviews rejected; edits and regeneration preserve revision semantics; uncertain sends are never auto-replayed; `/found` reconciliation works. Deviations recorded at the time: long polling 50 s / 60 s; every copy message carries a separated review header; review was plain-text only. Superseded since: inline callback buttons shipped (`src/telegram/interactive.rs`) alongside text commands, and ARCH §13.2 now states the shipped polling timeouts. See `NOTES.md` ("Phase 6 Telegram integration").
 
 ### 4.5 Phase 7 — observability (done)
 
@@ -397,7 +400,7 @@ In-flight work at the time of writing (not phases; lanes own these):
 
 ### 5.1 What blocks what (current)
 
-- The live quality sample (§4.8.1) is blocked on a live Coarena free-tier contract: the Lane E preflight was blocked with `METADATA_UNKNOWN`. Generation stays paused until a valid live contract is established; review of existing drafts still works. See [ARCH §12] and [ARCH §17] A08.
+- The live quality sample (§4.8.1) is still open. Provider is selectable in settings (repo default Coarena `gpt-6-luna`; Inferway Qwen4 with a persisted local daily token budget is the second adapter, and a live Qwen4 trial on 2026-12-20 produced a complete plan wrapped in a markdown fence — the origin of the ARCH §7.5 fence deviation). One live trial is not the five-cycle acceptance sample and does not prove live conformance; generation stays paused whenever the selected provider's free/budget contract cannot be established. See [ARCH §6], [ARCH §12], [ARCH §16.3].
 - The mint-short lane of any future dry-run is blocked on a non-empty usable opportunity catalog (0 usable entries at Lane E time).
 - `generation resume` stays refused while unresolved restore-reconciliation entities remain (Lane K, D10).
 - No phase may add a dependency (see §2). No phase may change an architecture decision without zyel's explicit approval (see `docs/AGENT_RULES.md`).

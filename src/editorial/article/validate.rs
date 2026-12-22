@@ -379,9 +379,10 @@ impl ArticleValidator {
             }
         }
         for delivered in &context.delivered {
+            // Exact normalized match (ARCH 8.2), as in the short lane.
             if delivered.format == "article"
                 && delivered.lane == brief.lane()
-                && delivered.hash == r.candidate_hash
+                && text::copy_matches_delivered_hash(&copy.text, &delivered.hash)
             {
                 r.reject(
                     "AR-DUPLICATE",

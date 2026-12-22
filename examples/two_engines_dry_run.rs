@@ -18,11 +18,11 @@ use x_alpha::{
         brief::{SourceKind, VerificationMethod},
         run_cycle,
         sources::{
-            CollectOutcome, MarketAdapter, ResearchConfig, SourceAdapter, SourceCandidate,
-            SourceError,
+            CollectOutcome, MarketAdapter, OpportunityAdapter, ResearchConfig, SourceAdapter,
+            SourceCandidate, SourceError,
         },
     },
-    sources::{binance, market::Pair},
+    sources::{binance, market::Pair, opportunities::parse_file},
 };
 
 fn now() -> DateTime<Utc> {
@@ -88,6 +88,21 @@ fn market_snapshot() -> EvidenceSnapshot {
     .unwrap()
 }
 
+/// The fixture opportunity catalog, parsed through the real catalog
+/// validator. This is the independent source of truth for the active
+/// catalog versions below: the PersonaContext map is built from these
+/// entries, never copied back out of an emitted brief's binding (that
+/// would be self-attestation and could never catch a revocation).
+fn fixture_catalog() -> x_alpha::sources::opportunities::ValidatedCatalog {
+    let file = json!({"schema_version":1,"opportunities":[{
+        "id":"sample","project":"Layer2","kind":"free_mint","what_is_free":"biaya mint",
+        "deadline":null,"supply":null,"costs":"gas_only",
+        "official_url":"https://example.org/","verification_url":"https://example.org/source",
+        "verified_at":"2026-12-19T09:30:00Z","verified_by":"dry-run-fixture",
+        "verified_notes":["Klaim memerlukan pemeriksaan kelayakan dari proyek."]}]});
+    parse_file(&serde_json::to_vec(&file).unwrap(), now()).unwrap()
+}
+
 fn candidate(kind: SourceKind, source: &str, title: &str, hours_ago: i64) -> SourceCandidate {
     let mut candidate = SourceCandidate::new(kind, source, title, now());
     candidate.url = Some("https://example.org/story".into());
@@ -115,12 +130,16 @@ fn main() {
     trend.verification_method = VerificationMethod::HumanAttested;
     trend.attested_by = Some("zyel".into());
 
+    let catalog = fixture_catalog();
     let outcome = run_cycle(
         &config,
         "cycle-dry-run",
         vec![
             Box::new(MarketAdapter {
                 snapshot: Some(Arc::new(market_snapshot())),
+            }),
+            Box::new(OpportunityAdapter {
+                entries: catalog.entries().to_vec(),
             }),
             Box::new(StaticAdapter(vec![
                 candidate(SourceKind::News, "Fixture News", "Model agent release", 5),
@@ -256,15 +275,17 @@ fn main() {
             ]
         }
     });
-    // The dry run's catalog is unchanged since emission: every brief's
-    // bound opportunity version is still the active one.
+    // The dry run's catalog is unchanged since emission. The active
+    // versions come from the fixture catalog itself — the same source
+    // production reads from the opportunities table — so PE-CURRENT
+    // compares the brief's binding against an independent record. If
+    // the catalog entry were revoked or edited here, the opportunity
+    // candidate would fail PE-CURRENT instead of attesting itself.
     let mut persona_context = PersonaContext::new(now());
-    for brief in briefs {
-        if let (Some(id), Some(hash)) = (&brief.opportunity_id, &brief.opportunity_version_hash) {
-            persona_context
-                .active_opportunity_versions
-                .insert(id.clone(), hash.clone());
-        }
+    for entry in catalog.entries() {
+        persona_context
+            .active_opportunity_versions
+            .insert(entry.id().to_string(), entry.version_hash().to_string());
     }
     let evaluation = evaluate(
         plan.to_string().as_bytes(),

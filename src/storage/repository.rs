@@ -1,5 +1,5 @@
 //! Repository operations used by the controller and the narrow CLI inbox writer.
-use super::sqlite::{self, counter, event, Store, StoreError};
+use super::sqlite::{self, counter, event, MaintenanceGate, Store, StoreError};
 use crate::{
     domain::{
         draft::ValidationReport,
@@ -64,6 +64,11 @@ pub fn enqueue(
     command: &Command,
     now: i64,
 ) -> Result<i64, StoreError> {
+    // Hold the shared maintenance gate across the marker check and the
+    // commit (D09): restore's exclusive side cannot interleave between
+    // them, so an acknowledged command is always either inventoried by
+    // the restore or rejected here, never silently lost.
+    let _gate = MaintenanceGate::shared(directory)?;
     if directory.join("restore.pending").exists() {
         return Err(StoreError::Blocked);
     }
@@ -82,11 +87,17 @@ pub fn enqueue(
         _ => None,
     };
     tx.execute("INSERT INTO command_inbox(request_id,schema_version,command_type,payload,submitted_at,actor_kind,expected_revision) VALUES(?1,1,?2,?3,?4,'cli',?5) ON CONFLICT(request_id) DO NOTHING",params![request_id,command_name(command),payload,now,expected])?;
-    let id = tx.query_row(
-        "SELECT id FROM command_inbox WHERE request_id=?1",
+    let (id, existing_payload): (i64, String) = tx.query_row(
+        "SELECT id,payload FROM command_inbox WHERE request_id=?1",
         [request_id],
-        |r| r.get(0),
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    if existing_payload != payload {
+        // A request_id is an idempotency key for one exact command.
+        // Reusing it for a different payload must not silently report the
+        // original command's result as if this one had applied.
+        return Err(StoreError::Conflict);
+    }
     tx.commit()?;
     Ok(id)
 }
@@ -377,7 +388,19 @@ impl Store {
             .collect::<Result<_, _>>()?;
         let mut processed = 0;
         for (id, payload) in &rows {
-            let parsed: Value = serde_json::from_str(payload)?;
+            // Quarantine a corrupt inbox payload per-command (R3): an
+            // unparseable row (e.g. nesting past serde_json's recursion
+            // limit, which SQLite's json_valid still accepts) rejects
+            // only itself; later commands still process and a restart
+            // does not crash-loop on the same row.
+            let parsed: Value = match serde_json::from_str(payload) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    self.write(now,"command_rejected",Some(*id),json!({"reason":"invalid_command_payload"}),|tx|{tx.execute("UPDATE command_inbox SET status='rejected',processed_at=?1,result='INVALID_COMMAND_PAYLOAD' WHERE id=?2",(now,id))?;Ok(())})?;
+                    processed += 1;
+                    continue;
+                }
+            };
             let command = if parsed["schema_version"] == 1 {
                 serde_json::from_value::<Command>(parsed["command"].clone()).ok()
             } else {

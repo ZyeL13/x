@@ -435,3 +435,31 @@ fn sp_official_url_and_emoji_budget_boundaries() {
     assert_eq!(r.measured["x_units"], 280);
     assert_eq!(r.measured["scalars"], 279);
 }
+
+#[test]
+fn sp_duplicate_normalized_variant_matches() {
+    // N12: delivered hash is the normalized-copy hash of a
+    // case/whitespace/punctuation variant.
+    let b = short_brief(false);
+    let p = short_plan(&b);
+    let c = render::render(&p, &b).unwrap();
+    let variant = c.text.to_uppercase().replace(". ", "  !  ");
+    let mut x = context(b.snapshot());
+    x.delivered.push(DeliveredCopy {
+        lane: b.lane(),
+        format: "short",
+        hash: text::normalized_copy_hash(&variant),
+        revision_id: "previous".into(),
+    });
+    assert!(ShortPostValidator::validate(&p, &c, &b, &x).has("SP-DUPLICATE"));
+}
+
+#[test]
+fn market_with_frame_reconstructs_chosen_pair() {
+    // M1: review/evaluation reconstruction names the generated frame
+    // instead of re-rotating to a different pair.
+    let s = market();
+    let b = ShortBrief::market_with_frame(s, "ETHUSDT.price").unwrap();
+    assert_eq!(b.frame_id(), "ETHUSDT.price");
+    assert!(ShortBrief::market_with_frame(market(), "DOGEUSDT.price").is_err());
+}

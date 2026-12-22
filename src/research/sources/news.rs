@@ -123,14 +123,20 @@ fn parse_feed(
 ) -> Result<Vec<SourceCandidate>, String> {
     let text = String::from_utf8_lossy(body);
     let blocks = item_blocks(&text).ok_or_else(|| format!("unparseable RSS feed at {feed_url}"))?;
-    let channel_title = text
-        .find("<channel")
-        .and_then(|at| tag_text(&text[at..], "title"))
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| feed_url.to_string());
+    // Bounded: a huge channel title must not become an uncapped
+    // source_name that blows every Persona prompt until the feed
+    // changes.
+    let channel_title = truncate_chars(
+        &text
+            .find("<channel")
+            .and_then(|at| tag_text(&text[at..], "title"))
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| feed_url.to_string()),
+        120,
+    );
     let mut candidates = Vec::new();
     for block in blocks.into_iter().take(limit.clamp(1, 50)) {
-        let title = tag_text(block, "title").unwrap_or_default();
+        let title = truncate_chars(&tag_text(block, "title").unwrap_or_default(), 300);
         let link = tag_text(block, "link").unwrap_or_default();
         let description = tag_text(block, "description").unwrap_or_default();
         let published = tag_text(block, "pubDate")
@@ -141,11 +147,15 @@ fn parse_feed(
         candidate.url = if link.is_empty() { None } else { Some(link) };
         candidate.published_at = published;
         candidate.verification_method = VerificationMethod::Fetched;
+        // Attribution-shaped: the feed description is the source's
+        // summary, not a verified fact, so what_happened asserts only
+        // that the source reported it (claim split in classify then
+        // separates any speculation sentences inside it).
         candidate.what_happened = truncate_chars(
             &if description.is_empty() {
                 format!("{channel_title} published \"{title}\".")
             } else {
-                description.clone()
+                format!("{channel_title} reported: {description}")
             },
             500,
         );
