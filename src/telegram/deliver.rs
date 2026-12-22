@@ -10,6 +10,7 @@ use crate::{
         workers::{dispatch_channel, event_channel},
     },
     domain::{
+        draft::{MARKET_READY_MAX_AGE_MINUTES, REVIEW_WINDOW_MS},
         evidence::EvidenceData,
         ids::{content_hash, ordered_hash},
     },
@@ -65,6 +66,66 @@ pub(crate) fn save_state(tx: &Transaction<'_>, value: &TelegramState) -> Result<
     )?;
     Ok(())
 }
+/// Review expiry (UTC ms) for a delivered revision: delivery
+/// completion + 4 hours. Delivery completion is the last confirmed
+/// send attempt of the review package for this revision (any resend
+/// generation, so a re-delivery restarts the window). Drafts that
+/// reached awaiting_review without confirmed send attempts (restore
+/// confirm-sent, fixtures) fall back to the revision creation time.
+/// `None` when the revision does not exist.
+pub fn review_deadline(
+    c: &Connection,
+    draft: i64,
+    revision: u32,
+) -> Result<Option<i64>, StoreError> {
+    let delivered: Option<i64> = c
+        .query_row(
+            "SELECT max(a.finished_at) FROM attempts a \
+             JOIN outbox_parts p ON p.id=a.part_id \
+             JOIN outbox_deliveries d ON d.id=p.delivery_id \
+             WHERE d.draft_id=?1 AND d.revision=?2 \
+               AND d.package_purpose='review' AND p.state='sent' \
+               AND a.outcome='complete' AND a.finished_at IS NOT NULL",
+            params![draft, revision],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    // A package completed by human confirmation (found) has no
+    // complete send attempt for the uncertain part; its audit event
+    // is the delivery-completion instant.
+    let found: Option<i64> = c
+        .query_row(
+            "SELECT max(e.at_utc) FROM audit_events e \
+             JOIN outbox_parts p ON p.id=e.entity_id \
+             JOIN outbox_deliveries d ON d.id=p.delivery_id \
+             WHERE e.event_type='human_found' AND d.draft_id=?1 \
+               AND d.revision=?2 AND d.package_purpose='review'",
+            params![draft, revision],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let delivered = match (delivered, found) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let anchor = match delivered {
+        Some(at) => Some(at),
+        None => c
+            .query_row(
+                "SELECT created_at FROM (SELECT created_at FROM short_revisions \
+                 WHERE draft_id=?1 AND revision=?2 UNION ALL \
+                 SELECT created_at FROM article_revisions \
+                 WHERE draft_id=?1 AND revision=?2) LIMIT 1",
+                params![draft, revision],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?,
+    };
+    Ok(anchor.map(|at| at.saturating_add(REVIEW_WINDOW_MS)))
+}
+
 pub fn current(
     c: &Connection,
     draft: i64,
@@ -81,13 +142,31 @@ pub fn current(
     if current != Some(revision) || reconcile || clock {
         return Ok(false);
     }
+    // Ready (approve) is bounded by the 4-hour review window from
+    // delivery, for every draft kind. This fails closed even if the
+    // expiry sweep has not run yet.
+    if ready {
+        match review_deadline(c, draft, revision)? {
+            Some(deadline) if now < deadline => {}
+            _ => return Ok(false),
+        }
+    }
     // Two-engines commentary drafts are bound by brief freshness, not the
     // legacy market snapshot age; market-frame candidates fall through to
-    // the stage windows below.
+    // the stage windows below. At Ready the brief bound extends by the
+    // review window (dispatch already required delivery inside the raw
+    // bound), except opportunity briefs, whose deadline is a hard
+    // external expiry.
     if format == "short" {
         if let Some(persona) = two_engines::persona_revision(c, draft, revision)? {
             if persona.candidate.factual_frame_id.is_none() {
-                return Ok(now <= two_engines::persona_deadline(&persona));
+                let mut bound = two_engines::persona_deadline(&persona);
+                if ready
+                    && persona.brief.source_kind != crate::research::brief::SourceKind::Opportunity
+                {
+                    bound = bound.saturating_add(REVIEW_WINDOW_MS);
+                }
+                return Ok(now <= bound);
             }
         }
     }
@@ -106,7 +185,8 @@ pub fn current(
         EvidenceData::Market(observations) => {
             let age = match (format.as_str(), ready) {
                 ("short", false) => 1800000,
-                ("short", true) => 7200000,
+                // 30m delivery bound + 4h review window.
+                ("short", true) => MARKET_READY_MAX_AGE_MINUTES * 60_000,
                 (_, false) => 21600000,
                 (_, true) => 86400000,
             };
@@ -784,7 +864,11 @@ impl Store {
                         let remaining:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM outbox_parts WHERE delivery_id=?1 AND state!='sent')",[task.delivery],|r|r.get(0))?;
                         tx.execute("UPDATE outbox_deliveries SET state=?1,current_part=current_part+1 WHERE id=?2",params![if remaining{"pending"}else{"delivered"},task.delivery])?;
                         if !remaining&&purpose=="review" {
-                            tx.execute("UPDATE drafts SET lifecycle='awaiting_review',state_version=state_version+1 WHERE id=?1 AND current_revision=?2 AND lifecycle='awaiting_delivery'",params![draft,revision])?;
+                            // Review expiry: 4 hours from delivery
+                            // completion. Stamp drafts.expires_at so
+                            // queue/CLI/edit surfaces agree with
+                            // review_deadline().
+                            tx.execute("UPDATE drafts SET lifecycle='awaiting_review',expires_at=?3,state_version=state_version+1 WHERE id=?1 AND current_revision=?2 AND lifecycle='awaiting_delivery'",params![draft,revision,now.saturating_add(REVIEW_WINDOW_MS)])?;
                         }
                     }
                     counter(tx,"x_alpha_telegram_send_total","outcome=\"confirmed\"",1)?;
@@ -856,6 +940,26 @@ mod medium_tests {
         assert!(payload.contains("short/opportunity"), "{payload}");
         assert!(payload.contains("Sumber resmi:"), "{payload}");
         assert!(!payload.contains("persona/category-"), "{payload}");
+    }
+
+    #[test]
+    fn review_deadline_is_delivery_plus_four_hours_boundary() {
+        let (_root, store, _clock) = crate::telegram::review::medium_tests::ready_store();
+        let created: i64 = store
+            .read()
+            .query_row(
+                "SELECT created_at FROM short_revisions WHERE draft_id=1 AND revision=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        // No confirmed send attempts in this fixture: revision
+        // creation is the fallback anchor.
+        let deadline = review_deadline(store.read(), 1, 1).unwrap().unwrap();
+        assert_eq!(deadline, created + REVIEW_WINDOW_MS);
+        assert!(current(store.read(), 1, 1, deadline - 1, true).unwrap());
+        assert!(!current(store.read(), 1, 1, deadline, true).unwrap());
+        assert!(!current(store.read(), 1, 1, deadline + 1, true).unwrap());
     }
 
     #[test]

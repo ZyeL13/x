@@ -846,6 +846,22 @@ fn handle_callback(
         return Ok(handled);
     }
     let message_id = message_id.unwrap();
+    // Review window (4 hours from delivery) passed but the expiry
+    // sweep has not run yet: fail closed and strip the buttons now.
+    if deliver::review_deadline(tx, tap.draft, tap.revision)?
+        .is_some_and(|deadline| now >= deadline)
+    {
+        handled.result = json!({"status":"rejected","reason":"REVIEW_EXPIRED","state":lifecycle});
+        stale(
+            &mut handled,
+            "Review window expired (4 hours from delivery); buttons are off.",
+        );
+        handled.outbound.push(Outbound::EditMarkup {
+            message_id,
+            markup: empty_keyboard(),
+        });
+        return Ok(handled);
+    }
     let actor = format!("telegram:{user}");
     // Deterministic request IDs make a double-tap replay as
     // already_applied inside the shared state machine instead of
@@ -1160,8 +1176,15 @@ fn queue_text(tx: &rusqlite::Transaction<'_>, now: i64) -> Result<String, StoreE
     }
     let mut lines = vec![format!("Awaiting review ({}):", rows.len())];
     for (draft, revision, created) in rows {
+        let expiry = match deliver::review_deadline(tx, draft, revision)? {
+            Some(deadline) if deadline > now => {
+                format!(", expires in {}", format_age(deadline - now))
+            }
+            Some(_) => ", expired".to_string(),
+            None => String::new(),
+        };
         lines.push(format!(
-            "Draft {draft} revision {revision}, age {}",
+            "Draft {draft} revision {revision}, age {}{expiry}",
             format_age(now - created)
         ));
     }

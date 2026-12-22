@@ -108,7 +108,7 @@ pub fn build(input: &PackageInput<'_>) -> Result<Vec<Part>, &'static str> {
     let mut parts = vec![Part {
         purpose: "review_card",
         payload: format!(
-            "{}Draft for human review: {}/{}.\n{}{}\nDelivery currentness limit (UTC milliseconds): {}.\nReview the following copy parts, then reply to the final controls. Approval asserts the displayed checklist. Manually copy the body below each header.\n",
+            "{}Draft for human review: {}/{}.\n{}{}\nReview expiry: 4 hours from delivery (delivery currentness limit UTC milliseconds: {}).\nReview the following copy parts, then reply to the final controls. Approval asserts the displayed checklist. Manually copy the body below each header.\n",
             header(input.namespace, input.draft, input.revision, 1, total),
             input.format, input.lane, extra, input.provenance, input.current_until
         ),

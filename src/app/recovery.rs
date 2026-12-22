@@ -137,41 +137,43 @@ pub fn reevaluate(store: &mut Store, now: i64) -> Result<(), StoreError> {
         let job = store.job(id)?;
         store.transition(&job, "expired", "job_deadline", now, now)?;
     }
-    let drafts:Vec<(i64,String,String,i64)>=store.read().prepare("SELECT d.id,d.format,d.lifecycle,j.snapshot_id FROM drafts d JOIN jobs j ON j.id=d.job_id WHERE d.lifecycle IN('awaiting_delivery','delivery_uncertain','awaiting_review','ready') AND j.snapshot_id IS NOT NULL")?.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?.collect::<Result<_,_>>()?;
-    for (draft, format, state, snapshot) in drafts {
-        let snapshot = load_snapshot(store.read(), snapshot)?;
-        let valid = match snapshot.data() {
-            EvidenceData::Market(observations) => {
-                let age = if state == "ready" || state == "awaiting_review" {
-                    if format == "short" {
-                        7_200_000
-                    } else {
-                        86_400_000
-                    }
-                } else if format == "short" {
-                    1_800_000
-                } else {
-                    21_600_000
-                };
-                observations.iter().all(|o| {
-                    o.close_time().timestamp_millis() >= now - age
-                        && o.close_time().timestamp_millis() <= now + 300000
-                })
+    let drafts:Vec<(i64,String,Option<u32>,i64,bool)>=store.read().prepare("SELECT d.id,d.lifecycle,d.current_revision,d.expires_at,d.reconciliation_required FROM drafts d WHERE d.lifecycle IN('awaiting_delivery','delivery_uncertain','awaiting_review','ready')")?.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?.collect::<Result<_,_>>()?;
+    for (draft, state, revision, expires_at, reconcile) in drafts {
+        if reconcile {
+            continue;
+        }
+        let Some(revision) = revision else {
+            continue;
+        };
+        // One currentness definition per lifecycle, shared with the
+        // approve/dispatch paths (deliver::current): awaiting_delivery
+        // uses delivery-stage bounds, awaiting_review uses the 4-hour
+        // review window from delivery. Persona commentary is bound by
+        // its brief, never by the cycle anchor snapshot's market age
+        // (that anchor window expired a commentary draft ~2h after
+        // delivery on 2026-12-22). Ready keeps a copy window stamped
+        // at approve time (drafts.expires_at), never shorter than the
+        // review deadline, with opportunity expiry still hard.
+        let valid = match state.as_str() {
+            "awaiting_review" => {
+                crate::telegram::deliver::current(store.read(), draft, revision, now, true)?
             }
-            EvidenceData::Opportunity(o) => {
-                let version: Option<String> = store
-                    .read()
-                    .query_row(
-                        "SELECT version_hash FROM opportunities WHERE external_id=?1 AND active=1",
-                        [o.id()],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                o.current_errors(utc(now)?, version.as_deref()).is_empty()
+            "ready" => {
+                let review =
+                    crate::telegram::deliver::review_deadline(store.read(), draft, revision)?
+                        .unwrap_or(0);
+                now < expires_at.max(review)
+                    && opportunity_still_current(store, draft, revision, now)?
             }
+            _ => crate::telegram::deliver::current(store.read(), draft, revision, now, false)?,
         };
         if !valid {
-            store.write(now,"draft_expired",Some(draft),json!({"reason":"source_currentness"}),|tx|{
+            let reason = if state == "awaiting_review" {
+                "review_window"
+            } else {
+                "source_currentness"
+            };
+            store.write(now,"draft_expired",Some(draft),json!({"reason":reason}),|tx|{
             tx.execute("UPDATE drafts SET lifecycle='expired',state_version=state_version+1 WHERE id=?1",[draft])?;
             tx.execute("UPDATE outbox_parts SET state='canceled' WHERE state='pending' AND delivery_id IN(SELECT id FROM outbox_deliveries WHERE draft_id=?1)",[draft])?;
              tx.execute("UPDATE outbox_deliveries SET state='expired',state_version=state_version+1 WHERE draft_id=?1 AND package_purpose='review' AND state NOT IN('delivered','canceled','expired')",[draft])?;
@@ -181,6 +183,53 @@ pub fn reevaluate(store: &mut Store, now: i64) -> Result<(), StoreError> {
         }
     }
     Ok(())
+}
+
+/// Opportunity evidence expiry stays hard even inside the review/copy
+/// windows: the external deadline and verification age are facts, not
+/// freshness preferences. Non-opportunity drafts return true.
+fn opportunity_still_current(
+    store: &Store,
+    draft: i64,
+    revision: u32,
+    now: i64,
+) -> Result<bool, StoreError> {
+    if let Some(persona) = crate::app::two_engines::persona_revision(store.read(), draft, revision)?
+    {
+        if persona.brief.source_kind == crate::research::brief::SourceKind::Opportunity {
+            return Ok(now <= crate::app::two_engines::persona_deadline(&persona));
+        }
+        return Ok(true);
+    }
+    let snapshot: Option<i64> = store
+        .read()
+        .query_row(
+            "SELECT snapshot_id FROM (SELECT snapshot_id FROM short_revisions \
+             WHERE draft_id=?1 AND revision=?2 UNION ALL \
+             SELECT snapshot_id FROM article_revisions \
+             WHERE draft_id=?1 AND revision=?2) LIMIT 1",
+            rusqlite::params![draft, revision],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(snapshot) = snapshot else {
+        return Ok(true);
+    };
+    let snapshot = load_snapshot(store.read(), snapshot)?;
+    Ok(match snapshot.data() {
+        EvidenceData::Opportunity(o) => {
+            let version: Option<String> = store
+                .read()
+                .query_row(
+                    "SELECT version_hash FROM opportunities WHERE external_id=?1 AND active=1",
+                    [o.id()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            o.current_errors(utc(now)?, version.as_deref()).is_empty()
+        }
+        EvidenceData::Market(_) => true,
+    })
 }
 use rusqlite::OptionalExtension;
 

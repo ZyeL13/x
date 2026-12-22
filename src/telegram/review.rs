@@ -228,6 +228,17 @@ pub(crate) fn apply(
                 };
                 if passed {
                     cas(tx, draft, revision, version, "ready")?;
+                    // Copy window: ready drafts expire 4 hours after
+                    // approval, not at the review deadline, so an
+                    // approve just inside the review window does not
+                    // expire before the copy can be taken.
+                    tx.execute(
+                        "UPDATE drafts SET expires_at=?2 WHERE id=?1",
+                        params![
+                            draft,
+                            now.saturating_add(crate::domain::draft::REVIEW_WINDOW_MS)
+                        ],
+                    )?;
                     status(tx,draft,revision,"Ready: human checklist asserted. Manually copy the text. Sudah gue bagikan: reply shared after sharing it yourself.",now)?;
                     json!({"status":"applied","state":"ready","checklist_asserted":true})
                 } else {
@@ -750,7 +761,13 @@ pub(crate) fn found(
         |r| r.get(0),
     )?;
     tx.execute("UPDATE outbox_deliveries SET state=?1,state_version=state_version+1 WHERE id=?2 AND state='uncertain'",params![if remaining{"pending"}else{"delivered"},delivery])?;
-    tx.execute("UPDATE drafts SET lifecycle=?1,state_version=state_version+1 WHERE id=?2 AND current_revision=?3 AND lifecycle='delivery_uncertain'",params![if remaining{"awaiting_delivery"}else{"awaiting_review"},draft,revision])?;
+    if remaining {
+        tx.execute("UPDATE drafts SET lifecycle='awaiting_delivery',state_version=state_version+1 WHERE id=?1 AND current_revision=?2 AND lifecycle='delivery_uncertain'",params![draft,revision])?;
+    } else {
+        // Delivery completed by human confirmation: the 4-hour
+        // review window starts now.
+        tx.execute("UPDATE drafts SET lifecycle='awaiting_review',expires_at=?3,state_version=state_version+1 WHERE id=?1 AND current_revision=?2 AND lifecycle='delivery_uncertain'",params![draft,revision,now.saturating_add(crate::domain::draft::REVIEW_WINDOW_MS)])?;
+    }
     event(
         tx,
         now,

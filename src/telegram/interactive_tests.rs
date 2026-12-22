@@ -405,6 +405,89 @@ fn callback_approve_applies_once_and_stale_or_unauthorized_taps_fail_closed() {
     assert_eq!(lifecycle(&store, 1), "ready");
 }
 
+fn tap_at(
+    store: &mut Store,
+    update_id: i64,
+    action: CallbackAction,
+    draft: i64,
+    revision: u32,
+    message_id: i64,
+    at: i64,
+) -> Vec<Outbound> {
+    let data = encode_callback(&namespace(store), draft, revision, action, 0);
+    insert(
+        store,
+        json!({"update_id": update_id, "callback_query": {
+            "id": format!("cb-{update_id}"),
+            "from": {"id": 12345, "is_bot": false},
+            "message": {"message_id": message_id, "chat": {"id": 12345, "type": "private"}},
+            "data": data,
+        }}),
+    );
+    process(store, at)
+}
+
+#[test]
+fn review_window_four_hours_from_delivery_boundary() {
+    const HOUR: i64 = 3_600_000;
+    // Commentary draft: the cycle anchor's market age must not kill it
+    // at the old ~2h window; sweep at 2h30m and 3h59m keeps it, the
+    // approve button still works at 3h59m.
+    let (_root, mut store) = awaiting_persona();
+    crate::app::recovery::reevaluate(&mut store, now() + 2 * HOUR + 30 * 60_000).unwrap();
+    assert_eq!(lifecycle(&store, 900), "awaiting_review");
+    let outbound = message(&mut store, 1, "/queue", now() + 3 * HOUR);
+    assert!(
+        replies(&outbound)[0].contains("expires in 1h00m"),
+        "{:?}",
+        replies(&outbound)
+    );
+    crate::app::recovery::reevaluate(&mut store, now() + 4 * HOUR - 60_000).unwrap();
+    assert_eq!(lifecycle(&store, 900), "awaiting_review");
+    tap_at(
+        &mut store,
+        2,
+        CallbackAction::Approve,
+        900,
+        1,
+        502,
+        now() + 4 * HOUR - 60_000,
+    );
+    assert_eq!(lifecycle(&store, 900), "ready");
+
+    // At exactly delivery + 4h the button fails closed and strips,
+    // even before the sweep runs; the sweep then expires the draft
+    // and stale_controls reports the card for button removal.
+    let (_root, mut store) = awaiting_persona();
+    let outbound = tap_at(
+        &mut store,
+        1,
+        CallbackAction::Approve,
+        900,
+        1,
+        502,
+        now() + 4 * HOUR,
+    );
+    assert_eq!(lifecycle(&store, 900), "awaiting_review");
+    assert!(answers(&outbound)[0]
+        .as_deref()
+        .unwrap()
+        .contains("Review window expired"));
+    assert!(outbound.iter().any(|item| matches!(
+        item,
+        Outbound::EditMarkup {
+            message_id: 502,
+            ..
+        }
+    )));
+    crate::app::recovery::reevaluate(&mut store, now() + 4 * HOUR).unwrap();
+    assert_eq!(lifecycle(&store, 900), "expired");
+    assert!(super::interactive::stale_controls(store.read(), 50)
+        .unwrap()
+        .iter()
+        .any(|(draft, revision, message)| *draft == 900 && *revision == 1 && *message == 502));
+}
+
 #[test]
 fn reject_prompt_cancel_then_reason_and_regenerate_double_tap() {
     let (_root, mut store) = awaiting_legacy();

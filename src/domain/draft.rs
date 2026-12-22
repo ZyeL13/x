@@ -93,6 +93,20 @@ impl ValidationReport {
     }
 }
 
+/// Human review window: a delivered draft stays approvable for 4 hours
+/// from delivery completion (operator decision 2026-12-22), regardless
+/// of draft kind. Source-currentness gates still apply at generation
+/// and delivery dispatch; the Ready-stage bounds below are derived so
+/// they never cut this window short for a draft that was delivered
+/// inside its delivery-stage bound. The one exception is opportunity
+/// evidence, whose external deadline/verification expiry stays hard.
+pub const REVIEW_WINDOW_MS: i64 = 4 * 60 * 60 * 1000;
+/// Ready-stage market close-age bound for short/persona market frames:
+/// delivery dispatch requires close age <= 30 minutes, so a draft
+/// approved just inside the 4-hour review window has close age just
+/// under 4h30m.
+pub const MARKET_READY_MAX_AGE_MINUTES: i64 = 270;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CurrentnessStage {
     Generation,

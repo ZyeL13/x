@@ -267,7 +267,7 @@ fn sp_current_generation_delivery_ready_boundaries() {
     for (stage, age) in [
         (CurrentnessStage::Generation, 15),
         (CurrentnessStage::Delivery, 30),
-        (CurrentnessStage::Ready, 120),
+        (CurrentnessStage::Ready, 270),
     ] {
         let mut x = context(b.snapshot());
         x.stage = stage;

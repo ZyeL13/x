@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     domain::{
-        draft::{CurrentnessStage, ValidationReport},
+        draft::{CurrentnessStage, ValidationReport, MARKET_READY_MAX_AGE_MINUTES},
         ids::{content_hash, ordered_hash},
     },
     editorial::{
@@ -573,10 +573,11 @@ impl PersonaValidator {
         // PE-CURRENT
         match brief.source_kind {
             // A commentary-only candidate on a market brief asserts no
-            // market fact, so the legacy market stage windows (15m/30m/2h)
-            // do not apply; its bound is the cycle window (brief deadline
+            // market fact, so the legacy market stage windows do not
+            // apply; its bound is the cycle window (brief deadline
             // plus 24h, matching the cycle job expiry). A market-frame
-            // candidate keeps the stage windows unchanged.
+            // candidate keeps the stage windows, with Ready derived
+            // from the 4-hour review window (see domain::draft).
             SourceKind::Market if candidate.factual_frame_id.is_none() => {
                 if context.now > brief.freshness_deadline + TimeDelta::hours(24) {
                     r.reject(
@@ -591,7 +592,7 @@ impl PersonaValidator {
                 let max_age = match context.stage {
                     CurrentnessStage::Generation => TimeDelta::minutes(15),
                     CurrentnessStage::Delivery => TimeDelta::minutes(30),
-                    CurrentnessStage::Ready => TimeDelta::hours(2),
+                    CurrentnessStage::Ready => TimeDelta::minutes(MARKET_READY_MAX_AGE_MINUTES),
                 };
                 match brief.market_close_at {
                     Some(close)
@@ -627,7 +628,19 @@ impl PersonaValidator {
                 }
             }
             _ => {
-                if context.now > brief.freshness_deadline {
+                // Delivery dispatch already required now <= brief
+                // deadline, so at Ready the bound extends by the
+                // 4-hour review window: a draft delivered just inside
+                // its brief deadline stays approvable for the full
+                // window. Generation/Delivery keep the raw deadline.
+                // Opportunity above stays hard: its deadline is an
+                // external fact expiry, not a freshness preference.
+                let bound = if context.stage == CurrentnessStage::Ready {
+                    brief.freshness_deadline + TimeDelta::hours(4)
+                } else {
+                    brief.freshness_deadline
+                };
+                if context.now > bound {
                     r.reject(
                         "PE-CURRENT",
                         "brief",

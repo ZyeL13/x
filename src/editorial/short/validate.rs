@@ -5,7 +5,9 @@ use super::{
 };
 use crate::{
     domain::{
-        draft::{CurrentnessStage, ValidationContext, ValidationReport},
+        draft::{
+            CurrentnessStage, ValidationContext, ValidationReport, MARKET_READY_MAX_AGE_MINUTES,
+        },
         evidence::EvidenceData,
         ids::content_hash,
     },
@@ -252,7 +254,8 @@ impl ShortPostValidator {
                 let max_age = match context.stage {
                     CurrentnessStage::Generation => TimeDelta::minutes(15),
                     CurrentnessStage::Delivery => TimeDelta::minutes(30),
-                    CurrentnessStage::Ready => TimeDelta::hours(2),
+                    // 4h review window from delivery + 30m delivery bound.
+                    CurrentnessStage::Ready => TimeDelta::minutes(MARKET_READY_MAX_AGE_MINUTES),
                 };
                 for o in observations {
                     if o.close_time() < context.now - max_age

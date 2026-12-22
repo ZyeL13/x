@@ -452,7 +452,7 @@ Do not call this a full X parser. X's official Unicode, URL, emoji, and normaliz
 
 ### 8.2 PersonaValidator and ShortPostValidator (legacy)
 
-Persona candidates are checked by PE-* rules: PE-SCHEMA, PE-CHARSET, PE-LENGTH, PE-SENTENCES, PE-VOICE (English generic-AI/corporate phrase list `phrase-v2`, cultivation-term allowlist with at most two per candidate), PE-FACTS, PE-NUMBERS, PE-LINKS, PE-CURRENT, PE-DUPLICATE (exact normalized match against delivered copies; similarity is advisory only), PE-CATEGORY (Trending Commentary cannot sit on an observation brief; Cultivator Wisdom carries no fact frame), PE-CONTEXT (hard gate at the configured threshold, human-attested briefs capped at 7), PE-ORIGINALITY, and PE-VERDICT. PE-CURRENT uses brief freshness for commentary candidates — market commentary is bound by the cycle window (brief deadline plus 24 hours) because it asserts no market fact — while market-frame candidates keep the stage windows (generation 15 minutes, delivery 30 minutes, ready 2 hours).
+Persona candidates are checked by PE-* rules: PE-SCHEMA, PE-CHARSET, PE-LENGTH, PE-SENTENCES, PE-VOICE (English generic-AI/corporate phrase list `phrase-v2`, cultivation-term allowlist with at most two per candidate), PE-FACTS, PE-NUMBERS, PE-LINKS, PE-CURRENT, PE-DUPLICATE (exact normalized match against delivered copies; similarity is advisory only), PE-CATEGORY (Trending Commentary cannot sit on an observation brief; Cultivator Wisdom carries no fact frame), PE-CONTEXT (hard gate at the configured threshold, human-attested briefs capped at 7), PE-ORIGINALITY, and PE-VERDICT. PE-CURRENT uses brief freshness for commentary candidates — market commentary is bound by the cycle window (brief deadline plus 24 hours) because it asserts no market fact — while market-frame candidates keep the stage windows (generation 15 minutes, delivery 30 minutes, ready 4 hours 30 minutes = 30-minute delivery bound + 4-hour review window). At Ready, commentary brief bounds extend by the 4-hour review window (delivery dispatch already required delivery inside the raw brief bound); opportunity deadlines stay hard.
 
 The legacy ShortPostValidator below still guards legacy drafts.
 
@@ -572,11 +572,11 @@ Keep these state machines separate; a Telegram acknowledgment is not human appro
 
 Human rejection is terminal for that revision's review. A later regenerate action creates a linked new draft. `shared_reported` is a human assertion with actor/time and optional supplied public URL stored as text; the application never fetches X to confirm it. Drafts never implicitly become shared because enough time passed, a button was shown, or a send succeeded.
 
-Currentness rules are deliberately different from historical truth:
+Currentness rules are deliberately different from historical truth. A delivered draft stays approvable for a 4-hour review window from delivery completion (all draft kinds; persona commentary is bound by its brief, never by the cycle anchor snapshot's market age). After approval, a ready draft expires 4 hours after approval. Opportunity deadline/verification expiry stays hard inside both windows.
 
 | Content | At generation | Before copy delivery | Before ready assertion |
 | --- | --- | --- | --- |
-| Market Short Post | Source close time ≤15 minutes old. | Source close time ≤30 minutes old. | Source close time ≤2 hours old. |
+| Market Short Post | Source close time ≤15 minutes old. | Source close time ≤30 minutes old. | Source close time ≤4 hours 30 minutes old, and within the 4-hour review window from delivery. |
 | Market Article | Source close time ≤15 minutes old. | Source close time ≤6 hours old. | Source close time ≤24 hours old. |
 | Opportunity, both formats | Active matching source version; verified within 24 hours; deadline still future if known. | The same checks again. | The same checks again. |
 
