@@ -274,10 +274,45 @@ impl Controller {
                 if !clock_blocked {
                     // Saved candidates are evaluated even if provider diagnostics are blocked.
                     for id in self.store.due_jobs(now)? {
-                        let job = self.store.job(id)?;
+                        let job = match self.store.job(id) {
+                            Ok(job) => job,
+                            Err(error) if error.is_stored_input() => {
+                                // Corrupt stored context: fail only
+                                // this job, keep serving the rest.
+                                recovery::fail_job_input(
+                                    &mut self.store,
+                                    id,
+                                    "input_failed",
+                                    "evaluate_input_invalid",
+                                    now,
+                                )?;
+                                progress = true;
+                                continue;
+                            }
+                            Err(error) => return Err(error.into()),
+                        };
                         if matches!(job.stage.as_str(), "candidate_saved" | "validating") {
-                            self.evaluate(&job, now)?;
-                            progress = true;
+                            match self.evaluate(&job, now) {
+                                Ok(()) => progress = true,
+                                Err(error) if error.is_stored_input() => {
+                                    // One job's stored evidence (e.g. a
+                                    // poisoned snapshot in
+                                    // candidate_saved/validating) must
+                                    // not kill the controller or
+                                    // crash-loop on restart: fail that
+                                    // job terminally (already-terminal
+                                    // jobs are untouched) and continue.
+                                    recovery::fail_job_input(
+                                        &mut self.store,
+                                        id,
+                                        "input_failed",
+                                        "evaluate_input_invalid",
+                                        now,
+                                    )?;
+                                    progress = true;
+                                }
+                                Err(error) => return Err(error.into()),
+                            }
                         }
                     }
                     if self.provider_available
@@ -305,16 +340,18 @@ impl Controller {
                                         }
                                     }
                                     Ok(false) => {}
-                                    Err(StoreError::Schema | StoreError::Input) => {
+                                    Err(error) if error.is_stored_input() => {
                                         // One job's stored evidence must not kill
                                         // the controller: fail that job and keep
-                                        // serving the rest.
-                                        let job = self.store.job(id)?;
-                                        self.store.transition(
-                                            &job,
+                                        // serving the rest. By ID, so a corrupt
+                                        // stored context cannot re-poison the
+                                        // containment itself, and already-
+                                        // terminal jobs are untouched.
+                                        recovery::fail_job_input(
+                                            &mut self.store,
+                                            id,
                                             "input_failed",
                                             "advance_input_invalid",
-                                            now,
                                             now,
                                         )?;
                                         progress = true;

@@ -160,6 +160,15 @@ pub fn current(
     if format == "short" {
         if let Some(persona) = two_engines::persona_revision(c, draft, revision)? {
             if persona.candidate.factual_frame_id.is_none() {
+                // Opportunity briefs re-check the bound catalog version
+                // against the active catalog at delivery and at
+                // ready/approve: revocation or a source edit blocks
+                // the draft even inside its freshness deadline.
+                if persona.brief.source_kind == crate::research::brief::SourceKind::Opportunity
+                    && !two_engines::opportunity_binding_current(c, &persona.brief)?
+                {
+                    return Ok(false);
+                }
                 let mut bound = two_engines::persona_deadline(&persona);
                 if ready
                     && persona.brief.source_kind != crate::research::brief::SourceKind::Opportunity
@@ -168,6 +177,13 @@ pub fn current(
                 }
                 return Ok(now <= bound);
             }
+        } else if two_engines::is_research_draft(c, draft)? {
+            // Research-cycle draft whose persona revision no longer
+            // resolves (corrupt stored briefs/plan/copy drift): never
+            // fall back to legacy currentness against the cycle anchor
+            // snapshot. Not current; the caller expires/rejects only
+            // this draft.
+            return Ok(false);
         }
     }
     let table = if format == "short" {
@@ -180,7 +196,13 @@ pub fn current(
         params![draft, revision],
         |r| r.get(0),
     )?;
-    let snapshot = load_snapshot(c, snapshot)?;
+    // A poisoned/pre-canonicalization snapshot row makes this draft
+    // not current; it must not propagate and kill the controller.
+    let snapshot = match load_snapshot(c, snapshot) {
+        Ok(snapshot) => snapshot,
+        Err(error) if error.is_stored_input() => return Ok(false),
+        Err(error) => return Err(error),
+    };
     Ok(match snapshot.data() {
         EvidenceData::Market(observations) => {
             let age = match (format.as_str(), ready) {
@@ -231,7 +253,13 @@ fn effective_deadline(
             }
         }
     }
-    let evidence = load_snapshot(c, snapshot)?;
+    // Poisoned snapshot: leave the stored expiry; the current() check
+    // in the same dispatch transaction expires this delivery/draft.
+    let evidence = match load_snapshot(c, snapshot) {
+        Ok(evidence) => evidence,
+        Err(error) if error.is_stored_input() => return Ok(expires),
+        Err(error) => return Err(error),
+    };
     match evidence.data() {
         EvidenceData::Market(rows) => {
             let age = if format == "short" {
@@ -384,21 +412,6 @@ fn persona_provenance(persona: &two_engines::PersonaRevision) -> String {
     }
 }
 
-/// True when the draft's job is a two-engines research cycle, even if
-/// its persona revision no longer resolves (stored plan/copy drift).
-fn is_research_draft(c: &Connection, draft: i64) -> Result<bool, StoreError> {
-    let context: Option<String> = c
-        .query_row(
-            "SELECT j.context_json FROM drafts d JOIN jobs j ON j.id = d.job_id WHERE d.id = ?1",
-            [draft],
-            |row| row.get(0),
-        )
-        .optional()?;
-    Ok(context
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .is_some_and(|value| two_engines::is_research_cycle(&value)))
-}
-
 /// Called in the passing-revision transaction, including when delivery is unconfigured.
 pub(crate) fn enqueue_package(
     tx: &Transaction<'_>,
@@ -442,7 +455,7 @@ pub(crate) fn enqueue_new_package(
             lines.extend(warning_lines(tx, draft, revision)?);
             (format, lane, provenance, lines)
         }
-        None if format == "short" && is_research_draft(tx, draft)? => (
+        None if format == "short" && two_engines::is_research_draft(tx, draft)? => (
             // Research-cycle draft whose persona revision no longer
             // resolves: never fall back to the anchor snapshot's source
             // block, which would misattribute the draft.
@@ -723,13 +736,26 @@ impl Store {
     pub fn package_legacy_deliveries(&mut self, now: i64) -> Result<(), StoreError> {
         let pending:Vec<(i64,u32)>=self.read().prepare("SELECT d.draft_id,d.revision FROM outbox_deliveries d JOIN drafts f ON f.id=d.draft_id WHERE d.state='blocked_package' AND f.current_revision=d.revision AND NOT EXISTS(SELECT 1 FROM outbox_parts p WHERE p.delivery_id=d.id)")?.query_map([],|r|Ok((r.get(0)?,r.get(1)?)))?.collect::<Result<_,_>>()?;
         for (draft, revision) in pending {
-            self.write(
+            // Per-draft containment at startup: a poisoned snapshot
+            // behind one blocked package expires only that draft,
+            // never Controller::new (restart crash-loop).
+            match self.write(
                 now,
                 "legacy_package_prepared",
                 Some(draft),
                 json!({"revision":revision}),
                 |tx| enqueue_package(tx, draft, revision, now).map(|_| ()),
-            )?;
+            ) {
+                Ok(()) => {}
+                Err(error) if error.is_stored_input() => {
+                    self.write(now,"delivery_expired",Some(draft),json!({"draft":draft,"revision":revision,"reason":"stored_input_invalid"}),|tx|{
+                        tx.execute("UPDATE outbox_deliveries SET state='expired',state_version=state_version+1 WHERE draft_id=?1 AND revision=?2 AND package_purpose='review' AND state='blocked_package'",params![draft,revision])?;
+                        tx.execute("UPDATE drafts SET lifecycle='expired',state_version=state_version+1 WHERE id=?1 AND current_revision=?2 AND lifecycle IN('awaiting_delivery','delivery_uncertain')",params![draft,revision])?;
+                        Ok(())
+                    })?;
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     }

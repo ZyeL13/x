@@ -119,6 +119,8 @@ fn brief() -> ResearchBrief {
         research_rules_version: "fixture".into(),
         frame_ids: Vec::new(),
         official_url: None,
+        opportunity_id: None,
+        opportunity_version_hash: None,
         snapshot_hash: None,
         market_close_at: None,
         market_snapshot: None,

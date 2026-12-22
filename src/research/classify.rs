@@ -23,6 +23,14 @@ use std::sync::Arc;
 /// the configured threshold, against briefs from the saturation window
 /// (prior briefs are passed in as data; Phase B queries the audit log) or
 /// against candidates already accepted this cycle.
+///
+/// Market and opportunity candidates are exempt from the prior-brief
+/// check: their URL/title are recurring-source identity (the constant
+/// market URL and label title; the catalog entry's verification URL and
+/// deterministic title), not topic identity. A fresh market snapshot or
+/// a re-verified catalog entry is a new brief each cycle, so applying
+/// topic saturation to them suppresses the kind for the whole window.
+/// Within-cycle duplicate detection still applies to every kind.
 pub fn saturation_rejection(
     candidate: &SourceCandidate,
     config: &ResearchConfig,
@@ -33,7 +41,11 @@ pub fn saturation_rejection(
     let window_start = now - TimeDelta::days(config.saturation_days);
     let mut prior_cycle_ids = Vec::new();
     let mut detail = String::new();
-    for brief in prior_briefs {
+    let recurring_source = matches!(
+        candidate.source_kind,
+        SourceKind::Market | SourceKind::Opportunity
+    );
+    for brief in prior_briefs.iter().filter(|_| !recurring_source) {
         if brief.created_at_utc < window_start {
             continue;
         }
@@ -398,6 +410,14 @@ pub fn build_brief(
             .opportunity
             .as_ref()
             .map(|entry| entry.official_url().to_string()),
+        opportunity_id: candidate
+            .opportunity
+            .as_ref()
+            .map(|entry| entry.id().to_string()),
+        opportunity_version_hash: candidate
+            .opportunity
+            .as_ref()
+            .map(|entry| entry.version_hash().to_string()),
         snapshot_hash,
         market_close_at,
         market_snapshot: candidate.market_snapshot.clone(),

@@ -606,8 +606,10 @@ fn saturation_across_cycles_via_audit_prior_briefs() {
     );
     assert_eq!(first.store.job(first.job).unwrap().stage, "complete");
     drop(first.store);
-    // Second cycle two minutes later, identical sources: every topic is
-    // inside the saturation window from the first cycle's audit briefs.
+    // Second cycle two minutes later, identical sources: topic briefs
+    // (news/X/observation) are inside the saturation window from the
+    // first cycle's audit briefs, but the recurring market brief
+    // re-emits (H1), so the cycle still completes.
     clock.shift_utc(TimeDelta::minutes(2));
     let second = run_one_cycle(
         &state,
@@ -619,11 +621,14 @@ fn saturation_across_cycles_via_audit_prior_briefs() {
     );
     handle.join().unwrap();
     let job = second.store.job(second.job).unwrap();
-    assert_eq!(job.stage, "input_failed");
-    assert_eq!(
-        terminal_reason(&second.store, second.job).as_deref(),
-        Some("cycle_empty")
-    );
+    assert_eq!(job.stage, "complete");
+    let emitted = audit_data(&second.store, "research.brief_emitted");
+    let second_briefs: Vec<_> = emitted
+        .iter()
+        .filter(|entry| entry["cycle_id"] == "cycle-sat-2")
+        .collect();
+    assert_eq!(second_briefs.len(), 1, "{second_briefs:?}");
+    assert_eq!(second_briefs[0]["brief"]["source_kind"], "market");
     let completed = audit_data(&second.store, "research.cycle_completed");
     let last = completed.last().unwrap();
     assert_eq!(last["cycle_id"], "cycle-sat-2");
@@ -985,6 +990,500 @@ fn failure_sim_sources_degrade_and_malformed_trends_fail_closed() {
         .source_errors
         .iter()
         .any(|error| error.source == "x_manual" && error.message.contains("fail closed")));
+}
+
+/// Seed one persona opportunity draft (c1 chosen, c2 alternate, both on
+/// the opportunity brief) against the imported fixture catalog. Returns
+/// the draft id. The catalog must already be imported.
+fn seed_persona_opportunity_draft(store: &Store, lifecycle: &str) -> i64 {
+    use crate::{
+        domain::ids::content_hash,
+        editorial::persona::{
+            plan::{Candidate, PersonaPlan, RejectedCandidate, Scores, Verdict, WritingPattern},
+            render,
+        },
+        research::{brief::Category, classify, sources::ResearchConfig},
+    };
+    let now = fixtures::now();
+    let catalog = crate::sources::opportunities::parse_file(
+        &serde_json::to_vec(&fixtures::opportunity_json()).unwrap(),
+        now,
+    )
+    .unwrap();
+    let candidate = classify::opportunity_candidate(catalog.entries()[0].clone(), now);
+    let brief = classify::build_brief(
+        &candidate,
+        &ResearchConfig::default(),
+        "cycle-opp",
+        "r-opp-1".into(),
+        now,
+    )
+    .unwrap();
+    let persona_candidate = |id: &str, commentary: &str| Candidate {
+        candidate_id: id.into(),
+        brief_id: brief.brief_id.clone(),
+        category: Category::C,
+        factual_frame_id: None,
+        commentary: vec![commentary.into()],
+        emoji: None,
+        angle_explanation: "A dry observation from the mountain.".into(),
+        scores: Scores {
+            relevance: 8,
+            originality: 8,
+            personality: 9,
+            entertainment: 8,
+            context: 7,
+        },
+        metaphor: None,
+        writing_pattern: WritingPattern::DeadpanObservation,
+    };
+    let c1 = persona_candidate(
+        "c1",
+        "The sect opens a gate and the mortals queue before dawn.",
+    );
+    let c2 = persona_candidate(
+        "c2",
+        "A free gate still asks the disciple to carry his own bowl.",
+    );
+    let copy = render::render(&c1, &brief).unwrap().text;
+    let plan = PersonaPlan {
+        schema_version: 1,
+        cycle_id: "cycle-opp".into(),
+        candidates: vec![c1.clone(), c2],
+        verdict: Verdict {
+            best_candidate_id: "c1".into(),
+            reason: "The gate lands.".into(),
+            rejected: vec![RejectedCandidate {
+                candidate_id: "c2".into(),
+                reason: "Weaker than the best.".into(),
+            }],
+        },
+    };
+    let context = json!({
+        "schema_version": 1,
+        "kind": "research_cycle",
+        "cycle_id": "cycle-opp",
+        "briefs": [serde_json::to_value(&brief).unwrap()],
+    });
+    let at = now_ms();
+    let c = &store.connection;
+    c.execute(
+        "INSERT INTO jobs(format,lane,stage,not_before,expires_at,created_at,context_json) VALUES('short','market','complete',?1,?2,?1,?3)",
+        rusqlite::params![at, at + 86_400_000, context.to_string()],
+    )
+    .unwrap();
+    let job = c.last_insert_rowid();
+    c.execute(
+        "INSERT INTO attempts(operation,job_id,expected_version,request_hash,request_json,started_at) VALUES('model',?1,1,'hash','{}',?2)",
+        rusqlite::params![job, at],
+    )
+    .unwrap();
+    let attempt = c.last_insert_rowid();
+    let snapshot: i64 = c
+        .query_row(
+            "SELECT snapshot_id FROM opportunities WHERE external_id='sample' AND active=1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    c.execute(
+        "INSERT INTO drafts(format,lane,job_id,lifecycle,created_at,expires_at) VALUES('short','market',?1,?2,?3,?4)",
+        rusqlite::params![job, lifecycle, at, at + 4 * 3_600_000],
+    )
+    .unwrap();
+    let draft = c.last_insert_rowid();
+    c.execute(
+        "INSERT INTO short_revisions(draft_id,revision,attempt_id,snapshot_id,candidate,plan_json,copy,source_map,prompt_hash,renderer_version,validator_version,policy_hash,content_hash,author_kind,valid,created_at) VALUES(?1,1,?2,?3,?4,?5,?6,'{}','p','persona-renderer-v1','1','policy',?7,'model',1,?8)",
+        rusqlite::params![
+            draft,
+            attempt,
+            snapshot,
+            serde_json::to_string(&c1).unwrap(),
+            serde_json::to_string(&plan).unwrap(),
+            copy,
+            content_hash(copy.as_bytes()),
+            at
+        ],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO validation_reports(job_id,attempt_id,format,draft_id,revision,schema_version,policy_hash,passed,report_json,checked_at) VALUES(?1,?2,'short',?3,1,1,'policy',1,'{}',?4)",
+        rusqlite::params![job, attempt, draft, at],
+    )
+    .unwrap();
+    c.execute("UPDATE drafts SET current_revision=1 WHERE id=?1", [draft])
+        .unwrap();
+    draft
+}
+
+fn import_catalog(store: &mut Store, directory: &std::path::Path, value: Value, request: &str) {
+    repository::enqueue(
+        directory,
+        request,
+        &Command::Import {
+            raw: value.to_string(),
+        },
+        now_ms(),
+    )
+    .unwrap();
+    store.process_commands(now_ms(), 100, 20).unwrap();
+}
+
+fn review_result(store: &Store, draft: i64, action: &str) -> Value {
+    let raw: String = store
+        .connection
+        .query_row(
+            "SELECT result FROM review_actions WHERE draft_id=?1 AND action=?2 ORDER BY id DESC LIMIT 1",
+            rusqlite::params![draft, action],
+            |row| row.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
+#[test]
+fn persona_opportunity_revocation_blocks_delivery_promote_edit_approve() {
+    // H2: after the catalog entry changes version, every human-ready
+    // surface must fail currentness for the persona opportunity draft,
+    // while the unchanged entry passes inside its deadline.
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let mut store = Store::open(&state, now_ms()).unwrap();
+    import_catalog(
+        &mut store,
+        &state,
+        fixtures::opportunity_json(),
+        "import-v1",
+    );
+    let review_draft = seed_persona_opportunity_draft(&store, "awaiting_review");
+    let delivery_draft = seed_persona_opportunity_draft(&store, "awaiting_delivery");
+    let control_draft = seed_persona_opportunity_draft(&store, "awaiting_review");
+
+    // Unchanged active entry: current at delivery and ready stages, and
+    // promoting the alternate passes.
+    assert!(
+        crate::telegram::deliver::current(store.read(), delivery_draft, 1, now_ms(), false)
+            .unwrap()
+    );
+    assert!(
+        crate::telegram::deliver::current(store.read(), review_draft, 1, now_ms(), true).unwrap()
+    );
+    review(
+        &mut store,
+        &state,
+        control_draft,
+        1,
+        Action::Promote {
+            candidate_id: "c2".into(),
+        },
+        "control-promote",
+    );
+    assert_eq!(
+        review_result(&store, control_draft, "promote")["status"],
+        "applied",
+        "unchanged entry promotes"
+    );
+
+    // Delivery package for the delivery draft, identity configured.
+    store
+        .telegram_setup(
+            &crate::telegram::client::Identity {
+                bot_id: 99,
+                destination: "synthetic-destination".into(),
+            },
+            now_ms(),
+        )
+        .unwrap();
+    store
+        .write(now_ms(), "test_enqueue", None, json!({}), |tx| {
+            crate::telegram::deliver::enqueue_package(tx, delivery_draft, 1, now_ms()).map(|_| ())
+        })
+        .unwrap();
+
+    // Version-change the catalog entry (costs/free item edited).
+    let mut changed = fixtures::opportunity_json();
+    changed["opportunities"][0]["what_is_free"] = json!("biaya mint dan gas");
+    changed["opportunities"][0]["costs"] = json!("fully_free");
+    import_catalog(&mut store, &state, changed, "import-v2");
+
+    // Promote / edit / approve all fail currentness with a recorded
+    // reason; the current revision never moves.
+    review(
+        &mut store,
+        &state,
+        review_draft,
+        1,
+        Action::Promote {
+            candidate_id: "c2".into(),
+        },
+        "revoked-promote",
+    );
+    let result = review_result(&store, review_draft, "promote");
+    assert_eq!(result["status"], "rejected", "{result}");
+    assert!(
+        result.to_string().contains("PE-CURRENT"),
+        "promote records PE-CURRENT: {result}"
+    );
+    review(
+        &mut store,
+        &state,
+        review_draft,
+        1,
+        Action::Edit {
+            text: "The sect opens a gate and the mortals queue before dawn, quietly.\nhttps://example.org/"
+                .into(),
+        },
+        "revoked-edit",
+    );
+    let result = review_result(&store, review_draft, "edit");
+    assert_eq!(result["status"], "rejected", "{result}");
+    assert!(
+        result.to_string().contains("PE-CURRENT"),
+        "edit records PE-CURRENT: {result}"
+    );
+    review(
+        &mut store,
+        &state,
+        review_draft,
+        1,
+        Action::Approve,
+        "revoked-approve",
+    );
+    let result = review_result(&store, review_draft, "approve");
+    assert_eq!(result["status"], "rejected", "{result}");
+    let (lifecycle, current): (String, u32) = store
+        .connection
+        .query_row(
+            "SELECT lifecycle,current_revision FROM drafts WHERE id=?1",
+            [review_draft],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((lifecycle.as_str(), current), ("awaiting_review", 1));
+
+    // Delivery dispatch fails currentness and expires the draft with a
+    // recorded source_currentness reason.
+    assert!(
+        !crate::telegram::deliver::current(store.read(), delivery_draft, 1, now_ms(), false)
+            .unwrap()
+    );
+    // Reserve attempts expire revoked review packages one at a time
+    // (the control draft's promoted package first); none may dispatch.
+    for _ in 0..4 {
+        let task = store
+            .reserve_send("synthetic-destination", now_ms())
+            .unwrap();
+        assert!(task.is_none(), "revoked opportunity must not dispatch");
+        let lifecycle: String = store
+            .connection
+            .query_row(
+                "SELECT lifecycle FROM drafts WHERE id=?1",
+                [delivery_draft],
+                |row| row.get(0),
+            )
+            .unwrap();
+        if lifecycle == "expired" {
+            break;
+        }
+    }
+    let lifecycle: String = store
+        .connection
+        .query_row(
+            "SELECT lifecycle FROM drafts WHERE id=?1",
+            [delivery_draft],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let deliveries: Vec<(i64, i64, String, String)> = store
+        .connection
+        .prepare("SELECT id,draft_id,package_purpose,state FROM outbox_deliveries ORDER BY id")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(lifecycle, "expired", "deliveries: {deliveries:?}");
+    let recorded: i64 = store
+        .connection
+        .query_row(
+            "SELECT count(*) FROM audit_events WHERE event_type='delivery_expired' AND details LIKE '%source_currentness%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(recorded >= 1, "delivery expiry reason recorded");
+
+    // Full revocation (empty catalog) also fails currentness.
+    import_catalog(
+        &mut store,
+        &state,
+        json!({"schema_version": 1, "opportunities": []}),
+        "import-empty",
+    );
+    assert!(
+        !crate::telegram::deliver::current(store.read(), review_draft, 1, now_ms(), true).unwrap()
+    );
+}
+
+#[test]
+fn corrupt_persona_briefs_expire_only_that_draft() {
+    // H3: corrupt context_json.briefs on an awaiting_review persona
+    // draft must expire that draft in reevaluate, not kill the
+    // controller (and not crash-loop on restart).
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let mut store = Store::open(&state, now_ms()).unwrap();
+    import_catalog(
+        &mut store,
+        &state,
+        fixtures::opportunity_json(),
+        "import-v1",
+    );
+    let draft = seed_persona_opportunity_draft(&store, "awaiting_review");
+    let job: i64 = store
+        .connection
+        .query_row("SELECT job_id FROM drafts WHERE id=?1", [draft], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    store
+        .connection
+        .execute(
+            "UPDATE jobs SET context_json=?1 WHERE id=?2",
+            rusqlite::params![
+                json!({"schema_version":1,"kind":"research_cycle","cycle_id":"cycle-opp","briefs":[{"bogus":true}]})
+                    .to_string(),
+                job
+            ],
+        )
+        .unwrap();
+    assert!(!crate::telegram::deliver::current(store.read(), draft, 1, now_ms(), true).unwrap());
+    super::recovery::reevaluate(&mut store, now_ms()).unwrap();
+    let lifecycle: String = store
+        .connection
+        .query_row("SELECT lifecycle FROM drafts WHERE id=?1", [draft], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(lifecycle, "expired");
+    // Restart path: reevaluate again proceeds.
+    super::recovery::reevaluate(&mut store, now_ms()).unwrap();
+}
+
+/// Seed a legacy opportunity draft whose revision points at a
+/// poisoned (pre-canonicalization) snapshot clone. Catalog must
+/// already be imported. Returns the draft id.
+fn seed_poisoned_legacy_opportunity_draft(store: &Store, lifecycle: &str) -> i64 {
+    let at = now_ms();
+    let c = &store.connection;
+    let snapshot: i64 = c
+        .query_row(
+            "SELECT snapshot_id FROM opportunities WHERE external_id='sample' AND active=1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    c.execute(
+        "INSERT INTO source_snapshots(snapshot_key,schema_version,normalization_version,lane,source,parameters,fetched_at,source_open,source_close,normalized_json,ledger_json,raw,raw_hash,content_hash,normalized_hash) SELECT 'poisoned-' || ?2,schema_version,normalization_version,lane,source,parameters,fetched_at,source_open,source_close,normalized_json,ledger_json,raw,raw_hash,'poisoned',normalized_hash FROM source_snapshots WHERE id=?1",
+        rusqlite::params![snapshot, lifecycle],
+    )
+    .unwrap();
+    let poisoned = c.last_insert_rowid();
+    c.execute(
+        "INSERT INTO jobs(format,lane,opportunity_id,stage,not_before,expires_at,created_at) VALUES('short','opportunity','sample','complete',?1,?2,?1)",
+        rusqlite::params![at, at + 86_400_000],
+    )
+    .unwrap();
+    let job = c.last_insert_rowid();
+    c.execute(
+        "INSERT INTO attempts(operation,job_id,expected_version,request_hash,request_json,started_at) VALUES('model',?1,1,'hash','{}',?2)",
+        rusqlite::params![job, at],
+    )
+    .unwrap();
+    let attempt = c.last_insert_rowid();
+    c.execute(
+        "INSERT INTO drafts(format,lane,job_id,lifecycle,created_at,expires_at) VALUES('short','opportunity',?1,?2,?3,?4)",
+        rusqlite::params![job, lifecycle, at, at + 3_600_000],
+    )
+    .unwrap();
+    let draft = c.last_insert_rowid();
+    c.execute(
+        "INSERT INTO short_revisions(draft_id,revision,attempt_id,snapshot_id,candidate,plan_json,copy,source_map,prompt_hash,renderer_version,validator_version,policy_hash,content_hash,author_kind,valid,created_at) VALUES(?1,1,?2,?3,'{}','{}','copy','{}','p','r','1','policy','hash','model',1,?4)",
+        rusqlite::params![draft, attempt, poisoned, at],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO validation_reports(job_id,attempt_id,format,draft_id,revision,schema_version,policy_hash,passed,report_json,checked_at) VALUES(?1,?2,'short',?3,1,1,'policy',1,'{}',?4)",
+        rusqlite::params![job, attempt, draft, at],
+    )
+    .unwrap();
+    c.execute("UPDATE drafts SET current_revision=1 WHERE id=?1", [draft])
+        .unwrap();
+    draft
+}
+
+#[test]
+fn ready_opportunity_poisoned_snapshot_expires_draft_not_controller() {
+    // H3: ready-opportunity currentness reloads the snapshot in
+    // reevaluate; a poisoned row expires only that draft, and restart
+    // reevaluate proceeds.
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let mut store = Store::open(&state, now_ms()).unwrap();
+    import_catalog(
+        &mut store,
+        &state,
+        fixtures::opportunity_json(),
+        "import-v1",
+    );
+    let draft = seed_poisoned_legacy_opportunity_draft(&store, "ready");
+    super::recovery::reevaluate(&mut store, now_ms()).unwrap();
+    let lifecycle: String = store
+        .connection
+        .query_row("SELECT lifecycle FROM drafts WHERE id=?1", [draft], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(lifecycle, "expired");
+    super::recovery::reevaluate(&mut store, now_ms()).unwrap();
+}
+
+#[test]
+fn blocked_package_poisoned_snapshot_expires_draft_at_startup() {
+    // H3: package_legacy_deliveries runs in Controller::new; a
+    // poisoned snapshot behind a blocked package must expire only
+    // that draft, not fail startup on every restart.
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let mut store = Store::open(&state, now_ms()).unwrap();
+    import_catalog(
+        &mut store,
+        &state,
+        fixtures::opportunity_json(),
+        "import-v1",
+    );
+    let draft = seed_poisoned_legacy_opportunity_draft(&store, "awaiting_delivery");
+    store
+        .connection
+        .execute(
+            "INSERT INTO outbox_deliveries(draft_id,revision,package_purpose,package_hash,destination_fingerprint,state,expires_at) VALUES(?1,1,'review','hash','unconfigured','blocked_package',?2)",
+            rusqlite::params![draft, now_ms() + 3_600_000],
+        )
+        .unwrap();
+    store.package_legacy_deliveries(now_ms()).unwrap();
+    let (lifecycle, delivery_state): (String, String) = store
+        .connection
+        .query_row(
+            "SELECT d.lifecycle,o.state FROM drafts d JOIN outbox_deliveries o ON o.draft_id=d.id WHERE d.id=?1",
+            [draft],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(lifecycle, "expired");
+    assert_eq!(delivery_state, "expired");
+    store.package_legacy_deliveries(now_ms()).unwrap();
 }
 
 #[test]

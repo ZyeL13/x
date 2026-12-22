@@ -451,13 +451,17 @@ impl Store {
                 Ok(()) => {}
                 Err(
                     error @ (StoreError::Input
+                    | StoreError::Payload(_)
                     | StoreError::Blocked
                     | StoreError::Conflict
                     | StoreError::QueueFull),
                 ) => {
+                    // Payload: one command's corrupt stored payload
+                    // (e.g. briefs in a job context) rejects that
+                    // command only, never the controller.
                     let reason = match error {
                         StoreError::QueueFull => "QUEUE_FULL",
-                        StoreError::Input => "INVALID_INPUT",
+                        StoreError::Input | StoreError::Payload(_) => "INVALID_INPUT",
                         StoreError::Conflict => "VERSION_CONFLICT",
                         _ => "PREREQUISITE_BLOCKED",
                     };

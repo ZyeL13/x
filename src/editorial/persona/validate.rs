@@ -39,6 +39,13 @@ pub struct PersonaContext {
     pub now: DateTime<Utc>,
     pub stage: CurrentnessStage,
     pub delivered: Vec<DeliveredHash>,
+    /// Active opportunity catalog versions (entry ID -> version hash)
+    /// at validation time. An opportunity brief passes PE-CURRENT only
+    /// when its bound ID/version still matches this map: revocation or
+    /// a source edit after emission fails closed at generation,
+    /// delivery, promote, edit, and approve alike. Empty means no
+    /// active entries.
+    pub active_opportunity_versions: std::collections::BTreeMap<String, String>,
     /// Context-score hard gate (design default 7).
     pub context_gate: i32,
     /// Editorial-memory window (recent shared copies) for advisory
@@ -53,6 +60,7 @@ impl PersonaContext {
             now,
             stage: CurrentnessStage::Generation,
             delivered: Vec::new(),
+            active_opportunity_versions: std::collections::BTreeMap::new(),
             context_gate: 7,
             memory: Vec::new(),
             similarity_threshold: 0.80,
@@ -624,6 +632,34 @@ impl PersonaValidator {
                         "brief",
                         full.clone(),
                         "The opportunity verification or deadline has expired; select a current opportunity.",
+                    );
+                }
+                // The bound catalog version is re-checked against the
+                // active catalog at every stage, mirroring the legacy
+                // current_errors(now, active_opportunity_version) gate:
+                // revocation or a source edit after emission blocks the
+                // draft even inside its freshness deadline. A brief
+                // without a binding (stored before it existed) cannot
+                // prove its version and fails closed.
+                let bound_current = match (
+                    brief.opportunity_id.as_deref(),
+                    brief.opportunity_version_hash.as_deref(),
+                ) {
+                    (Some(id), Some(hash)) => {
+                        context
+                            .active_opportunity_versions
+                            .get(id)
+                            .map(String::as_str)
+                            == Some(hash)
+                    }
+                    _ => false,
+                };
+                if !bound_current {
+                    r.reject(
+                        "PE-CURRENT",
+                        "brief",
+                        full.clone(),
+                        "The opportunity is revoked or its active catalog version changed since this brief was emitted; select a current opportunity.",
                     );
                 }
             }

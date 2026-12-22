@@ -256,10 +256,20 @@ fn main() {
             ]
         }
     });
+    // The dry run's catalog is unchanged since emission: every brief's
+    // bound opportunity version is still the active one.
+    let mut persona_context = PersonaContext::new(now());
+    for brief in briefs {
+        if let (Some(id), Some(hash)) = (&brief.opportunity_id, &brief.opportunity_version_hash) {
+            persona_context
+                .active_opportunity_versions
+                .insert(id.clone(), hash.clone());
+        }
+    }
     let evaluation = evaluate(
         plan.to_string().as_bytes(),
         briefs,
-        &PersonaContext::new(now()),
+        &persona_context,
         &BTreeMap::new(),
     );
 

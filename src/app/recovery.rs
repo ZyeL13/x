@@ -134,8 +134,15 @@ pub fn reevaluate(store: &mut Store, now: i64) -> Result<(), StoreError> {
     }
     let expired:Vec<i64>=store.read().prepare("SELECT id FROM jobs WHERE expires_at<=?1 AND stage IN('queued','preparing','fetching','evidence_ready','generating','repair_queued','retry_wait','blocked')")?.query_map([now],|r|r.get(0))?.collect::<Result<_,_>>()?;
     for id in expired {
-        let job = store.job(id)?;
-        store.transition(&job, "expired", "job_deadline", now, now)?;
+        // Per-job containment: a corrupt stored context must not stop
+        // expiry of every other job (or crash-loop restart).
+        match store.job(id) {
+            Ok(job) => store.transition(&job, "expired", "job_deadline", now, now)?,
+            Err(error) if error.is_stored_input() => {
+                fail_job_input(store, id, "expired", "stored_input_invalid", now)?;
+            }
+            Err(error) => return Err(error),
+        }
     }
     let drafts:Vec<(i64,String,Option<u32>,i64,bool)>=store.read().prepare("SELECT d.id,d.lifecycle,d.current_revision,d.expires_at,d.reconciliation_required FROM drafts d WHERE d.lifecycle IN('awaiting_delivery','delivery_uncertain','awaiting_review','ready')")?.query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?)))?.collect::<Result<_,_>>()?;
     for (draft, state, revision, expires_at, reconcile) in drafts {
@@ -154,35 +161,94 @@ pub fn reevaluate(store: &mut Store, now: i64) -> Result<(), StoreError> {
         // delivery on 2026-12-22). Ready keeps a copy window stamped
         // at approve time (drafts.expires_at), never shorter than the
         // review deadline, with opportunity expiry still hard.
-        let valid = match state.as_str() {
-            "awaiting_review" => {
-                crate::telegram::deliver::current(store.read(), draft, revision, now, true)?
-            }
-            "ready" => {
-                let review =
-                    crate::telegram::deliver::review_deadline(store.read(), draft, revision)?
-                        .unwrap_or(0);
-                now < expires_at.max(review)
-                    && opportunity_still_current(store, draft, revision, now)?
-            }
-            _ => crate::telegram::deliver::current(store.read(), draft, revision, now, false)?,
+        let valid = (|| -> Result<bool, StoreError> {
+            Ok(match state.as_str() {
+                "awaiting_review" => {
+                    crate::telegram::deliver::current(store.read(), draft, revision, now, true)?
+                }
+                "ready" => {
+                    let review =
+                        crate::telegram::deliver::review_deadline(store.read(), draft, revision)?
+                            .unwrap_or(0);
+                    now < expires_at.max(review)
+                        && opportunity_still_current(store, draft, revision, now)?
+                }
+                _ => crate::telegram::deliver::current(store.read(), draft, revision, now, false)?,
+            })
+        })();
+        // Per-draft containment (H3): one draft's poisoned snapshot or
+        // corrupt stored briefs expire only that draft; the controller
+        // keeps serving and restart proceeds. Systemic errors
+        // (Sql/Io/Conflict/...) still propagate.
+        let (valid, stored_input) = match valid {
+            Ok(valid) => (valid, false),
+            Err(error) if error.is_stored_input() => (false, true),
+            Err(error) => return Err(error),
         };
         if !valid {
-            let reason = if state == "awaiting_review" {
+            let reason = if stored_input {
+                "stored_input_invalid"
+            } else if state == "awaiting_review" {
                 "review_window"
             } else {
                 "source_currentness"
             };
-            store.write(now,"draft_expired",Some(draft),json!({"reason":reason}),|tx|{
-            tx.execute("UPDATE drafts SET lifecycle='expired',state_version=state_version+1 WHERE id=?1",[draft])?;
-            tx.execute("UPDATE outbox_parts SET state='canceled' WHERE state='pending' AND delivery_id IN(SELECT id FROM outbox_deliveries WHERE draft_id=?1)",[draft])?;
-             tx.execute("UPDATE outbox_deliveries SET state='expired',state_version=state_version+1 WHERE draft_id=?1 AND package_purpose='review' AND state NOT IN('delivered','canceled','expired')",[draft])?;
-             let revision:u32=tx.query_row("SELECT current_revision FROM drafts WHERE id=?1",[draft],|r|r.get(0))?;
-             crate::telegram::review::status(tx,draft,revision,"Expired or revoked: this package is incomplete or no longer current. Do not approve the old copy.",now)?;Ok(())
-        })?;
+            expire_draft(store, draft, reason, now)?;
         }
     }
     Ok(())
+}
+
+/// Terminally fail one non-terminal job by ID, without loading its
+/// stored context (which may itself be the corrupt payload). Already
+/// terminal jobs are left untouched. Returns true when a transition
+/// happened.
+pub(crate) fn fail_job_input(
+    store: &mut Store,
+    job: i64,
+    stage: &str,
+    reason: &str,
+    now: i64,
+) -> Result<bool, StoreError> {
+    store.write(
+        now,
+        "job_transition",
+        Some(job),
+        json!({"after":stage,"reason":reason,"not_before":now}),
+        |tx| {
+            let changed = tx.execute(
+                "UPDATE jobs SET stage=?1,terminal_reason=?2,not_before=?3,state_version=state_version+1 \
+                 WHERE id=?4 AND stage NOT IN('complete','input_failed','quality_failed','expired','deduplicated')",
+                rusqlite::params![stage, reason, now, job],
+            )?;
+            Ok(changed > 0)
+        },
+    )
+}
+
+/// Expire one draft and cancel its pending review package. Guarded to
+/// the live lifecycles so an already-terminal draft is never moved.
+fn expire_draft(store: &mut Store, draft: i64, reason: &str, now: i64) -> Result<(), StoreError> {
+    store.write(now,"draft_expired",Some(draft),json!({"reason":reason}),|tx|{
+        let changed = tx.execute("UPDATE drafts SET lifecycle='expired',state_version=state_version+1 WHERE id=?1 AND lifecycle IN('awaiting_delivery','delivery_uncertain','awaiting_review','ready')",[draft])?;
+        if changed == 0 {
+            return Ok(());
+        }
+        tx.execute("UPDATE outbox_parts SET state='canceled' WHERE state='pending' AND delivery_id IN(SELECT id FROM outbox_deliveries WHERE draft_id=?1)",[draft])?;
+        tx.execute("UPDATE outbox_deliveries SET state='expired',state_version=state_version+1 WHERE draft_id=?1 AND package_purpose='review' AND state NOT IN('delivered','canceled','expired')",[draft])?;
+        let revision:Option<u32>=tx.query_row("SELECT current_revision FROM drafts WHERE id=?1",[draft],|r|r.get(0)).optional()?;
+        if let Some(revision) = revision {
+            // Status card is best-effort: a stored-input failure there
+            // (e.g. an unbounded stored namespace) must not roll back
+            // the expiry and re-poison every later turn.
+            match crate::telegram::review::status(tx,draft,revision,"Expired or revoked: this package is incomplete or no longer current. Do not approve the old copy.",now) {
+                Ok(()) => {}
+                Err(error) if error.is_stored_input() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Opportunity evidence expiry stays hard even inside the review/copy
@@ -197,9 +263,21 @@ fn opportunity_still_current(
     if let Some(persona) = crate::app::two_engines::persona_revision(store.read(), draft, revision)?
     {
         if persona.brief.source_kind == crate::research::brief::SourceKind::Opportunity {
-            return Ok(now <= crate::app::two_engines::persona_deadline(&persona));
+            // Ready persona opportunity drafts re-check the bound
+            // catalog version too: revocation/version-change expires
+            // the draft even inside the copy window.
+            return Ok(now <= crate::app::two_engines::persona_deadline(&persona)
+                && crate::app::two_engines::opportunity_binding_current(
+                    store.read(),
+                    &persona.brief,
+                )?);
         }
         return Ok(true);
+    }
+    if crate::app::two_engines::is_research_draft(store.read(), draft)? {
+        // Unresolvable persona revision (corrupt stored briefs): not
+        // current, never legacy-checked against the anchor snapshot.
+        return Ok(false);
     }
     let snapshot: Option<i64> = store
         .read()
@@ -215,7 +293,13 @@ fn opportunity_still_current(
     let Some(snapshot) = snapshot else {
         return Ok(true);
     };
-    let snapshot = load_snapshot(store.read(), snapshot)?;
+    // Poisoned/pre-canonicalization snapshot: this draft expires,
+    // the controller does not.
+    let snapshot = match load_snapshot(store.read(), snapshot) {
+        Ok(snapshot) => snapshot,
+        Err(error) if error.is_stored_input() => return Ok(false),
+        Err(error) => return Err(error),
+    };
     Ok(match snapshot.data() {
         EvidenceData::Opportunity(o) => {
             let version: Option<String> = store

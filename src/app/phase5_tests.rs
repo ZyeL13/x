@@ -1320,3 +1320,95 @@ fn advance_evidence_failure_fails_the_job_not_the_controller() {
     step(&mut c);
     c.worker.take().unwrap().join().unwrap();
 }
+
+/// Clone a snapshot row with a poisoned recorded hash (the
+/// pre-canonicalization row class) and return the clone's id.
+fn poison_snapshot(c: &Controller, snapshot: i64) -> i64 {
+    c.store
+        .read()
+        .execute(
+            "INSERT INTO source_snapshots(snapshot_key,schema_version,normalization_version,lane,source,parameters,fetched_at,source_open,source_close,normalized_json,ledger_json,raw,raw_hash,content_hash,normalized_hash) SELECT 'poisoned-key-' || ?1,schema_version,normalization_version,lane,source,parameters,fetched_at,source_open,source_close,normalized_json,ledger_json,raw,raw_hash,'poisoned',normalized_hash FROM source_snapshots WHERE id=?1",
+            [snapshot],
+        )
+        .unwrap();
+    c.store.read().last_insert_rowid()
+}
+
+#[test]
+fn stored_input_containment_never_swallows_systemic_errors() {
+    // H3 guardrail: only per-job/draft stored-content errors are
+    // contained; systemic storage errors still propagate.
+    assert!(StoreError::Schema.is_stored_input());
+    assert!(StoreError::Input.is_stored_input());
+    assert!(
+        StoreError::Payload(serde_json::from_str::<serde_json::Value>("{").unwrap_err())
+            .is_stored_input()
+    );
+    for error in [
+        StoreError::Sql(rusqlite::Error::QueryReturnedNoRows),
+        StoreError::Io(std::io::Error::other("io")),
+        StoreError::Conflict,
+        StoreError::Blocked,
+        StoreError::QueueFull,
+        StoreError::Permissions,
+        StoreError::AlreadyRunning,
+        StoreError::Injected,
+    ] {
+        assert!(!error.is_stored_input(), "{error:?}");
+    }
+}
+
+#[test]
+fn evaluate_poisoned_snapshot_fails_job_not_controller_candidate_saved_and_validating() {
+    // H3: the advance() containment must also cover evaluate() in
+    // candidate_saved and validating (the restart re-queue state).
+    for validating in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(TestClock::new(fixtures::now()));
+        let store = prepared_store(&dir.path().join("state"), "short", false);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut c = controller(store, "short", false, clock.clone(), calls.clone());
+        healthy(&mut c);
+        step(&mut c);
+        step(&mut c);
+        let job = c.store.job(1).unwrap();
+        assert_eq!(job.stage, "candidate_saved", "validating={validating}");
+        let poisoned = poison_snapshot(&c, job.snapshot.unwrap());
+        c.store
+            .read()
+            .execute("UPDATE jobs SET snapshot_id=?1 WHERE id=1", [poisoned])
+            .unwrap();
+        if validating {
+            // Simulate a restart: validating is re-queued to
+            // candidate_saved by reconcile, then evaluated again. The
+            // poisoned snapshot must fail the job, not crash-loop.
+            c.store
+                .read()
+                .execute("UPDATE jobs SET stage='validating' WHERE id=1", [])
+                .unwrap();
+            let store = into_store(c);
+            c = controller(store, "short", false, clock.clone(), calls.clone());
+            healthy(&mut c);
+            assert_eq!(c.store.job(1).unwrap().stage, "candidate_saved");
+        }
+        step(&mut c);
+        let job = c.store.job(1).unwrap();
+        assert_eq!(job.stage, "input_failed", "validating={validating}");
+        let reason: String = c
+            .store
+            .read()
+            .query_row("SELECT terminal_reason FROM jobs WHERE id=1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(reason, "evaluate_input_invalid");
+        // Subsequent turns and a restart proceed.
+        step(&mut c);
+        let store = into_store(c);
+        let mut c = controller(store, "short", false, clock, calls);
+        healthy(&mut c);
+        step(&mut c);
+        assert_eq!(c.store.job(1).unwrap().stage, "input_failed");
+        c.worker.take().unwrap().join().unwrap();
+    }
+}

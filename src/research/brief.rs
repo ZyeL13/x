@@ -238,6 +238,17 @@ pub struct ResearchBrief {
     pub frame_ids: Vec<String>,
     /// Renderer-owned official URL (opportunity briefs only).
     pub official_url: Option<String>,
+    /// Bound catalog identity (opportunity briefs only): the entry ID
+    /// and version hash this brief was emitted from. Delivery and
+    /// human-ready actions re-check both against the active catalog, so
+    /// revocation or a source edit blocks the draft even inside its
+    /// freshness deadline. `serde(default)` keeps briefs stored before
+    /// this binding parseable; they carry `None` and fail the catalog
+    /// re-check closed, since their bound version cannot be proven.
+    #[serde(default)]
+    pub opportunity_id: Option<String>,
+    #[serde(default)]
+    pub opportunity_version_hash: Option<String>,
     /// Hash of the bound evidence snapshot (market briefs).
     pub snapshot_hash: Option<String>,
     /// Earliest market observation close time (market briefs), for the
@@ -297,6 +308,30 @@ impl ResearchBrief {
         }
         if self.source_kind != SourceKind::Opportunity && self.official_url.is_some() {
             errors.push("Only opportunity briefs carry an official_url.".into());
+        }
+        match self.source_kind {
+            SourceKind::Opportunity => {
+                if self
+                    .opportunity_id
+                    .as_deref()
+                    .is_none_or(|id| id.is_empty() || id.len() > 64)
+                    || self
+                        .opportunity_version_hash
+                        .as_deref()
+                        .is_none_or(|hash| hash.is_empty() || hash.len() > 128)
+                {
+                    errors.push(
+                        "An opportunity brief requires its bound opportunity_id and opportunity_version_hash."
+                            .into(),
+                    );
+                }
+            }
+            _ => {
+                if self.opportunity_id.is_some() || self.opportunity_version_hash.is_some() {
+                    errors
+                        .push("Only opportunity briefs carry a bound opportunity identity.".into());
+                }
+            }
         }
         for claim in &self.claims {
             errors.extend(claim.schema_errors());

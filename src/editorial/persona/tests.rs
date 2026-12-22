@@ -165,14 +165,22 @@ fn golden_plan() -> PersonaPlan {
         candidates,
     }
 }
+/// Validation context whose active catalog still carries every
+/// brief's bound opportunity version (the unchanged-catalog case).
+fn context_at(at: DateTime<Utc>) -> PersonaContext {
+    let mut context = PersonaContext::new(at);
+    for brief in briefs() {
+        if let (Some(id), Some(hash)) = (&brief.opportunity_id, &brief.opportunity_version_hash) {
+            context
+                .active_opportunity_versions
+                .insert(id.clone(), hash.clone());
+        }
+    }
+    context
+}
 fn evaluate_plan(plan: &PersonaPlan) -> super::PersonaEvaluation {
     let raw = serde_json::to_vec(plan).unwrap();
-    evaluate(
-        &raw,
-        &briefs(),
-        &PersonaContext::new(now()),
-        &BTreeMap::new(),
-    )
+    evaluate(&raw, &briefs(), &context_at(now()), &BTreeMap::new())
 }
 fn rules(evaluation: &super::PersonaEvaluation, candidate_id: &str) -> Vec<&'static str> {
     evaluation
@@ -216,6 +224,53 @@ fn golden_plan_passes_and_best_stands() {
         .unwrap()
         .text
         .ends_with("\nhttps://example.org/"));
+}
+
+#[test]
+fn opportunity_catalog_revocation_and_version_change_fail_pe_current() {
+    // H2: the bound catalog version is re-checked at validation time.
+    // Unchanged active entry passes; revoked (absent), version-changed,
+    // and unbound (pre-binding stored brief) all fail PE-CURRENT even
+    // inside the freshness deadline.
+    let briefs = briefs();
+    let opportunity = briefs
+        .iter()
+        .find(|b| b.source_kind == SourceKind::Opportunity)
+        .unwrap();
+    assert!(opportunity.opportunity_id.is_some());
+    assert!(opportunity.opportunity_version_hash.is_some());
+    let plan = golden_plan();
+    let candidate = plan
+        .candidates
+        .iter()
+        .find(|c| c.brief_id == opportunity.brief_id)
+        .unwrap();
+    let copy = render::render(candidate, opportunity).unwrap();
+
+    let unchanged = PersonaValidator::validate(candidate, &copy, opportunity, &context_at(now()));
+    assert!(unchanged.passed, "{:?}", unchanged.violations);
+
+    // Revoked: no active entry.
+    let revoked =
+        PersonaValidator::validate(candidate, &copy, opportunity, &PersonaContext::new(now()));
+    assert!(revoked.has("PE-CURRENT"), "{:?}", revoked.violations);
+    assert!(!revoked.passed);
+
+    // Version-changed: active hash differs from the bound hash.
+    let mut changed = context_at(now());
+    for hash in changed.active_opportunity_versions.values_mut() {
+        *hash = "changed-version".into();
+    }
+    let changed = PersonaValidator::validate(candidate, &copy, opportunity, &changed);
+    assert!(changed.has("PE-CURRENT"), "{:?}", changed.violations);
+
+    // Unbound brief (stored before the binding existed) fails closed
+    // even when the catalog still has an entry.
+    let mut unbound = opportunity.clone();
+    unbound.opportunity_id = None;
+    unbound.opportunity_version_hash = None;
+    let unbound = PersonaValidator::validate(candidate, &copy, &unbound, &context_at(now()));
+    assert!(unbound.has("PE-CURRENT"), "{:?}", unbound.violations);
 }
 
 #[test]
@@ -287,8 +342,7 @@ fn invented_numbers_and_altered_facts_fail() {
     let candidate = &plan.candidates[0];
     let mut copy = render::render(candidate, &briefs[0]).unwrap();
     copy.text = copy.text.replace("97000.12", "97001.12");
-    let report =
-        PersonaValidator::validate(candidate, &copy, &briefs[0], &PersonaContext::new(now()));
+    let report = PersonaValidator::validate(candidate, &copy, &briefs[0], &context_at(now()));
     assert!(report.has("PE-FACTS"), "{:?}", report.violations);
     assert!(!report.passed);
 }
@@ -330,7 +384,7 @@ fn bad_scores_fail_schema() {
         let evaluation = evaluate(
             &serde_json::to_vec(&value).unwrap(),
             &briefs(),
-            &PersonaContext::new(now()),
+            &context_at(now()),
             &BTreeMap::new(),
         );
         assert!(evaluation.schema_error.is_some(), "{value}");
@@ -365,7 +419,7 @@ fn verdict_incomplete_and_rerank() {
     // Distribution tie-break: B already published often, D never.
     let raw = serde_json::to_vec(&plan).unwrap();
     let distribution = BTreeMap::from([(Category::B, 9), (Category::D, 0)]);
-    let evaluation = evaluate(&raw, &briefs(), &PersonaContext::new(now()), &distribution);
+    let evaluation = evaluate(&raw, &briefs(), &context_at(now()), &distribution);
     assert_eq!(evaluation.chosen_candidate_id.as_deref(), Some("c5"));
 }
 
@@ -413,7 +467,7 @@ fn repair_bound_logic() {
             }
         })
         .collect();
-    let mut context = PersonaContext::new(now());
+    let mut context = context_at(now());
     context.delivered = delivered;
     let evaluation = evaluate(
         &serde_json::to_vec(&plan).unwrap(),
@@ -426,7 +480,7 @@ fn repair_bound_logic() {
     assert!(rules(&evaluation, "c1").contains(&"PE-DUPLICATE"));
 
     // Stale briefs: currentness is not repairable by rewriting.
-    let mut context = PersonaContext::new(now() + TimeDelta::days(10));
+    let mut context = context_at(now() + TimeDelta::days(10));
     context.stage = crate::domain::draft::CurrentnessStage::Ready;
     let evaluation = evaluate(
         &serde_json::to_vec(&golden_plan()).unwrap(),
@@ -448,7 +502,7 @@ fn memory_warning_is_advisory_and_still_passes() {
         content_hash: "abc".into(),
         shared_asserted_at: Some(now() - TimeDelta::days(2)),
     };
-    let mut context = PersonaContext::new(now());
+    let mut context = context_at(now());
     context.memory = vec![shared];
     let evaluation = evaluate(
         &serde_json::to_vec(&golden_plan()).unwrap(),

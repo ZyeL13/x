@@ -104,10 +104,21 @@ pub fn persona_context(
     if let Some((draft, revision)) = exclude {
         delivered.retain(|entry| entry.revision_id != format!("{draft}:{revision}"));
     }
+    // Active catalog versions for the PE-CURRENT opportunity re-check:
+    // every persona validation surface (generation, delivery-stage
+    // promote/edit, ready-stage approve) builds its context here, so
+    // revocation/version-change is enforced uniformly.
+    let active_opportunity_versions: BTreeMap<String, String> = c
+        .prepare(
+            "SELECT external_id,version_hash FROM opportunities WHERE active = 1 ORDER BY external_id LIMIT 100",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
     Ok(PersonaContext {
         now: utc(now)?,
         stage,
         delivered,
+        active_opportunity_versions,
         context_gate: settings.context_gate,
         memory: if settings.memory_enabled {
             shared_copies(c, settings.memory_posts)?
@@ -345,7 +356,15 @@ pub fn persona_revision(
         return Ok(None);
     }
     let anchor = load_snapshot(c, snapshot_id).ok().map(Arc::new);
-    let briefs = briefs_from_context(&context, anchor)?;
+    // Corrupt stored briefs make the revision unresolvable, not a
+    // controller error: callers treat a research draft with no persona
+    // revision as not current and expire/reject only that draft (H3).
+    // Systemic storage errors still propagate.
+    let briefs = match briefs_from_context(&context, anchor) {
+        Ok(briefs) => briefs,
+        Err(error) if error.is_stored_input() => return Ok(None),
+        Err(error) => return Err(error),
+    };
     if let Some(plan) = persona_plan(&plan_json) {
         let Some(candidate) = chosen_candidate(&plan, &briefs, &copy).cloned() else {
             return Ok(None);
@@ -386,6 +405,47 @@ pub fn persona_revision(
         }
     }
     Ok(None)
+}
+
+/// True when an opportunity brief's bound catalog identity still
+/// matches the active catalog. A brief without a binding (stored
+/// before it existed) or whose entry was revoked/version-changed is
+/// not current, even inside its freshness deadline.
+pub fn opportunity_binding_current(
+    c: &Connection,
+    brief: &ResearchBrief,
+) -> Result<bool, StoreError> {
+    let (Some(id), Some(hash)) = (
+        brief.opportunity_id.as_deref(),
+        brief.opportunity_version_hash.as_deref(),
+    ) else {
+        return Ok(false);
+    };
+    let active: Option<String> = c
+        .query_row(
+            "SELECT version_hash FROM opportunities WHERE external_id=?1 AND active=1",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(active.as_deref() == Some(hash))
+}
+
+/// True when a draft's job is a two-engines research cycle, even if
+/// its persona revision no longer resolves (stored plan/copy/brief
+/// drift). Such a draft must never fall back to legacy currentness
+/// against the cycle anchor snapshot.
+pub fn is_research_draft(c: &Connection, draft: i64) -> Result<bool, StoreError> {
+    let context: Option<String> = c
+        .query_row(
+            "SELECT j.context_json FROM drafts d JOIN jobs j ON j.id = d.job_id WHERE d.id = ?1",
+            [draft],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(context
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .is_some_and(|value| is_research_cycle(&value)))
 }
 
 /// Currentness deadline (UTC ms) for a persona revision: market-frame

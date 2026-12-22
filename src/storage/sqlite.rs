@@ -34,6 +34,17 @@ pub enum StoreError {
     #[error("Injected transaction fault.")]
     Injected,
 }
+impl StoreError {
+    /// Stored-content errors attributable to one job/draft's persisted
+    /// evidence (a poisoned/pre-canonicalization snapshot row, corrupt
+    /// stored briefs/context): containment fails that job/draft
+    /// terminally and the controller keeps serving. Systemic errors
+    /// (Sql/Io/Conflict/Blocked/QueueFull/Permissions/AlreadyRunning/
+    /// Injected) are never contained this way and still propagate.
+    pub fn is_stored_input(&self) -> bool {
+        matches!(self, Self::Schema | Self::Input | Self::Payload(_))
+    }
+}
 impl From<StoreError> for AppError {
     fn from(error: StoreError) -> Self {
         match error {

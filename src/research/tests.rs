@@ -271,6 +271,135 @@ fn saturated_topics_are_rejected_with_prior_cycles() {
     assert_eq!(outcome.briefs.len(), 1);
 }
 
+fn market_snapshot_at(
+    close: DateTime<Utc>,
+) -> std::sync::Arc<crate::domain::evidence::EvidenceSnapshot> {
+    use crate::sources::{
+        facts::ExactDecimal,
+        market::{MarketFields, MarketObservation, Pair},
+    };
+    let d = |s: &str| ExactDecimal::parse(s).unwrap();
+    let observation = MarketObservation::new(
+        Pair {
+            symbol: "BTCUSDT".into(),
+            label: "BTC/USDT".into(),
+            quote: "USDT".into(),
+        },
+        MarketFields {
+            last_price: d("97000.1200"),
+            price_change_percent: d("-1.2500"),
+            volume: d("200.000"),
+            quote_volume: d("12000000.0000"),
+            high_price: d("100000"),
+            low_price: d("1000"),
+            open_price: d("5000"),
+            count: 200,
+        },
+        close - TimeDelta::hours(24),
+        close,
+    )
+    .unwrap();
+    std::sync::Arc::new(
+        crate::domain::evidence::EvidenceSnapshot::market(
+            "market-fixture-day",
+            close,
+            b"scripted-market-evidence".to_vec(),
+            vec![observation],
+        )
+        .unwrap(),
+    )
+}
+
+#[test]
+fn recurring_market_and_opportunity_reemit_while_topic_saturation_holds() {
+    // H1: market/opportunity URL+title are recurring-source identity, not
+    // topic identity. A fresh snapshot / re-verified entry on the next
+    // daily cycle must emit again inside the saturation window, while an
+    // identical news/X URL still rejects saturated with prior cycle IDs.
+    let day1 = fixtures::now();
+    let day2 = day1 + TimeDelta::days(1);
+    let catalog_at = |verified_at: DateTime<Utc>| {
+        let mut value = fixtures::opportunity_json();
+        value["opportunities"][0]["verified_at"] = serde_json::json!(verified_at.to_rfc3339());
+        crate::sources::opportunities::parse_file(
+            &serde_json::to_vec(&value).unwrap(),
+            verified_at + TimeDelta::minutes(30),
+        )
+        .unwrap()
+    };
+    let news = |published: DateTime<Utc>| {
+        let mut item = candidate(SourceKind::News, "Local model runs on a phone", published);
+        item.url = Some("https://example.org/story".into());
+        item
+    };
+    let first = run_cycle(
+        &config(),
+        "20261207",
+        vec![
+            Box::new(MarketAdapter {
+                snapshot: Some(market_snapshot_at(day1)),
+            }),
+            Box::new(OpportunityAdapter {
+                entries: catalog_at(day1 - TimeDelta::minutes(30)).entries().to_vec(),
+            }),
+            Box::new(StaticAdapter(vec![news(day1 - TimeDelta::hours(1))])),
+        ],
+        &[],
+        day1,
+    );
+    assert_eq!(first.briefs.len(), 3, "{:?}", first.rejections);
+
+    let mut x_repeat = candidate(
+        SourceKind::XPost,
+        "Agent deletes staging",
+        day2 - TimeDelta::hours(1),
+    );
+    x_repeat.url = Some("https://example.org/story".into());
+    x_repeat.verification_method = VerificationMethod::HumanAttested;
+    x_repeat.attested_by = Some("zyel".into());
+    let second = run_cycle(
+        &config(),
+        "20261208",
+        vec![
+            Box::new(MarketAdapter {
+                snapshot: Some(market_snapshot_at(day2)),
+            }),
+            Box::new(OpportunityAdapter {
+                entries: catalog_at(day2 - TimeDelta::minutes(30)).entries().to_vec(),
+            }),
+            Box::new(StaticAdapter(vec![
+                news(day2 - TimeDelta::hours(1)),
+                x_repeat,
+            ])),
+        ],
+        &first.briefs,
+        day2,
+    );
+    let kinds: Vec<SourceKind> = second.briefs.iter().map(|b| b.source_kind).collect();
+    assert!(
+        kinds.contains(&SourceKind::Market),
+        "fresh market snapshot re-emits: briefs={kinds:?} rejections={:?}",
+        second.rejections
+    );
+    assert!(
+        kinds.contains(&SourceKind::Opportunity),
+        "re-verified opportunity re-emits: briefs={kinds:?} rejections={:?}",
+        second.rejections
+    );
+    let saturated: Vec<_> = second
+        .rejections
+        .iter()
+        .filter(|r| r.reason_code == ReasonCode::Saturated)
+        .collect();
+    assert_eq!(saturated.len(), 2, "{:?}", second.rejections);
+    assert!(
+        saturated
+            .iter()
+            .all(|r| r.prior_cycle_ids == vec!["20261207".to_string()]),
+        "{saturated:?}"
+    );
+}
+
 #[test]
 fn freshness_boundaries_are_exact_per_kind() {
     for (kind, bound) in [

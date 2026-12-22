@@ -512,7 +512,16 @@ fn promote(
         );
     };
     let anchor = Arc::new(load_snapshot(tx, snapshot)?);
-    let briefs = two_engines::briefs_from_context(job_context, Some(anchor.clone()))?;
+    // Corrupt stored briefs reject this promote, not the controller.
+    let briefs = match two_engines::briefs_from_context(job_context, Some(anchor.clone())) {
+        Ok(briefs) => briefs,
+        Err(error) if error.is_stored_input() => {
+            return Ok(
+                json!({"status":"rejected","reason":"PERSONA_PLAN_UNRESOLVABLE","candidate_id":candidate_id}),
+            );
+        }
+        Err(error) => return Err(error),
+    };
     let Some(brief) = briefs
         .iter()
         .find(|brief| brief.brief_id == candidate.brief_id)
