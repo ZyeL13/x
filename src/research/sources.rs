@@ -60,9 +60,8 @@ impl Default for ResearchConfig {
             news_limit_per_feed: 10,
             trends_path: PathBuf::from("inputs/trends.json"),
             observations_path: PathBuf::from("inputs/observations.json"),
-            user_agent:
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
-                    .into(),
+            // Honest identification (W6): never a spoofed browser UA.
+            user_agent: "x-alpha/1.0 (research fetcher)".into(),
         }
     }
 }
@@ -163,20 +162,35 @@ pub trait SourceAdapter: Send {
 }
 
 /// Bounded blocking GET shared by the fetch adapters: 5 s connect, 15 s
-/// overall, 1 MiB body cap, at most 3 redirects, one attempt (no hidden
-/// retry). Non-2xx is an error, never a candidate.
+/// overall, 1 MiB body cap, one attempt (no hidden retry). Redirects are
+/// never followed and proxies are never used (W6, same posture as every
+/// other client): a feed that answers 3xx is a per-source error, not a
+/// silent hop to a host the operator never configured. Non-2xx is an
+/// error, never a candidate. Error strings are static classifications:
+/// they never embed the URL or query, so a token-bearing feed URL cannot
+/// leak into the cycle log through a reqwest error's Display.
 pub fn bounded_get(url: &str, user_agent: &str) -> Result<Vec<u8>, String> {
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::limited(3))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .user_agent(user_agent)
         .build()
-        .map_err(|e| format!("client build failed: {e}"))?;
-    let response = client
-        .get(url)
-        .send()
-        .map_err(|e| format!("fetch failed: {e}"))?;
+        .map_err(|_| "client build failed".to_string())?;
+    let response = client.get(url).send().map_err(|e| {
+        if e.is_timeout() {
+            "fetch failed: timeout".to_string()
+        } else if e.is_connect() {
+            "fetch failed: connection error".to_string()
+        } else if e.is_redirect() {
+            "fetch failed: redirect refused".to_string()
+        } else if e.is_request() {
+            "fetch failed: request error".to_string()
+        } else {
+            "fetch failed".to_string()
+        }
+    })?;
     if !response.status().is_success() {
         return Err(format!(
             "fetch returned HTTP {}",
@@ -187,7 +201,7 @@ pub fn bounded_get(url: &str, user_agent: &str) -> Result<Vec<u8>, String> {
     response
         .take(1024 * 1024 + 1)
         .read_to_end(&mut body)
-        .map_err(|e| format!("body read failed: {e}"))?;
+        .map_err(|_| "body read failed".to_string())?;
     if body.len() > 1024 * 1024 {
         return Err("body exceeds the 1 MiB cap".into());
     }

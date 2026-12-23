@@ -870,6 +870,10 @@ impl PersonaValidator {
                         | "PE-ORIGINALITY"
                         | "PE-NUMBERS"
                         | "PE-LINKS"
+                        // W10: frame-choice failures are repairable per
+                        // the doc comment above; omitting PE-FACTS here
+                        // denied repair to a PE-FACTS-only plan.
+                        | "PE-FACTS"
                 )
             })
     }

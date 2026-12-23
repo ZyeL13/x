@@ -1436,6 +1436,8 @@ mod tests {
                         .approved,
                     1
                 );
+                // W5: reject after approve (ready) is gate-rejected inside
+                // apply, so it must not count as a rejected outcome.
                 review(
                     &mut store,
                     Action::Reject {
@@ -1495,7 +1497,7 @@ mod tests {
                                 counts.expired,
                                 counts.blocked
                             ),
-                            (1, 2, 1, 1, 1, 1, 1)
+                            (1, 2, 0, 1, 1, 1, 1)
                         );
                     } else {
                         assert_eq!(
@@ -1516,7 +1518,9 @@ mod tests {
                 assert_eq!(snapshot.queues.pending_jobs, 2);
                 assert_eq!(snapshot.queues.due_jobs, 1);
                 assert_eq!(snapshot.queues.blocked_jobs, 1);
-                assert_eq!(snapshot.queues.undecided_drafts, 0);
+                // W5: the ready draft stays ready (reject gate-rejected),
+                // so it remains undecided until shared/expired.
+                assert_eq!(snapshot.queues.undecided_drafts, 1);
                 let pending = store
                     .read()
                     .query_row(
@@ -1530,7 +1534,7 @@ mod tests {
                 assert_eq!(snapshot.daily_model_posts.cap, 8);
 
                 let fate = DraftFate::read(store.read(), 1, clock.now_utc()).unwrap();
-                assert_eq!(fate.lifecycle.as_deref(), Some("rejected"));
+                assert_eq!(fate.lifecycle.as_deref(), Some("ready"));
                 let first_send = fate
                     .events
                     .iter()

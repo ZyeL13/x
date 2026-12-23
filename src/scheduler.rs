@@ -106,26 +106,53 @@ impl Store {
         // schedule yet — fresh, or an upgraded DB still carrying only the
         // retired legacy market-short/market-article rows — retires those
         // legacy rows and seeds the research cycle from settings, in one
-        // transaction. Once a research-cycle row exists (even disabled by
-        // the operator) schedules are operator-owned and left untouched,
-        // so a deliberately re-added legacy schedule is not fought.
+        // transaction. Once a VALID research-cycle row exists (even
+        // disabled by the operator) schedules are operator-owned and left
+        // untouched, so a deliberately re-added legacy schedule is not
+        // fought. An INVALID research-cycle row (W8: e.g. hour=25, or a
+        // research-cycle external_id whose definition no longer parses)
+        // must not block that upgrade: it can never fire (the tick skips
+        // invalid definitions), so treating it as operator-owned would
+        // keep legacy firing forever and research would never seed. The
+        // invalid rows are disabled with an audit event and the valid
+        // cycle is seeded from settings in the same transaction; seeding
+        // upserts by external_id, so an invalid `research-cycle` row is
+        // replaced in place. Idempotent: after repair a valid row exists
+        // and later calls return early above.
         let existing: Vec<(i64, String, bool, String)> = self
             .connection
             .prepare("SELECT id,external_id,enabled,definition_json FROM schedules ORDER BY id")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<Result<_, _>>()?;
-        let kind_of = |definition_json: &str| -> Option<String> {
+        let parse_of = |definition_json: &str| -> Option<ScheduleDefinition> {
             let value: serde_json::Value = serde_json::from_str(definition_json).ok()?;
-            let definition: ScheduleDefinition =
-                serde_json::from_value(value["definition"].clone()).ok()?;
-            Some(definition.kind)
+            serde_json::from_value(value["definition"].clone()).ok()
         };
-        if existing
-            .iter()
-            .any(|(_, _, _, definition)| kind_of(definition).as_deref() == Some("research_cycle"))
-        {
+        let kind_of = |definition_json: &str| -> Option<String> {
+            parse_of(definition_json).map(|definition| definition.kind)
+        };
+        if existing.iter().any(|(_, _, _, definition)| {
+            parse_of(definition)
+                .is_some_and(|parsed| parsed.is_research_cycle() && parsed.validate().is_ok())
+        }) {
             return Ok(());
         }
+        // Rows claiming to be the research cycle but unusable: parsed
+        // kind is research_cycle yet validation fails, or the external_id
+        // is a seeded research-cycle id whose definition is unparseable.
+        let invalid_research: Vec<i64> = existing
+            .iter()
+            .filter(
+                |(_, external_id, _, definition)| match parse_of(definition) {
+                    Some(parsed) => parsed.is_research_cycle() && parsed.validate().is_err(),
+                    None => {
+                        external_id == "research-cycle"
+                            || external_id.starts_with("research-cycle-")
+                    }
+                },
+            )
+            .map(|(id, _, _, _)| *id)
+            .collect();
         let legacy_enabled: Vec<i64> = existing
             .iter()
             .filter(|(_, external_id, enabled, definition)| {
@@ -136,7 +163,14 @@ impl Store {
             })
             .map(|(id, _, _, _)| *id)
             .collect();
-        self.write(now, "schedules_initialized", None, json!({"retired_legacy":legacy_enabled}), |tx| {
+        self.write(now, "schedules_initialized", None, json!({"retired_legacy":legacy_enabled,"repaired_invalid_research":invalid_research}), |tx| {
+            for id in &invalid_research {
+                tx.execute(
+                    "UPDATE schedules SET enabled=0,version=CASE WHEN version<2147483647 THEN version+1 ELSE version END WHERE id=?1 AND enabled=1",
+                    [id],
+                )?;
+                event(tx, now, "schedule_repaired", Some(*id), &json!({"reason":"invalid_research_cycle_replaced_on_upgrade"}))?;
+            }
             for id in &legacy_enabled {
                 tx.execute(
                     "UPDATE schedules SET enabled=0,version=CASE WHEN version<2147483647 THEN version+1 ELSE version END WHERE id=?1 AND enabled=1",
@@ -279,5 +313,120 @@ impl Store {
             })?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Settings, DEFAULT_SETTINGS};
+
+    fn seed_legacy_and_invalid(store: &mut Store, now: i64, invalid_id: &str) {
+        let invalid = ScheduleDefinition {
+            id: invalid_id.into(),
+            kind: "research_cycle".into(),
+            format: "short".into(),
+            lane: "market".into(),
+            opportunity: None,
+            hour: 25,
+            minute: 0,
+            weekdays: 127,
+            offset_minutes: 420,
+        };
+        store
+            .write(now, "test_seed", None, json!({}), |tx| {
+                set(
+                    tx,
+                    &ScheduleDefinition {
+                        id: "market-short-1".into(),
+                        kind: "legacy".into(),
+                        format: "short".into(),
+                        lane: "market".into(),
+                        opportunity: None,
+                        hour: 9,
+                        minute: 0,
+                        weekdays: 127,
+                        offset_minutes: 420,
+                    },
+                    now,
+                )?;
+                tx.execute(
+                    "INSERT INTO schedules(external_id,enabled,version,format,lane,hour,minute,weekdays,offset_minutes,activation_at,cursor,definition_json) VALUES(?1,1,1,'short','market',9,0,127,420,?2,?2,?3)",
+                    params![
+                        invalid_id,
+                        now,
+                        serde_json::to_string(
+                            &json!({"schema_version":1,"definition":invalid})
+                        )?
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn enabled(store: &Store, external_id: &str) -> bool {
+        store
+            .read()
+            .query_row(
+                "SELECT enabled FROM schedules WHERE external_id=?1",
+                [external_id],
+                |r| r.get::<_, bool>(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn w8_invalid_research_row_does_not_block_legacy_retirement() {
+        let settings = Settings::parse(DEFAULT_SETTINGS.as_bytes()).unwrap();
+        let now = 1_700_000_000_000;
+        // Invalid row squatting on the seeded id, and under another id.
+        for invalid_id in ["research-cycle", "research-cycle-9"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::open(&dir.path().join("state"), now).unwrap();
+            seed_legacy_and_invalid(&mut store, now, invalid_id);
+            store.initialize_schedules(&settings, now).unwrap();
+            assert!(!enabled(&store, "market-short-1"), "{invalid_id}");
+            assert!(enabled(&store, "research-cycle"), "{invalid_id}");
+            if invalid_id != "research-cycle" {
+                assert!(!enabled(&store, invalid_id), "{invalid_id}");
+            }
+            // The seeded row is a valid research cycle.
+            let definition_json: String = store
+                .read()
+                .query_row(
+                    "SELECT definition_json FROM schedules WHERE external_id='research-cycle'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_str(&definition_json).unwrap();
+            let definition: ScheduleDefinition =
+                serde_json::from_value(value["definition"].clone()).unwrap();
+            assert!(definition.is_research_cycle());
+            definition.validate().unwrap();
+            // Repair was audited.
+            let repaired: i64 = store
+                .read()
+                .query_row(
+                    "SELECT count(*) FROM audit_events WHERE event_type='schedule_repaired'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(repaired, 1, "{invalid_id}");
+            // Idempotent / operator-owned afterwards: a deliberately
+            // re-enabled legacy schedule is not fought.
+            store
+                .read()
+                .execute(
+                    "UPDATE schedules SET enabled=1 WHERE external_id='market-short-1'",
+                    [],
+                )
+                .unwrap();
+            store.initialize_schedules(&settings, now + 1000).unwrap();
+            assert!(enabled(&store, "market-short-1"), "{invalid_id}");
+            assert!(enabled(&store, "research-cycle"), "{invalid_id}");
+        }
     }
 }

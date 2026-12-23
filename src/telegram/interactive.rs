@@ -739,6 +739,10 @@ fn toast_for(result: &Value, applied: &str) -> String {
                 "Not current anymore; nothing was approved.".into()
             }
             Some("REVIEW_TERMINAL") => "This draft is already closed.".into(),
+            Some("REVIEW_EXPIRED") => {
+                "Review window expired (4 hours from delivery); nothing was applied.".into()
+            }
+            Some("NOT_AWAITING_REVIEW") => "Draft is not awaiting review; buttons are off.".into(),
             Some("CLOCK_BLOCKED") => "Blocked: clock problem on the controller.".into(),
             Some("EVIDENCE_NOT_CURRENT") => "Evidence is stale; cannot regenerate from it.".into(),
             Some("UNKNOWN_CANDIDATE") => "That candidate no longer exists.".into(),
@@ -1191,8 +1195,19 @@ fn status_text(
             ctx.provider_name, ctx.provider_model
         )
     };
+    // Stale bot menu (W4) is visible here; it never blocks
+    // poll/send, and its retry is already scheduled.
+    let tg = deliver::state(tx)?;
+    let menu = if tg.menu_stale {
+        format!(
+            "\nBot menu: stale ({}), retry scheduled; commands still work by typing them.",
+            tg.menu_error.as_deref().unwrap_or("unknown error")
+        )
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "Controller: {controller}. Provider: {provider}.\nBudget today: {counted}/{} counted tokens (WIB), {attempts}/{} model attempts (UTC).\nQueue: {awaiting} draft(s) awaiting review, {active_jobs} active job(s).\nNext scheduled cycle: {next}.",
+        "Controller: {controller}. Provider: {provider}.\nBudget today: {counted}/{} counted tokens (WIB), {attempts}/{} model attempts (UTC).\nQueue: {awaiting} draft(s) awaiting review, {active_jobs} active job(s).\nNext scheduled cycle: {next}.{menu}",
         ctx.daily_token_cap, ctx.daily_attempt_cap
     ))
 }

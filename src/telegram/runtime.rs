@@ -63,6 +63,10 @@ impl TelegramRoles {
                 state.setup_blocked = false;
                 state.setup_attempts = 0;
                 state.setup_due = now;
+                // Fresh menu schedule per process; the stale flag
+                // itself clears only on a confirmed assertion (W4).
+                state.menu_attempts = 0;
+                state.menu_due = now;
                 state.poll_blocked = false;
                 state.send_blocked = false;
                 deliver::save_state(tx, &state)
@@ -186,11 +190,19 @@ impl TelegramRoles {
             return Err(StoreError::Conflict);
         }
         match event {
-            ReceiveResult::Setup(Ok(identity)) => {
-                store.telegram_setup(&identity, now)?;
+            ReceiveResult::Setup(Ok(outcome)) => {
+                // Identity/webhook checks passed: verified for
+                // poll/send even when the cosmetic menu leg failed
+                // (W4); the menu error is recorded for retry.
+                store.telegram_setup_with_menu(
+                    &outcome.identity,
+                    outcome.menu_error.as_ref(),
+                    now,
+                )?;
                 self.verified = true;
             }
             ReceiveResult::Setup(Err(error)) => store.telegram_read_failed(&error, true, now)?,
+            ReceiveResult::Menu(result) => store.telegram_menu_result(&result, now)?,
             ReceiveResult::Poll(Ok(batch)) => {
                 let identity = deliver::state(store.read())?
                     .identity
@@ -243,6 +255,17 @@ impl TelegramRoles {
                     .as_ref()
                     .unwrap()
                     .dispatch(ReceiveTask::Setup)?;
+                self.receive_flight = true;
+                progress = true;
+            } else if self.verified && state.menu_stale && now >= state.menu_due {
+                // Menu retry (W4) ahead of the next poll: it is a
+                // short bounded leg, while a poll can long-wait; the
+                // poll follows on the next dispatch. Poll/send are
+                // never gated on the menu state.
+                self.receiver
+                    .as_ref()
+                    .unwrap()
+                    .dispatch(ReceiveTask::Menu)?;
                 self.receive_flight = true;
                 progress = true;
             } else if self.verified

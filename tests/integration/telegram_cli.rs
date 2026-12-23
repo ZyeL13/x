@@ -189,13 +189,61 @@ fn fixture(project: &std::path::Path) -> String {
     copy.text
 }
 
+/// W5: edit/regenerate return the draft to awaiting_delivery; review
+/// actions only apply again once the new package is fully delivered
+/// (awaiting_review). Complete pending sends the way the fixture does.
+fn process_and_deliver(project: &std::path::Path) {
+    let now = chrono::Utc::now();
+    let mut store = Store::open(&project.join("state"), now.timestamp_millis()).unwrap();
+    store
+        .process_commands(now.timestamp_millis(), 100, 20)
+        .unwrap();
+    for index in 0..200 {
+        let pending: i64 = store
+            .read()
+            .query_row(
+                "SELECT count(*) FROM outbox_parts WHERE state='pending'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if pending == 0 {
+            break;
+        }
+        // Advance past send pacing instead of stopping at the first
+        // not-yet-due reserve.
+        let at = now.timestamp_millis() + 60_000 + index * 10_000;
+        let Some(task) = store.reserve_send("synthetic-destination", at).unwrap() else {
+            continue;
+        };
+        let message = SentMessage {
+            message_id: 500 + index,
+            date: now.timestamp(),
+            payload_hash: content_hash(task.payload.as_bytes()),
+        };
+        store
+            .finish_send(
+                &SendEvent {
+                    task,
+                    result: Ok(message),
+                    panicked: false,
+                },
+                at,
+            )
+            .unwrap();
+    }
+}
+
 #[test]
 fn review_edit_regenerate_resend_retry_and_editable_export_use_cli_inbox() {
-    let project = tempfile::tempdir().unwrap();
-    let copy = fixture(project.path());
-    let path = project.path();
+    // W5: edit/regenerate/reject only apply while awaiting_review, so the
+    // approve/replay leg runs on its own fixture draft; the main draft
+    // stays in review for edit/regenerate/reject below.
+    let approve_project = tempfile::tempdir().unwrap();
+    fixture(approve_project.path());
+    let approve_path = approve_project.path();
     succeeds(
-        path,
+        approve_path,
         &[
             "--request-id",
             "approve",
@@ -206,9 +254,9 @@ fn review_edit_regenerate_resend_retry_and_editable_export_use_cli_inbox() {
             "--ready",
         ],
     );
-    succeeds(path, &["run", "--once"]);
+    succeeds(approve_path, &["run", "--once"]);
     assert!(succeeds(
-        path,
+        approve_path,
         &[
             "--request-id",
             "approve",
@@ -220,12 +268,15 @@ fn review_edit_regenerate_resend_retry_and_editable_export_use_cli_inbox() {
         ]
     )
     .contains("Already applied"));
+    let project = tempfile::tempdir().unwrap();
+    let copy = fixture(project.path());
+    let path = project.path();
     let replacement = copy.replace(
         "Gue nyimak catatan ini pelan-pelan.",
         "Gue membaca catatan ini dengan tenang.",
     );
     succeeds(path, &["edit", "1", "--text", &replacement]);
-    succeeds(path, &["run", "--once"]);
+    process_and_deliver(path);
     let exported = succeeds(path, &["export", "--editable", "1"]);
     assert_eq!(exported.trim_end(), replacement);
     let invalid = copy.replace("Gue nyimak catatan ini pelan-pelan.", "Gue beli sekarang.");
@@ -242,7 +293,7 @@ fn review_edit_regenerate_resend_retry_and_editable_export_use_cli_inbox() {
             &invalid,
         ],
     );
-    succeeds(path, &["run", "--once"]);
+    process_and_deliver(path);
     assert_eq!(
         invoke(
             path,
@@ -266,7 +317,7 @@ fn review_edit_regenerate_resend_retry_and_editable_export_use_cli_inbox() {
         path,
         &["review", "1", "--revision", "2", "--edit", &replacement],
     );
-    succeeds(path, &["run", "--once"]);
+    process_and_deliver(path);
     succeeds(
         path,
         &[
@@ -279,7 +330,7 @@ fn review_edit_regenerate_resend_retry_and_editable_export_use_cli_inbox() {
             "--ready",
         ],
     );
-    succeeds(path, &["run", "--once"]);
+    process_and_deliver(path);
     assert_eq!(
         invoke(
             path,
@@ -301,7 +352,7 @@ fn review_edit_regenerate_resend_retry_and_editable_export_use_cli_inbox() {
     // regenerate must not admit a fresh provider-spend job for it
     // (N18), so the replacement is requested while still in review.
     succeeds(path, &["regenerate", "1"]);
-    succeeds(path, &["run", "--once"]);
+    process_and_deliver(path);
     succeeds(
         path,
         &[

@@ -127,6 +127,13 @@ const SPECULATION_MARKERS: &[&str] = &[
     "set to",
     "aims to",
     "hopes to",
+    // W9: future/intent and hidden-motive phrasing is not a verified
+    // present fact ("It will replace...", "going to ship", "the
+    // founder is secretly..."). Bare "will" is matched as a token in
+    // `is_speculation`, not as a substring ("william" must not trip).
+    "going to",
+    "secretly",
+    "behind the scenes",
 ];
 const OPINION_MARKERS: &[&str] = &[
     "i think",
@@ -137,6 +144,44 @@ const OPINION_MARKERS: &[&str] = &[
     "feels like",
     "seems like",
 ];
+/// Phrasing that anchors a sentence to its source. Only an attributed
+/// sentence (or a human-attested summary, where the attestation covers
+/// the whole text) may join the verified claim: the adapter's
+/// "<feed> reported: ..." prefix covers its own sentence only, so a
+/// following unattributed sentence must not ride inside the verified
+/// claim on that prefix (W9).
+const ATTRIBUTION_MARKERS: &[&str] = &[
+    "reported:",
+    "reported ",
+    "according to",
+    "per the ",
+    "announced",
+    "said ",
+    "says ",
+    "published",
+    "confirmed",
+    "stated",
+    "disclosed",
+    "noted that",
+    "wrote that",
+];
+
+fn is_speculation(normalized: &str) -> bool {
+    if SPECULATION_MARKERS.iter().any(|m| normalized.contains(m)) {
+        return true;
+    }
+    // Future auxiliary as a whole token: "will", "it'll", "won't".
+    // A noun use ("the founder's will was read") also demotes; that is
+    // the fail-safe direction for a verified label.
+    normalized.split_whitespace().any(|word| {
+        let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'');
+        word == "will" || word == "won't" || word.ends_with("'ll")
+    })
+}
+
+fn is_attributed(normalized: &str) -> bool {
+    ATTRIBUTION_MARKERS.iter().any(|m| normalized.contains(m))
+}
 
 fn excerpt_sentences(excerpt: &str) -> Vec<String> {
     let mut sentences = Vec::new();
@@ -154,6 +199,40 @@ fn excerpt_sentences(excerpt: &str) -> Vec<String> {
     sentences
 }
 
+/// Sentences of a summary (`what_happened`), including a trailing
+/// fragment with no terminator: the fragment is classified like any
+/// other sentence instead of being dropped from the claims while the
+/// full text entered the brief verbatim (W9). Short fragments
+/// (< 12 chars, e.g. abbreviation debris) are dropped here and, via
+/// the reconstruction in `split_claims_detailed`, from the brief too.
+fn summary_sentences(text: &str) -> Vec<String> {
+    let mut sentences = Vec::new();
+    let mut current = String::new();
+    for c in text.chars() {
+        current.push(c);
+        if matches!(c, '.' | '!' | '?') {
+            let sentence = current.split_whitespace().collect::<Vec<_>>().join(" ");
+            if sentence.chars().count() >= 12 {
+                sentences.push(sentence);
+            }
+            current = String::new();
+        }
+    }
+    let fragment = current.split_whitespace().collect::<Vec<_>>().join(" ");
+    if fragment.chars().count() >= 12 {
+        sentences.push(fragment);
+    }
+    if sentences.is_empty() {
+        // No usable sentence: the whole summary is one claim and still
+        // goes through the marker/attribution split.
+        let whole = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !whole.is_empty() {
+            sentences.push(whole);
+        }
+    }
+    sentences
+}
+
 /// Separate facts from speculation and opinion.
 ///
 /// The verified claim is never a blanket label over `what_happened`:
@@ -164,12 +243,19 @@ fn excerpt_sentences(excerpt: &str) -> Vec<String> {
 /// not as a verified fact anchored only by URL presence. News
 /// summaries are attribution-shaped by the adapter ("<feed> reported:
 /// ..."), so the surviving verified claim asserts only that the
-/// source reported it. Templated kinds (market ledger frames,
-/// catalog entry, Reddit post-exists line) keep one verified claim:
-/// their `what_happened` is generated from bound evidence, not copied
-/// source prose. Neither speculation nor opinion is ever renderable
-/// as fact.
-pub fn split_claims(candidate: &SourceCandidate) -> Result<Vec<Claim>, String> {
+/// source reported it — and only that sentence: a later unattributed
+/// or future-tense sentence is demoted to speculation, never verified
+/// by riding on the first sentence's attribution (W9). Templated
+/// kinds (market ledger frames, catalog entry, Reddit post-exists
+/// line) keep one verified claim: their `what_happened` is generated
+/// from bound evidence, not copied source prose. Neither speculation
+/// nor opinion is ever renderable as fact.
+///
+/// Returns the claims plus the brief's `what_happened` reconstructed
+/// from exactly the summary sentences that were kept in a claim, in
+/// order and within the 500-char bound: no sentence or trailing
+/// fragment enters the evidence verbatim without a claim label.
+fn split_claims_detailed(candidate: &SourceCandidate) -> Result<(Vec<Claim>, String), String> {
     let source_ref = candidate
         .url
         .clone()
@@ -187,9 +273,15 @@ pub fn split_claims(candidate: &SourceCandidate) -> Result<Vec<Claim>, String> {
         candidate.source_kind,
         SourceKind::Market | SourceKind::Opportunity | SourceKind::Reddit
     );
+    // A human attestation covers the whole summary text; a fetched
+    // summary needs per-sentence attribution.
+    let attested = candidate.attested_by.is_some();
     let mut verified_parts: Vec<String> = Vec::new();
     let mut extra_claims: Vec<Claim> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
+    // Summary sentences kept in some claim, in order: the brief's
+    // reconstructed `what_happened`.
+    let mut kept_summary: Vec<String> = Vec::new();
     // `extract_only` sentences (the excerpt) contribute speculation /
     // opinion claims only; a factual-sounding excerpt sentence is not
     // promoted to a verified claim on URL presence alone.
@@ -197,7 +289,8 @@ pub fn split_claims(candidate: &SourceCandidate) -> Result<Vec<Claim>, String> {
                              extract_only: bool,
                              seen: &mut Vec<String>,
                              verified_parts: &mut Vec<String>,
-                             extra_claims: &mut Vec<Claim>| {
+                             extra_claims: &mut Vec<Claim>,
+                             kept_summary: &mut Vec<String>| {
         let normalized = sentence
             .split_whitespace()
             .collect::<Vec<_>>()
@@ -207,20 +300,42 @@ pub fn split_claims(candidate: &SourceCandidate) -> Result<Vec<Claim>, String> {
             return;
         }
         seen.push(normalized.clone());
-        if SPECULATION_MARKERS.iter().any(|m| normalized.contains(m)) {
-            if extra_claims.len() < 3 {
+        // Summary sentences beyond the brief's 500-char bound are
+        // dropped from claims and evidence alike, never truncated
+        // into one but not the other.
+        let kept_chars: usize = kept_summary.iter().map(|s| s.chars().count() + 1).sum();
+        let fits = extract_only || kept_chars + sentence.chars().count() <= 500;
+        if is_speculation(&normalized) {
+            if fits && extra_claims.len() < 3 {
                 extra_claims.push(Claim::speculation(truncate_chars(sentence, 500)));
+                if !extract_only {
+                    kept_summary.push(sentence.to_string());
+                }
             }
         } else if OPINION_MARKERS.iter().any(|m| normalized.contains(m)) {
-            if extra_claims.len() < 3 {
+            if fits && extra_claims.len() < 3 {
                 extra_claims.push(Claim::opinion(truncate_chars(sentence, 500)));
+                if !extract_only {
+                    kept_summary.push(sentence.to_string());
+                }
             }
-        } else if !extract_only {
-            verified_parts.push(sentence.to_string());
+        } else if !extract_only && fits {
+            if attested || is_attributed(&normalized) {
+                verified_parts.push(sentence.to_string());
+                kept_summary.push(sentence.to_string());
+            } else if extra_claims.len() < 3 {
+                // Factual-sounding but unattributed: demoted to
+                // speculation (never renderable as fact) instead of
+                // riding inside the verified claim.
+                extra_claims.push(Claim::speculation(truncate_chars(sentence, 500)));
+                kept_summary.push(sentence.to_string());
+            }
         }
     };
     if templated {
-        verified_parts.push(truncate_chars(&candidate.what_happened, 500));
+        let whole = truncate_chars(&candidate.what_happened, 500);
+        verified_parts.push(whole.clone());
+        kept_summary.push(whole);
         seen.push(
             candidate
                 .what_happened
@@ -230,34 +345,15 @@ pub fn split_claims(candidate: &SourceCandidate) -> Result<Vec<Claim>, String> {
                 .to_ascii_lowercase(),
         );
     } else {
-        let sentences = excerpt_sentences(&candidate.what_happened);
-        if sentences.is_empty() {
-            // No sentence terminator: the whole summary is one claim
-            // and still goes through the marker split.
-            let whole = candidate
-                .what_happened
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            if !whole.is_empty() {
-                classify_sentence(
-                    &whole,
-                    false,
-                    &mut seen,
-                    &mut verified_parts,
-                    &mut extra_claims,
-                );
-            }
-        } else {
-            for sentence in &sentences {
-                classify_sentence(
-                    sentence,
-                    false,
-                    &mut seen,
-                    &mut verified_parts,
-                    &mut extra_claims,
-                );
-            }
+        for sentence in summary_sentences(&candidate.what_happened) {
+            classify_sentence(
+                &sentence,
+                false,
+                &mut seen,
+                &mut verified_parts,
+                &mut extra_claims,
+                &mut kept_summary,
+            );
         }
     }
     for sentence in excerpt_sentences(&candidate.excerpt) {
@@ -267,6 +363,7 @@ pub fn split_claims(candidate: &SourceCandidate) -> Result<Vec<Claim>, String> {
             &mut seen,
             &mut verified_parts,
             &mut extra_claims,
+            &mut kept_summary,
         );
     }
     let mut claims = Vec::new();
@@ -283,7 +380,18 @@ pub fn split_claims(candidate: &SourceCandidate) -> Result<Vec<Claim>, String> {
             "No claim could be separated from what_happened; refusing to label it verified.".into(),
         );
     }
-    Ok(claims)
+    let what_happened = if kept_summary.is_empty() {
+        // Only excerpt claims survived; the evidence text is the first
+        // classified claim, never the raw summary verbatim.
+        truncate_chars(&claims[0].statement, 500)
+    } else {
+        truncate_chars(&kept_summary.join(" "), 500)
+    };
+    Ok((claims, what_happened))
+}
+
+pub fn split_claims(candidate: &SourceCandidate) -> Result<Vec<Claim>, String> {
+    split_claims_detailed(candidate).map(|(claims, _)| claims)
 }
 
 /// Structured angle hint, derived deterministically from the data. Templated
@@ -461,7 +569,7 @@ pub fn build_brief(
     brief_id: String,
     now: DateTime<Utc>,
 ) -> Result<ResearchBrief, Box<Rejection>> {
-    let claims = split_claims(candidate)
+    let (claims, what_happened) = split_claims_detailed(candidate)
         .map_err(|detail| Box::new(Rejection::of(candidate, ReasonCode::Unverified, detail)))?;
     let deadline = freshness_deadline(candidate, config).ok_or_else(|| {
         Box::new(Rejection::of(
@@ -514,7 +622,9 @@ pub fn build_brief(
         observed_at: candidate.observed_at,
         verification_method: candidate.verification_method,
         attested_by: candidate.attested_by.clone(),
-        what_happened: truncate_chars(&candidate.what_happened, 500),
+        // W9: reconstructed from classified sentences, never the raw
+        // summary verbatim (see split_claims_detailed).
+        what_happened,
         why_it_matters: truncate_chars(&candidate.why_it_matters, 300),
         contradiction: contradiction_note(candidate),
         facts: brief_facts(candidate),

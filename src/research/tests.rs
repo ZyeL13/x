@@ -971,3 +971,184 @@ fn example_intake_entries_are_refused_at_collect_and_import() {
     let mut adapter = XManualAdapter { path: trends };
     assert_eq!(adapter.collect(now()).unwrap().candidates.len(), 1);
 }
+
+#[test]
+fn w6_research_fetch_refuses_redirects_and_errors_hide_url_query() {
+    // Honest UA by default, never a spoofed browser.
+    let ua = config().user_agent;
+    assert!(ua.contains("x-alpha"), "{ua}");
+    assert!(!ua.contains("Chrome") && !ua.contains("Mozilla"), "{ua}");
+
+    // A 302 cross-path redirect is not followed: one request only,
+    // surfaced as a per-source HTTP error with no URL/query in it.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let redirect_base = base.clone();
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 1024];
+        loop {
+            let n = socket.read(&mut buffer).unwrap();
+            bytes.extend_from_slice(&buffer[..n]);
+            if n == 0 || bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        write!(
+            socket,
+            "HTTP/1.1 302 Found\r\nLocation: {redirect_base}/target?token=SECRETQUERY\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        drop(socket);
+        // Any followed redirect would arrive immediately; count extras.
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_millis(300);
+        let mut extra = 0;
+        while std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok(_) => extra += 1,
+                Err(_) => thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        let _ = tx.send((String::from_utf8(bytes).unwrap(), extra));
+    });
+    let mut adapter = NewsAdapter {
+        feeds: vec![format!("{base}/feed.xml?token=SECRETQUERY")],
+        limit_per_feed: 10,
+        user_agent: ua.clone(),
+    };
+    let error = adapter.collect(now()).unwrap_err();
+    handle.join().unwrap();
+    let (request, extra) = rx.recv().unwrap();
+    assert_eq!(extra, 0, "redirect must not be followed");
+    assert!(
+        request.to_ascii_lowercase().contains("x-alpha"),
+        "{request}"
+    );
+    assert!(!request.contains("Chrome"), "{request}");
+    assert!(error.message.contains("HTTP 302"), "{}", error.message);
+    assert!(!error.message.contains("SECRETQUERY"), "{}", error.message);
+    assert!(!error.source.contains("SECRETQUERY"), "{}", error.source);
+    assert!(!error.message.contains(&base), "{}", error.message);
+
+    // Unparseable body on a token-bearing feed URL: still no query leak.
+    let (base, _requests, handle) = server(vec![(200, "<html>not a feed</html>".into())]);
+    let mut adapter = NewsAdapter {
+        feeds: vec![format!("{base}/feed.xml?token=SECRETQUERY")],
+        limit_per_feed: 10,
+        user_agent: ua.clone(),
+    };
+    let error = adapter.collect(now()).unwrap_err();
+    handle.join().unwrap();
+    assert!(error.message.contains("unparseable"), "{}", error.message);
+    assert!(!error.message.contains("SECRETQUERY"), "{}", error.message);
+    assert!(!error.source.contains("SECRETQUERY"), "{}", error.source);
+
+    // Direct 200 still collects.
+    let pub_date = (now() - TimeDelta::hours(5)).format("%a, %d %b %Y %H:%M:%S GMT");
+    let body = format!(
+        "<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>Fixture News</title>\
+         <item><title>Release</title><link>https://example.org/model</link>\
+         <pubDate>{pub_date}</pubDate><description>A release happened.</description></item>\
+         </channel></rss>"
+    );
+    let (base, _requests, handle) = server(vec![(200, body)]);
+    let mut adapter = NewsAdapter {
+        feeds: vec![format!("{base}/feed.xml")],
+        limit_per_feed: 10,
+        user_agent: ua,
+    };
+    let outcome = adapter.collect(now()).unwrap();
+    handle.join().unwrap();
+    assert_eq!(outcome.candidates.len(), 1);
+    assert!(outcome.errors.is_empty());
+}
+
+#[test]
+fn w9_unattributed_and_future_sentences_are_not_verified() {
+    let mut item = candidate(
+        SourceKind::News,
+        "Agent framework release",
+        now() - TimeDelta::hours(2),
+    );
+    // Attribution covers sentence 1 only; sentence 2 is future,
+    // sentence 3 hidden-motive, and the trailing fragment has no
+    // terminator. None of them may ride inside the verified claim.
+    item.what_happened = "Fixture News reported: The framework shipped a scheduler. \
+        It will replace every workflow tool. The founder is secretly selling shares. \
+        The release adds a queue"
+        .into();
+    item.excerpt = String::new();
+    let claims = classify::split_claims(&item).unwrap();
+    let verified: Vec<_> = claims
+        .iter()
+        .filter(|c| c.status == ClaimStatus::Verified)
+        .collect();
+    assert_eq!(verified.len(), 1, "{claims:?}");
+    assert!(
+        verified[0].statement.contains("shipped a scheduler"),
+        "{claims:?}"
+    );
+    for banned in ["will replace", "secretly", "adds a queue"] {
+        assert!(!verified[0].statement.contains(banned), "{claims:?}");
+        assert!(
+            claims
+                .iter()
+                .any(|c| c.status == ClaimStatus::Speculation && c.statement.contains(banned)),
+            "{banned}: {claims:?}"
+        );
+    }
+    // Evidence what_happened is exactly the classified sentences, in
+    // order: the fragment is labeled, not verbatim-bypassed.
+    let brief = classify::build_brief(&item, &config(), "20261219", "r-w9".into(), now()).unwrap();
+    assert_eq!(
+        brief.what_happened,
+        "Fixture News reported: The framework shipped a scheduler. \
+         It will replace every workflow tool. The founder is secretly selling shares. \
+         The release adds a queue"
+    );
+
+    // Legitimate attributed factual sentences still verify, including
+    // a second sentence with its own attribution.
+    item.what_happened = "Fixture News reported: The framework shipped a scheduler. \
+        The team announced a queue release."
+        .into();
+    let claims = classify::split_claims(&item).unwrap();
+    let verified: Vec<_> = claims
+        .iter()
+        .filter(|c| c.status == ClaimStatus::Verified)
+        .collect();
+    assert_eq!(verified.len(), 1, "{claims:?}");
+    assert!(
+        verified[0].statement.contains("shipped a scheduler"),
+        "{claims:?}"
+    );
+    assert!(
+        verified[0].statement.contains("announced a queue"),
+        "{claims:?}"
+    );
+    assert!(
+        claims.iter().all(|c| c.status == ClaimStatus::Verified),
+        "{claims:?}"
+    );
+
+    // Human-attested summaries: the attestation covers the whole text.
+    let mut attested = candidate(
+        SourceKind::Observation,
+        "Warehouse scanner",
+        now() - TimeDelta::hours(2),
+    );
+    attested.attested_by = Some("zyel".into());
+    attested.what_happened =
+        "The scanner jammed twice on the night shift. The queue backed up to the gate.".into();
+    attested.excerpt = String::new();
+    let claims = classify::split_claims(&attested).unwrap();
+    assert_eq!(claims.len(), 1, "{claims:?}");
+    assert_eq!(claims[0].status, ClaimStatus::Verified);
+    assert!(claims[0].statement.contains("backed up"), "{claims:?}");
+}

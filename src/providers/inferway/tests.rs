@@ -650,3 +650,123 @@ fn http_transport_does_not_follow_redirects() {
     assert!(sent.starts_with("POST /chat/completions"), "{sent}");
     assert!(!second, "redirect target must never be contacted");
 }
+
+#[test]
+fn w1_cost_anywhere_arms_billing_even_when_candidate_not_retained() {
+    // W1: a positive/unparseable cost must arm+persist the billing
+    // block regardless of model match, choices, nesting, or status.
+    // Persistence rides on FreeTierIneligible or a retained positive
+    // reported cost (what provider_billing_blocked re-arms from).
+    let quota_envelope = |mut value: Value| {
+        value["error"] = json!({"code": "quota_exceeded", "message": "quota"});
+        value
+    };
+    let mut cases: Vec<(u16, Value)> = Vec::new();
+    // 429 + quota + top-level cost, model mismatch.
+    let mut value = quota_envelope(good_value());
+    value["model"] = json!("some/other-model");
+    value["cost_usd"] = json!(0.25);
+    cases.push((429, value));
+    // 429 + quota + top-level cost, no choices.
+    let mut value = quota_envelope(good_value());
+    value["choices"] = json!([]);
+    value["cost_usd"] = json!(0.25);
+    cases.push((429, value));
+    // 429 + quota + usage-nested cost, model mismatch.
+    let mut value = quota_envelope(good_value());
+    value["model"] = json!("some/other-model");
+    value["usage"]["cost_usd"] = json!(0.25);
+    cases.push((429, value));
+    // 429 + quota + unparseable cost, no choices.
+    let mut value = quota_envelope(good_value());
+    value["choices"] = json!([]);
+    value["cost_usd"] = json!("not-money");
+    cases.push((429, value));
+    // 429 + quota + unparseable usage cost, matching model+choice:
+    // the retained candidate cannot carry it, so it must not be lost.
+    let mut value = quota_envelope(good_value());
+    value["usage"]["cost_usd"] = json!(-1);
+    cases.push((429, value));
+    // 200 + usage-nested positive cost (was accepted, reported None).
+    let mut value = good_value();
+    value["usage"]["cost_usd"] = json!(0.25);
+    cases.push((200, value));
+    // 200 + top-level zero but usage positive: any location arms.
+    let mut value = good_value();
+    value["cost_usd"] = json!(0);
+    value["usage"]["cost_usd"] = json!("0.25");
+    cases.push((200, value));
+    // 200 + no choices + positive cost.
+    let mut value = good_value();
+    value["choices"] = json!([]);
+    value["cost_usd"] = json!(0.25);
+    cases.push((200, value));
+    // 200 + model mismatch + unparseable usage cost.
+    let mut value = good_value();
+    value["model"] = json!("some/other-model");
+    value["usage"]["cost_usd"] = json!("not-money");
+    cases.push((200, value));
+    // 503 + positive cost with neither model nor choices fields.
+    cases.push((
+        503,
+        json!({"error": {"code": "service_unavailable"}, "cost_usd": 0.25}),
+    ));
+    for (status, value) in cases {
+        let (mut adapter, _clock) = primed(vec![Ok(reply(status, &body_of(&value)))], 0);
+        let error = adapter.complete(&request()).unwrap_err();
+        let persists = error.code == ProviderCode::FreeTierIneligible
+            || error
+                .received
+                .as_deref()
+                .and_then(|received| received.reported_cost_usd)
+                .is_some_and(|cost| cost > rust_decimal::Decimal::ZERO);
+        assert!(persists, "status {status} body {value}: {error:?}");
+        let quota = adapter.quota_status().unwrap();
+        assert_eq!(
+            quota.free_eligibility,
+            FreeEligibility::Ineligible,
+            "status {status} body {value}"
+        );
+        assert!(!quota.generation_ready(), "status {status} body {value}");
+    }
+    // Control: zero cost everywhere does not arm; quota stays quota.
+    let mut value = quota_envelope(good_value());
+    value["model"] = json!("some/other-model");
+    value["cost_usd"] = json!(0);
+    value["usage"]["cost_usd"] = json!("0.00");
+    let (mut adapter, _clock) = primed(vec![Ok(reply(429, &body_of(&value)))], 0);
+    let error = adapter.complete(&request()).unwrap_err();
+    assert_eq!(error.code, ProviderCode::DailyQuota);
+    assert_eq!(
+        adapter.quota_status().unwrap().free_eligibility,
+        FreeEligibility::Eligible
+    );
+    // Control: absent cost on 200 usage stays a free candidate, and a
+    // zero usage cost is reported as zero, not dropped.
+    let mut value = good_value();
+    value["usage"]["cost_usd"] = json!(0);
+    let (mut adapter, _clock) = primed(vec![Ok(reply(200, &body_of(&value)))], 0);
+    let response = adapter.complete(&request()).unwrap();
+    assert_eq!(
+        response.reported_cost_usd,
+        Some(rust_decimal::Decimal::ZERO)
+    );
+    // Control: matching model+choice on 429 keeps its classification;
+    // the retained positive cost arms+persist as before.
+    let mut value = quota_envelope(good_value());
+    value["usage"]["cost_usd"] = json!(0.25);
+    let (mut adapter, _clock) = primed(vec![Ok(reply(429, &body_of(&value)))], 0);
+    let error = adapter.complete(&request()).unwrap_err();
+    assert_eq!(error.code, ProviderCode::DailyQuota);
+    assert_eq!(
+        error
+            .received
+            .as_deref()
+            .and_then(|received| received.reported_cost_usd),
+        Some(rust_decimal::Decimal::new(25, 2))
+    );
+    assert_eq!(
+        adapter.quota_status().unwrap().free_eligibility,
+        FreeEligibility::Ineligible
+    );
+}

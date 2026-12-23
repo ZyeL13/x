@@ -148,7 +148,9 @@ impl Inferway {
     /// Arm the fail-closed block from any observed error, whichever call
     /// surfaced it (completion or the capabilities GET inside it). A
     /// positive reported cost on a retained candidate is a billing signal
-    /// even when the error itself classified as something else.
+    /// even when the error itself classified as something else; a cost
+    /// signal no candidate could carry arrives already reclassified as
+    /// FreeTierIneligible (W1).
     fn note_error_block(&mut self, error: &ProviderError, now: DateTime<Utc>) {
         let positive_cost = error
             .received
@@ -293,15 +295,37 @@ impl Inferway {
             self.settings.http.completion_max_bytes,
         )?;
         let envelope = error_envelope(&reply.body);
+        // W1: a cost signal on the metadata wire is a billing signal
+        // too, whatever the status; there is no retained candidate
+        // here to carry it, so it reclassifies to FreeTierIneligible.
+        let billing = cost_signal(&reply.body).is_billing();
         if reply.body_failure.is_some() || !(200..300).contains(&reply.status) || envelope.is_some()
         {
-            let error = if reply.body_failure.is_some() {
+            let mut error = if reply.body_failure.is_some() {
                 self.body_failure_error(&reply, envelope.as_deref())
             } else {
                 self.response_error(&reply, envelope.as_deref())
             };
+            if billing {
+                error.category = ProviderCategory::Authentication;
+                error.code = ProviderCode::FreeTierIneligible;
+            }
             // A billing/quota signal on the metadata GET arms the same
             // fail-closed block as one on a completion.
+            self.note_error_block(&error, self.clock.now_utc());
+            return Err(error);
+        }
+        if billing {
+            let mut error = provider_error(
+                ProviderCategory::Authentication,
+                ProviderCode::FreeTierIneligible,
+                DeliveryCertainty::ResponseReceived,
+            );
+            error.http_status = Some(reply.status);
+            error.provider_request_id = self.safe_id(reply.headers.get("x-request-id"));
+            error.diagnostic = PrivateBytes::new(
+                structure_diagnostic(&reply.body, self.key.expose()).into_bytes(),
+            );
             self.note_error_block(&error, self.clock.now_utc());
             return Err(error);
         }
@@ -647,6 +671,8 @@ struct UsageWire {
     total_tokens: Option<u64>,
     #[serde(default)]
     completion_tokens_details: Option<CompletionDetailsWire>,
+    #[serde(default)]
+    cost_usd: Option<Value>,
 }
 #[derive(Debug, Deserialize)]
 struct CompletionDetailsWire {
@@ -665,6 +691,11 @@ impl Inferway {
         // (late-commit keepalives); an error envelope can then arrive inside
         // a 200 body. Classify it before looking for choices.
         let envelope = error_envelope(&reply.body);
+        // W1: scan the raw wire for a cost signal (top-level or
+        // usage-nested) before any model/choices retention decision,
+        // so a positive/unparseable cost is never lost when the
+        // candidate is not retained.
+        let billing = cost_signal(&reply.body).is_billing();
         if reply.body_failure.is_some() || !(200..300).contains(&reply.status) || envelope.is_some()
         {
             let mut error = if reply.body_failure.is_some() {
@@ -681,14 +712,35 @@ impl Inferway {
                     }
                 }
             }
+            if billing && !carries_positive_cost(&error) {
+                // The retained candidate (if any) cannot carry this
+                // signal (model mismatch, no choices, or an
+                // unparseable cost), so reclassify: FreeTierIneligible
+                // is what arms the in-memory block and what
+                // provider_billing_blocked re-arms from after restart.
+                // A retained positive cost keeps the original
+                // classification, as before.
+                error.category = ProviderCategory::Authentication;
+                error.code = ProviderCode::FreeTierIneligible;
+            }
             return Err(error);
         }
-        let wire: CompletionWire = serde_json::from_slice(&reply.body)
-            .map_err(|_| malformed(reply, "Inferway completion JSON was malformed."))?;
-        let choice = wire
-            .choices
-            .first()
-            .ok_or_else(|| malformed(reply, "Inferway completion had no choices."))?;
+        let wire: CompletionWire = serde_json::from_slice(&reply.body).map_err(|_| {
+            let mut error = malformed(reply, "Inferway completion JSON was malformed.");
+            if billing {
+                error.category = ProviderCategory::Authentication;
+                error.code = ProviderCode::FreeTierIneligible;
+            }
+            error
+        })?;
+        let choice = wire.choices.first().ok_or_else(|| {
+            let mut error = malformed(reply, "Inferway completion had no choices.");
+            if billing {
+                error.category = ProviderCategory::Authentication;
+                error.code = ProviderCode::FreeTierIneligible;
+            }
+            error
+        })?;
         let candidate = self.candidate(reply, &wire, choice, effective, requested);
         let received = |category, code| {
             let mut error = provider_error(category, code, DeliveryCertainty::ResponseReceived);
@@ -699,13 +751,10 @@ impl Inferway {
         // A positive reported cost on a 200 is a billing signal: the free
         // proof is void and the candidate must never become a draft. An
         // unparseable/negative/out-of-magnitude cost cannot prove free
-        // either, so it fails closed the same way.
-        let cost_is_free = match wire.cost_usd.as_ref().map(money) {
-            None | Some(Ok(None)) => true,
-            Some(Ok(Some(cost))) => cost == rust_decimal::Decimal::ZERO,
-            Some(Err(())) => false,
-        };
-        if !cost_is_free {
+        // either, so it fails closed the same way. Top-level and
+        // usage-nested costs both count (W1); zero/absent/null in both
+        // places is the only free shape.
+        if billing {
             return Err(received(
                 ProviderCategory::Authentication,
                 ProviderCode::FreeTierIneligible,
@@ -848,10 +897,7 @@ impl Inferway {
                     .and_then(|usage| usage.completion_tokens_details.as_ref())
                     .and_then(|details| details.reasoning_tokens),
             },
-            reported_cost_usd: wire
-                .cost_usd
-                .as_ref()
-                .and_then(|value| money(value).ok().flatten()),
+            reported_cost_usd: reported_cost(wire),
             estimated_cost_usd: None,
             elapsed: reply.elapsed,
             effective_output_tokens: effective,
@@ -1012,6 +1058,79 @@ fn parse_reset(value: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(value)
         .ok()
         .map(|at| at.with_timezone(&Utc))
+}
+
+/// Billing signal carried by a wire body (W1): a parseable positive
+/// cost, or an unparseable one (non-numeric, negative, out of
+/// magnitude), at the top level or nested under `usage`. Absent,
+/// null, and explicit zero in both places are free. Scanned on the
+/// raw JSON so model mismatch, empty/missing choices, and error
+/// statuses cannot drop it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CostSignal {
+    Free,
+    Positive(rust_decimal::Decimal),
+    Unparseable,
+}
+impl CostSignal {
+    fn is_billing(self) -> bool {
+        !matches!(self, Self::Free)
+    }
+}
+fn cost_signal(body: &[u8]) -> CostSignal {
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return CostSignal::Free;
+    };
+    let mut signal = CostSignal::Free;
+    for cost in [
+        value.get("cost_usd"),
+        value.get("usage").and_then(|usage| usage.get("cost_usd")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        match money(cost) {
+            Ok(None) => {}
+            Ok(Some(amount)) if amount > rust_decimal::Decimal::ZERO => {
+                // A parseable positive is the persistable form; it
+                // wins over an unparseable sibling.
+                if !matches!(signal, CostSignal::Positive(existing) if existing >= amount) {
+                    signal = CostSignal::Positive(amount);
+                }
+            }
+            Ok(Some(_)) => {}
+            Err(()) => {
+                if !matches!(signal, CostSignal::Positive(_)) {
+                    signal = CostSignal::Unparseable;
+                }
+            }
+        }
+    }
+    signal
+}
+/// Combined reported cost for a retained candidate: the largest
+/// parseable amount across top-level and usage (the same charge
+/// reported twice is not summed). Unparseable amounts report as
+/// absent here; the caller reclassifies those to FreeTierIneligible
+/// so the signal still arms+persist.
+fn reported_cost(wire: &CompletionWire) -> Option<rust_decimal::Decimal> {
+    [
+        wire.cost_usd.as_ref(),
+        wire.usage
+            .as_ref()
+            .and_then(|usage| usage.cost_usd.as_ref()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|value| money(value).ok().flatten())
+    .max()
+}
+fn carries_positive_cost(error: &ProviderError) -> bool {
+    error
+        .received
+        .as_deref()
+        .and_then(|received| received.reported_cost_usd)
+        .is_some_and(|cost| cost > rust_decimal::Decimal::ZERO)
 }
 
 fn money(value: &Value) -> Result<Option<rust_decimal::Decimal>, ()> {

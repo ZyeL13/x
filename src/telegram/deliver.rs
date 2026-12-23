@@ -62,6 +62,17 @@ pub struct TelegramState {
     pub idle_cursor: bool,
     pub authorized_user: Option<i64>,
     pub authorized_chat: Option<i64>,
+    /// Bot-menu assertion state (W4): a failed menu leg is cosmetic
+    /// and never blocks poll/send; it is recorded here, shown in
+    /// /status, and retried on its own backoff (`menu_due`).
+    #[serde(default)]
+    pub menu_stale: bool,
+    #[serde(default)]
+    pub menu_attempts: u32,
+    #[serde(default)]
+    pub menu_due: i64,
+    #[serde(default)]
+    pub menu_error: Option<String>,
     /// Pending Edit/Reject prompt (interactive bot). Lives in this
     /// existing JSON state: restart-safe until its expiry, no migration.
     #[serde(default)]

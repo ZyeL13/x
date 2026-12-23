@@ -1,6 +1,6 @@
 //! Bounded polling worker; the next request requires a durable controller acknowledgment.
 use super::{
-    client::{Identity, TelegramClient, TelegramError, UpdateBatch},
+    client::{Identity, SetupOutcome, TelegramClient, TelegramError, UpdateBatch},
     deliver::{save_state, state},
 };
 use crate::{
@@ -20,11 +20,17 @@ use std::{
 
 pub enum ReceiveTask {
     Setup,
-    Poll { offset: Option<i64>, once: bool },
+    Poll {
+        offset: Option<i64>,
+        once: bool,
+    },
+    /// Re-assert the bot menu only (W4 retry leg).
+    Menu,
 }
 pub enum ReceiveResult {
-    Setup(Result<Identity, TelegramError>),
+    Setup(Result<SetupOutcome, TelegramError>),
     Poll(Result<UpdateBatch, TelegramError>),
+    Menu(Result<(), TelegramError>),
     Panic,
 }
 pub struct Receiver {
@@ -44,10 +50,11 @@ impl Receiver {
                 while let Ok(task) = tasks.recv() {
                     let result =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match task {
-                            ReceiveTask::Setup => ReceiveResult::Setup(client.setup()),
+                            ReceiveTask::Setup => ReceiveResult::Setup(client.setup_with_menu()),
                             ReceiveTask::Poll { offset, once } => {
                                 ReceiveResult::Poll(client.poll(offset, once))
                             }
+                            ReceiveTask::Menu => ReceiveResult::Menu(client.assert_bot_menu()),
                         }))
                         .unwrap_or(ReceiveResult::Panic);
                     let panicked = matches!(result, ReceiveResult::Panic);
@@ -114,7 +121,19 @@ impl Store {
         )
     }
     pub fn telegram_setup(&mut self, identity: &Identity, now: i64) -> Result<(), StoreError> {
-        self.write(now,"telegram_setup",None,json!({"verified":true,"destination":identity.destination}),|tx|{
+        self.telegram_setup_with_menu(identity, None, now)
+    }
+    /// Record a verified identity. A menu error (W4) is recorded as
+    /// stale-menu state with its own retry due time in the same
+    /// transaction; it never sets `setup_blocked` and never gates
+    /// poll/send, which the identity checks already proved safe.
+    pub fn telegram_setup_with_menu(
+        &mut self,
+        identity: &Identity,
+        menu_error: Option<&TelegramError>,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        self.write(now,"telegram_setup",None,json!({"verified":true,"destination":identity.destination,"menu_stale":menu_error.is_some()}),|tx|{
             let old:Option<i64>=tx.query_row("SELECT bot_id FROM service_state",[],|r|r.get(0))?;
             let mut tg=state(tx)?;
             if old.is_some_and(|id|id!=identity.bot_id){
@@ -122,10 +141,33 @@ impl Store {
                 tx.execute("UPDATE outbox_deliveries SET state='blocked_destination',state_version=state_version+1 WHERE state NOT IN('delivered','canceled','expired')",[])?;
             }
             tx.execute("UPDATE service_state SET bot_id=?1",[identity.bot_id])?;
-            tg.identity=Some(identity.clone());tg.setup_attempts=0;tg.setup_blocked=false;tg.poll_blocked=false;save_state(tx,&tg)?;
+            tg.identity=Some(identity.clone());tg.setup_attempts=0;tg.setup_blocked=false;tg.poll_blocked=false;
+            apply_menu_result(tx,&mut tg,menu_error,now)?;
+            save_state(tx,&tg)?;
             tx.execute("UPDATE outbox_deliveries SET destination_fingerprint=?1,state='pending' WHERE state='blocked_package' AND destination_fingerprint='unconfigured' AND EXISTS(SELECT 1 FROM outbox_parts WHERE delivery_id=outbox_deliveries.id)",[&identity.destination])?;
             Ok(())
         })
+    }
+    /// Record one menu-retry outcome (W4): success clears the
+    /// stale-menu state; failure reschedules on the menu leg's own
+    /// backoff. Neither outcome touches setup/poll/send blocking.
+    pub fn telegram_menu_result(
+        &mut self,
+        result: &Result<(), TelegramError>,
+        now: i64,
+    ) -> Result<(), StoreError> {
+        let menu_error = result.as_ref().err();
+        self.write(
+            now,
+            "telegram_menu",
+            None,
+            json!({"menu_stale":menu_error.is_some(),"code":menu_error.map(|error|error.code)}),
+            |tx| {
+                let mut tg = state(tx)?;
+                apply_menu_result(tx, &mut tg, menu_error, now)?;
+                save_state(tx, &tg)
+            },
+        )
     }
     /// Inbox rows and the replacement cursor commit atomically; IDs need not be contiguous.
     pub fn telegram_batch(
@@ -222,6 +264,55 @@ impl Store {
             save_state(tx,&tg)
         })
     }
+}
+
+/// Fold one bot-menu assertion outcome into the persisted state
+/// (W4). Failure: stale flag + error code recorded, a bounded
+/// failure row kept, retry due on the menu leg's own backoff
+/// (60s, 5m, 15m, then hourly; a server `retry_after` wins when
+/// later) — unbounded attempts, never a block. Success clears it.
+fn apply_menu_result(
+    tx: &rusqlite::Transaction<'_>,
+    tg: &mut super::deliver::TelegramState,
+    menu_error: Option<&TelegramError>,
+    now: i64,
+) -> Result<(), StoreError> {
+    match menu_error {
+        None => {
+            tg.menu_stale = false;
+            tg.menu_attempts = 0;
+            tg.menu_due = 0;
+            tg.menu_error = None;
+            counter(tx, "x_alpha_telegram_menu_total", "outcome=\"success\"", 1)?;
+        }
+        Some(error) => {
+            tx.execute("INSERT INTO telegram_read_failures(at_utc,operation,code,http_status,raw,body_complete,bytes_observed) VALUES(?1,'setMyCommands',?2,?3,?4,?5,?6)",params![now,error.code,error.http_status,error.raw,error.body_complete,error.bytes_observed as i64])?;
+            tg.menu_attempts = tg.menu_attempts.saturating_add(1);
+            let backoff = match tg.menu_attempts {
+                1 => 60_000,
+                2 => 300_000,
+                3 => 900_000,
+                _ => 3_600_000,
+            };
+            let retry_after = error
+                .failure
+                .retry_after
+                .map(|at| at.timestamp_millis())
+                .unwrap_or(0);
+            tg.menu_stale = true;
+            tg.menu_error = Some(error.code.into());
+            tg.menu_due = now.saturating_add(backoff).max(retry_after);
+            event(
+                tx,
+                now,
+                "telegram_menu_retry",
+                None,
+                &json!({"attempts":tg.menu_attempts,"not_before":tg.menu_due,"code":error.code}),
+            )?;
+            counter(tx, "x_alpha_telegram_menu_total", "outcome=\"failed\"", 1)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn authorized_update(
@@ -438,5 +529,57 @@ mod medium_tests {
         let decoded: Value = serde_json::from_slice(&retained).unwrap();
         assert!(!decoded.to_string().contains(&chat.to_string()));
         assert!(!String::from_utf8_lossy(&retained).contains(&escaped));
+    }
+
+    #[test]
+    fn menu_failure_records_stale_state_and_retries_without_blocking_setup() {
+        // W4: identity verified + menu failure must not set
+        // setup_blocked; the stale menu is recorded with its own
+        // backoff, a server retry_after wins when later, and a
+        // later success clears it. Repeated failures never block.
+        let root = tempfile::tempdir().unwrap();
+        let now = fixtures::now().timestamp_millis();
+        let mut store = Store::open(&root.path().join("state"), now).unwrap();
+        let error = TelegramError::new(
+            "REJECTED",
+            FailureKind::Http(400),
+            DeliveryCertainty::ResponseReceived,
+        );
+        store
+            .telegram_setup_with_menu(
+                &Identity {
+                    bot_id: 99,
+                    destination: "synthetic-destination".into(),
+                },
+                Some(&error),
+                now,
+            )
+            .unwrap();
+        let tg = state(store.read()).unwrap();
+        assert!(tg.identity.is_some());
+        assert!(!tg.setup_blocked, "menu failure must not block setup");
+        assert!(!tg.poll_blocked);
+        assert!(tg.menu_stale);
+        assert_eq!(tg.menu_attempts, 1);
+        assert_eq!(tg.menu_due, now + 60_000);
+        assert_eq!(tg.menu_error.as_deref(), Some("REJECTED"));
+        // 429 with a later retry_after: due honors the server.
+        let mut flood = TelegramError::new(
+            "REJECTED",
+            FailureKind::FloodControl,
+            DeliveryCertainty::ResponseReceived,
+        );
+        flood.failure.retry_after = chrono::DateTime::from_timestamp_millis(now + 900_000);
+        store.telegram_menu_result(&Err(flood), now).unwrap();
+        let tg = state(store.read()).unwrap();
+        assert_eq!(tg.menu_attempts, 2);
+        assert_eq!(tg.menu_due, now + 900_000);
+        assert!(!tg.setup_blocked);
+        // Success clears the stale state.
+        store.telegram_menu_result(&Ok(()), now + 900_000).unwrap();
+        let tg = state(store.read()).unwrap();
+        assert!(!tg.menu_stale);
+        assert_eq!(tg.menu_attempts, 0);
+        assert_eq!(tg.menu_error, None);
     }
 }

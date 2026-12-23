@@ -74,7 +74,9 @@ pub struct UpdateBatch {
 
 /// The bot menu, exactly the slash commands the interactive handler
 /// implements (`interactive::parse_command`). Asserted with
-/// `setMyCommands` at setup so a stale BotFather list is replaced.
+/// `setMyCommands` at setup so a stale BotFather list in the scopes
+/// and languages below is replaced (see `assert_bot_menu` for the
+/// exact coverage and its limits).
 pub(crate) const BOT_COMMANDS: [(&str, &str); 4] = [
     (
         "status",
@@ -114,8 +116,16 @@ fn valid_code_entities(text: &str, entities: &Value) -> bool {
 /// Same commands in every scope/language combination.
 pub(crate) const BOT_COMMAND_SCOPES: [Option<&str>; 2] = [None, Some("all_private_chats")];
 pub(crate) const BOT_COMMAND_LANGUAGES: [Option<&str>; 3] = [None, Some("id"), Some("en")];
+/// Scopes whose stale lists are deleted (W7): group scopes must not
+/// advertise commands this bot only serves in the authorized private
+/// chat, and a chat-specific list for that chat would shadow the
+/// asserted `all_private_chats` menu. Deleting the chat scope makes
+/// resolution fall back to the asserted list. The authorized-chat
+/// scope is added at call time (it carries the chat id).
+pub(crate) const BOT_COMMAND_DELETE_SCOPES: [&str; 2] =
+    ["all_group_chats", "all_chat_administrators"];
 
-pub(crate) fn bot_commands_body(scope: Option<&str>, language: Option<&str>) -> Value {
+pub(crate) fn bot_commands_body(scope: Option<Value>, language: Option<&str>) -> Value {
     let mut body = json!({
         "commands": BOT_COMMANDS
             .iter()
@@ -126,12 +136,30 @@ pub(crate) fn bot_commands_body(scope: Option<&str>, language: Option<&str>) -> 
             .collect::<Vec<_>>(),
     });
     if let Some(scope) = scope {
-        body["scope"] = json!({"type": scope});
+        body["scope"] = scope;
     }
     if let Some(language) = language {
         body["language_code"] = json!(language);
     }
     body
+}
+
+pub(crate) fn delete_commands_body(scope: Value, language: Option<&str>) -> Value {
+    let mut body = json!({"scope": scope});
+    if let Some(language) = language {
+        body["language_code"] = json!(language);
+    }
+    body
+}
+
+/// Outcome of a setup whose identity/webhook checks passed. The bot
+/// menu is cosmetic (W4): a menu failure is carried here for the
+/// caller to record and retry on its own schedule instead of
+/// blocking polling/sending, which the identity checks already
+/// proved safe.
+pub struct SetupOutcome {
+    pub identity: Identity,
+    pub menu_error: Option<TelegramError>,
 }
 
 pub(crate) fn safe_error_body(bytes: &[u8]) -> Vec<u8> {
@@ -350,7 +378,22 @@ impl TelegramClient {
         }
         Ok(value["result"].clone())
     }
+    /// Strict setup: identity, private-chat, and webhook checks plus
+    /// the bot-menu assertion; any failure is an error. Kept for
+    /// callers that want all-or-nothing; the controller uses
+    /// `setup_with_menu` so a cosmetic menu failure cannot block
+    /// polling/sending (W4).
     pub fn setup(&self) -> Result<Identity, TelegramError> {
+        let outcome = self.setup_with_menu()?;
+        match outcome.menu_error {
+            Some(error) => Err(error),
+            None => Ok(outcome.identity),
+        }
+    }
+    /// Setup with a degradable menu leg: identity/private-chat/
+    /// webhook failures still error (they gate safety), a menu
+    /// failure returns inside the outcome for recording + retry.
+    pub fn setup_with_menu(&self) -> Result<SetupOutcome, TelegramError> {
         let me = self.request("getMe", json!({}), self.setup_timeout, false)?;
         let bot_id = me["id"]
             .as_i64()
@@ -384,18 +427,37 @@ impl TelegramClient {
                 DeliveryCertainty::ResponseReceived,
             ));
         }
-        // Idempotent: setup runs at every process start until verified,
-        // so the menu is re-asserted on each restart and a stale
-        // BotFather list never survives — in the default scope and in
-        // each language scope a client may resolve first (see
-        // BOT_COMMAND_LANGUAGES). A failure here is a setup failure
-        // like the checks above (transient errors retry with the
-        // existing setup backoff) rather than a silently stale menu.
+        // The menu leg is cosmetic: its failure degrades to a
+        // recorded stale-menu state with its own retry schedule
+        // (W4), never a setup block. Identity/webhook failures
+        // above still block, as they gate safety.
+        Ok(SetupOutcome {
+            identity: Identity {
+                bot_id,
+                destination: self.destination(),
+            },
+            menu_error: self.assert_bot_menu().err(),
+        })
+    }
+    /// Assert the bot menu, idempotently: `setMyCommands` in the
+    /// default and `all_private_chats` scopes, each in the
+    /// none/id/en languages (the 6 combinations a client for this
+    /// operator can resolve first), then `deleteMyCommands` for the
+    /// group/administrator scopes and for the authorized chat
+    /// itself, in the same languages, so a stale chat-specific or
+    /// group list cannot shadow or outlive the asserted menu (W7).
+    /// Coverage limit, stated plainly: language lists outside
+    /// none/id/en and chat-specific lists for other chats cannot be
+    /// enumerated through the Bot API and may survive; they can only
+    /// affect a client resolving exactly that language/chat, and no
+    /// command they advertise gains any authority (the interactive
+    /// handler authorizes every update independently).
+    pub fn assert_bot_menu(&self) -> Result<(), TelegramError> {
         for scope in BOT_COMMAND_SCOPES {
             for language in BOT_COMMAND_LANGUAGES {
                 let commands = self.request(
                     "setMyCommands",
-                    bot_commands_body(scope, language),
+                    bot_commands_body(scope.map(|scope| json!({"type": scope})), language),
                     self.setup_timeout,
                     false,
                 )?;
@@ -408,10 +470,29 @@ impl TelegramClient {
                 }
             }
         }
-        Ok(Identity {
-            bot_id,
-            destination: self.destination(),
-        })
+        let mut delete_scopes: Vec<Value> = BOT_COMMAND_DELETE_SCOPES
+            .iter()
+            .map(|scope| json!({"type": scope}))
+            .collect();
+        delete_scopes.push(json!({"type": "chat", "chat_id": self.secrets.chat}));
+        for scope in delete_scopes {
+            for language in BOT_COMMAND_LANGUAGES {
+                let deleted = self.request(
+                    "deleteMyCommands",
+                    delete_commands_body(scope.clone(), language),
+                    self.setup_timeout,
+                    false,
+                )?;
+                if deleted != true {
+                    return Err(TelegramError::new(
+                        "COMMANDS_UNCONFIRMED",
+                        FailureKind::MalformedResponse,
+                        DeliveryCertainty::ResponseReceived,
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
     pub fn send(&self, text: &str) -> Result<SentMessage, TelegramError> {
         self.send_or_edit(text, None, None, None, None)

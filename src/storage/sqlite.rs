@@ -406,11 +406,27 @@ impl Store {
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
         for (request_json, response_json) in rows {
-            let request: Value = serde_json::from_str(&request_json)?;
+            // W3: an unparseable record (e.g. 200-deep nesting past
+            // serde_json's recursion limit) must fail closed as
+            // blocked, never propagate Payload into a startup crash
+            // loop. An unparseable request cannot prove it belongs to
+            // another model, so it blocks too; a parseable request for
+            // another model is skipped without parsing its response.
+            let Ok(request) = serde_json::from_str::<Value>(&request_json) else {
+                return Ok(true);
+            };
             if request["request"]["selected_model"].as_str() != Some(model) {
                 continue;
             }
-            let value: Value = serde_json::from_str(&response_json)?;
+            let Ok(value) = serde_json::from_str::<Value>(&response_json) else {
+                return Ok(true);
+            };
+            if value["schema_version"].as_u64() != Some(1) {
+                // Not the wrapper production writes: untrustworthy
+                // latest record, fail closed. (Extra keys are fine:
+                // validation_checkpoint is json_set into this wrapper.)
+                return Ok(true);
+            }
             let Ok(received) = serde_json::from_value::<ReceivedAttempt>(value["received"].clone())
             else {
                 // Latest record for this model cannot be read: fail
@@ -1091,5 +1107,52 @@ pub(crate) mod medium_tests {
             store.provider_tokens_today("inferway", &day).unwrap(),
             i64::MAX as u64
         );
+    }
+
+    #[test]
+    fn w3_provider_billing_blocked_unparseable_latest_record_fails_closed() {
+        // W3: a deep-nested (200-deep) response_json on the newest
+        // model attempt made provider_billing_blocked return
+        // Err(Payload), crash-looping startup. Unparseable latest
+        // record for the model must be Ok(true) blocked.
+        let root = tempfile::tempdir().unwrap();
+        let now = 1_797_390_000_000;
+        let store = Store::open(&root.path().join("state"), now).unwrap();
+        let model = "qwen/qwen4-35b-a3b-uncensored";
+        let request = |selected: &str| {
+            json!({"schema_version":1,"request":{"selected_model":selected}}).to_string()
+        };
+        let free = serde_json::to_string(&json!({
+            "schema_version": 1,
+            "received": ReceivedAttempt::Error(ProviderError::new(
+                ProviderCategory::TransientService,
+                ProviderCode::TransientService,
+                DeliveryCertainty::ResponseReceived,
+            )),
+        }))
+        .unwrap();
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        let insert = |request_json: &str, response_json: &str| {
+            store
+                .read()
+                .execute(
+                    "INSERT INTO attempts(operation,expected_version,request_hash,request_json,started_at,outcome,response_json) VALUES('model',1,'hash',?1,?2,'received',?3)",
+                    params![request_json, now, response_json],
+                )
+                .unwrap();
+        };
+        // Control: latest free record for the model clears the block.
+        insert(&request(model), &free);
+        assert!(!store.provider_billing_blocked(model).unwrap());
+        // Another model's deep-nested record is skipped, not parsed.
+        insert(&request("other/model"), &deep);
+        assert!(!store.provider_billing_blocked(model).unwrap());
+        // Deep-nested latest record for the model: blocked, no error.
+        insert(&request(model), &deep);
+        assert!(store.provider_billing_blocked(model).unwrap());
+        // Unparseable request_json cannot prove it is another model's
+        // record, so it also fails closed instead of erroring.
+        insert(&deep, &free);
+        assert!(store.provider_billing_blocked(model).unwrap());
     }
 }

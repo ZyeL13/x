@@ -117,21 +117,22 @@ fn item_blocks(body: &str) -> Option<Vec<&str>> {
 
 fn parse_feed(
     body: &[u8],
-    feed_url: &str,
     limit: usize,
     now: DateTime<Utc>,
 ) -> Result<Vec<SourceCandidate>, String> {
     let text = String::from_utf8_lossy(body);
-    let blocks = item_blocks(&text).ok_or_else(|| format!("unparseable RSS feed at {feed_url}"))?;
+    // W6: errors and fallbacks never embed the feed URL/query.
+    let blocks = item_blocks(&text).ok_or_else(|| "unparseable RSS feed".to_string())?;
     // Bounded: a huge channel title must not become an uncapped
     // source_name that blows every Persona prompt until the feed
-    // changes.
+    // changes. The fallback is a generic label, never the feed URL
+    // (which may carry a query token into briefs and prompts).
     let channel_title = truncate_chars(
         &text
             .find("<channel")
             .and_then(|at| tag_text(&text[at..], "title"))
             .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| feed_url.to_string()),
+            .unwrap_or_else(|| "news feed".to_string()),
         120,
     );
     let mut candidates = Vec::new();
@@ -172,14 +173,16 @@ impl SourceAdapter for NewsAdapter {
     }
     fn collect(&mut self, now: DateTime<Utc>) -> Result<CollectOutcome, SourceError> {
         let mut outcome = CollectOutcome::default();
-        for feed in &self.feeds {
+        for (index, feed) in self.feeds.iter().enumerate() {
             let fetched = bounded_get(feed, &self.user_agent)
-                .and_then(|body| parse_feed(&body, feed, self.limit_per_feed, now));
+                .and_then(|body| parse_feed(&body, self.limit_per_feed, now));
             match fetched {
                 Ok(mut candidates) => outcome.candidates.append(&mut candidates),
-                Err(message) => outcome
-                    .errors
-                    .push(SourceError::new(format!("news:{feed}"), message)),
+                // W6: label by position, never by URL/query.
+                Err(message) => outcome.errors.push(SourceError::new(
+                    format!("news:feed-{}", index + 1),
+                    message,
+                )),
             }
         }
         if outcome.candidates.is_empty() && !outcome.errors.is_empty() {

@@ -677,6 +677,43 @@ fn n15_one_unrepairable_candidate_does_not_block_plan_repair() {
 }
 
 #[test]
+fn w10_pe_facts_only_plan_gets_bounded_repair() {
+    // Every candidate names a frame that does not belong to its brief:
+    // the only failures are PE-FACTS (frame choice), which a rewrite
+    // can fix, so the bounded repair must be offered (W10; the
+    // repairable() doc comment always said so).
+    let mut plan = golden_plan();
+    for candidate in &mut plan.candidates {
+        candidate.factual_frame_id = Some("nope.frame".into());
+    }
+    // c5 is Category::D (wisdom), which would also trip PE-CATEGORY
+    // for naming a frame; keep the failure PE-FACTS-only.
+    plan.candidates[4].category = Category::B;
+    let evaluation = evaluate_plan(&plan);
+    assert!(evaluation.chosen_candidate_id.is_none());
+    for candidate in &evaluation.candidates {
+        assert!(
+            !candidate.report.passed,
+            "{}",
+            candidate.candidate.candidate_id
+        );
+        assert!(
+            candidate
+                .report
+                .violations
+                .iter()
+                .all(|v| v.rule_id == "PE-FACTS"),
+            "{}: {:?}",
+            candidate.candidate.candidate_id,
+            candidate.report.violations
+        );
+    }
+    assert!(evaluation.repairable, "{:?}", evaluation.repair_errors);
+    // Truly unrepairable classes (PE-DUPLICATE, PE-CURRENT) still veto:
+    // covered by repair_bound_logic above.
+}
+
+#[test]
 fn policy_false_positives_may_march_one_single() {
     for commentary in [
         "The one that survives may keep the single quiet menu.",

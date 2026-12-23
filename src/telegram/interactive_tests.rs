@@ -682,6 +682,18 @@ fn commands_status_queue_and_cycle_gates() {
     assert!(status.contains("0/100000 counted tokens"), "{status}");
     assert!(status.contains("1 draft(s) awaiting review"), "{status}");
     assert!(status.contains("Next scheduled cycle:"), "{status}");
+    assert!(!status.contains("Bot menu: stale"), "{status}");
+    // W4: a recorded stale menu is visible in /status.
+    store
+        .read()
+        .execute(
+            "UPDATE service_state SET telegram_json=json_set(telegram_json,'$.menu_stale',json('true'),'$.menu_error','REJECTED')",
+            [],
+        )
+        .unwrap();
+    let outbound = message(&mut store, 20, "/status", now());
+    let status = replies(&outbound)[0].clone();
+    assert!(status.contains("Bot menu: stale (REJECTED)"), "{status}");
     let outbound = message(&mut store, 2, "/queue", now());
     assert!(replies(&outbound)[0].contains("Draft 1 revision 1"));
     // Readiness blocks /cycle with a plain reason; nothing admitted.

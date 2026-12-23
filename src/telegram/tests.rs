@@ -2,6 +2,7 @@ use super::{
     client::{Identity, TelegramClient, UpdateBatch},
     deliver::{self, SendEvent},
     review::{self, Action, ReviewRequest},
+    runtime::TelegramRoles,
 };
 use crate::{
     app::{phase5_tests as p5, recovery},
@@ -113,7 +114,9 @@ impl Server {
                                     json!({"id":12345,"type":"private"})
                                 } else if path.ends_with("getWebhookInfo") {
                                     json!({"url":""})
-                                } else if path.ends_with("setMyCommands") {
+                                } else if path.ends_with("setMyCommands")
+                                    || path.ends_with("deleteMyCommands")
+                                {
                                     json!(true)
                                 } else if path.ends_with("getUpdates") {
                                     if body["offset"] == 101 {
@@ -213,6 +216,15 @@ fn run_send(store: &mut Store, client: &TelegramClient, at: i64) -> i64 {
         )
         .unwrap();
     id
+}
+/// Simulate completed package delivery: review actions in apply
+/// require awaiting_review inside the review window (W5), so tests
+/// of edit/reject/regenerate mechanics start from that lifecycle.
+fn awaiting_review(store: &Store) {
+    store
+        .read()
+        .execute("UPDATE drafts SET lifecycle='awaiting_review'", [])
+        .unwrap();
 }
 fn scalar(c: &Store, query: &str) -> i64 {
     c.read().query_row(query, [], |r| r.get(0)).unwrap()
@@ -478,6 +490,7 @@ fn flood_control_uses_larger_server_minimum_plus_one_second_without_sleeping() {
 #[test]
 fn human_short_edits_use_existing_validator_preserve_failures_and_reset_review() {
     let (_dir, mut store, _clock) = ready_store("short");
+    awaiting_review(&store);
     let copy: String = store
         .read()
         .query_row("SELECT copy FROM short_revisions", [], |r| r.get(0))
@@ -711,6 +724,7 @@ fn idle_cursor_accepts_lower_random_update_ids_without_replaying_old_actions() {
 #[test]
 fn article_editable_roundtrip_and_invalid_facts_retain_original_current_revision() {
     let (_dir, mut store, _clock) = ready_store("article");
+    awaiting_review(&store);
     let raw = crate::storage::export::editable(store.directory(), 1, 1).unwrap();
     assert!(raw.starts_with("# "));
     assert!(raw.contains("## Penutup"));
@@ -746,6 +760,7 @@ fn article_editable_roundtrip_and_invalid_facts_retain_original_current_revision
 #[test]
 fn regeneration_retains_original_and_reservations_obey_existing_model_limits() {
     let (_dir, mut store, _clock) = ready_store("short");
+    awaiting_review(&store);
     let original = scalar(
         &store,
         "SELECT count(*) FROM attempts WHERE operation='model'",
@@ -839,17 +854,20 @@ fn missing_credentials_do_not_block_local_commands_and_errors_redact_secrets() {
     assert!(!String::from_utf8_lossy(&error.raw).contains("TEST_TOKEN"));
     server.handle.join().unwrap();
     let (_dir, mut store, _clock) = ready_store("short");
-    assert_eq!(
-        action(
-            &mut store,
-            &Action::Reject {
-                reason: "Human declines the wording.".into()
-            },
-            1,
-            "reject"
-        )["state"],
-        "rejected"
+    // Local command processing is not blocked by missing Telegram
+    // credentials: the command is decided and recorded. The draft
+    // never reached awaiting_review (no delivery without Telegram),
+    // so the W5 gate in apply rejects the disposition itself.
+    let result = action(
+        &mut store,
+        &Action::Reject {
+            reason: "Human declines the wording.".into(),
+        },
+        1,
+        "reject",
     );
+    assert_eq!(result["status"], "rejected");
+    assert_eq!(result["reason"], "NOT_AWAITING_REVIEW");
     assert_eq!(
         scalar(
             &store,
@@ -1157,8 +1175,10 @@ fn startup_setup_verifies_private_chat_and_blocks_webhook_without_mutating_it() 
         }
         if ok {
             // One setMyCommands per scope/language combination
-            // (default + all_private_chats, each in none/id/en).
-            for _ in 0..6 {
+            // (default + all_private_chats, each in none/id/en),
+            // then deleteMyCommands for the group/administrator/
+            // authorized-chat scopes in the same languages (W7).
+            for _ in 0..15 {
                 script.push(Response::Json(200, json!({"ok":true,"result":true}), None));
             }
         }
@@ -1215,8 +1235,36 @@ fn startup_setup_verifies_private_chat_and_blocks_webhook_without_mutating_it() 
                 let description = command["description"].as_str().unwrap();
                 assert!(!description.is_empty() && description.chars().count() <= 256);
             }
+            // W7: stale group/administrator/chat-specific lists are
+            // deleted in the same languages, after the assertion.
+            let deletes: Vec<&Value> = requests
+                .iter()
+                .filter(|(path, _)| path.ends_with("deleteMyCommands"))
+                .map(|(_, body)| body)
+                .collect();
+            assert_eq!(deletes.len(), 9);
+            assert_eq!(deletes[0], &json!({"scope": {"type": "all_group_chats"}}));
+            assert_eq!(
+                deletes[1],
+                &json!({"scope": {"type": "all_group_chats"}, "language_code": "id"})
+            );
+            assert_eq!(
+                deletes[3],
+                &json!({"scope": {"type": "all_chat_administrators"}})
+            );
+            assert_eq!(
+                deletes[6],
+                &json!({"scope": {"type": "chat", "chat_id": 12345}})
+            );
+            assert_eq!(
+                deletes[8],
+                &json!({"scope": {"type": "chat", "chat_id": 12345}, "language_code": "en"})
+            );
         } else {
             assert!(menu.is_empty());
+            assert!(requests
+                .iter()
+                .all(|(path, _)| !path.ends_with("deleteMyCommands")));
         }
     }
 }
@@ -1280,6 +1328,82 @@ fn setup_fails_when_a_language_scoped_bot_menu_is_not_confirmed() {
     let requests = server.requests.lock().unwrap();
     assert_eq!(requests.len(), 5);
     assert_eq!(requests[4].1["language_code"], "id");
+}
+
+#[test]
+fn menu_failure_at_setup_still_polls_and_menu_retries_on_its_own_schedule() {
+    // W4: getMe/getChat/getWebhookInfo succeed, setMyCommands
+    // 400s. Polling must proceed (verified), the stale menu is
+    // recorded, and at its due time the menu leg retries alone
+    // (6 set + 9 delete) and clears.
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(TestClock::new(fixtures::now()));
+    let mut script = vec![
+        Response::Json(
+            200,
+            json!({"ok":true,"result":{"id":99,"is_bot":true}}),
+            None,
+        ),
+        Response::Json(
+            200,
+            json!({"ok":true,"result":{"id":12345,"type":"private"}}),
+            None,
+        ),
+        Response::Json(200, json!({"ok":true,"result":{"url":""}}), None),
+        Response::Json(
+            400,
+            json!({"ok":false,"error_code":400,"description":"Bad Request"}),
+            None,
+        ),
+        // Poll proceeds despite the stale menu.
+        Response::Json(200, json!({"ok":true,"result":[]}), None),
+    ];
+    for _ in 0..15 {
+        script.push(Response::Json(200, json!({"ok":true,"result":true}), None));
+    }
+    let server = Server::new(script);
+    let client = server.client(clock);
+    let mut store = Store::open(&dir.path().join("state"), now()).unwrap();
+    let mut roles = TelegramRoles::start(client, 12345, &mut store, now()).unwrap();
+    // Setup dispatch + completion.
+    assert!(roles.dispatch(&mut store, now(), false).unwrap());
+    roles.wait_for_test(&mut store, now()).unwrap();
+    let tg = deliver::state(store.read()).unwrap();
+    assert!(tg.identity.is_some(), "identity verified despite menu 400");
+    assert!(!tg.setup_blocked);
+    assert!(tg.menu_stale);
+    assert_eq!(tg.menu_due, now() + 60_000);
+    // Poll dispatch (menu not yet due) + completion.
+    assert!(roles.dispatch(&mut store, now(), false).unwrap());
+    roles.wait_for_test(&mut store, now()).unwrap();
+    let tg = deliver::state(store.read()).unwrap();
+    assert_eq!(tg.last_poll.as_deref(), Some("success"));
+    assert!(tg.menu_stale, "menu still stale until its retry");
+    // At menu due time the menu leg retries and clears.
+    assert!(roles.dispatch(&mut store, now() + 60_000, false).unwrap());
+    roles.wait_for_test(&mut store, now() + 60_000).unwrap();
+    let tg = deliver::state(store.read()).unwrap();
+    assert!(!tg.menu_stale);
+    assert_eq!(tg.menu_attempts, 0);
+    roles.join().unwrap();
+    server.handle.join().unwrap();
+    let requests = server.requests.lock().unwrap();
+    let paths: Vec<&str> = requests.iter().map(|(path, _)| path.as_str()).collect();
+    assert!(paths[4].ends_with("getUpdates"), "{paths:?}");
+    assert_eq!(
+        paths[5..11]
+            .iter()
+            .filter(|path| path.ends_with("setMyCommands"))
+            .count(),
+        6
+    );
+    assert_eq!(
+        paths[11..]
+            .iter()
+            .filter(|path| path.ends_with("deleteMyCommands"))
+            .count(),
+        9
+    );
 }
 
 #[test]
@@ -1557,17 +1681,20 @@ fn late_send_result_stays_with_superseded_revision_and_cannot_approve_new_copy()
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(
-        action(
-            &mut store,
-            &Action::Edit {
-                text: copy.replace("pelan-pelan", "dengan tenang")
-            },
-            1,
-            "edit-racing-send"
-        )["status"],
-        "applied"
+    // W5: an edit racing an in-flight send is gate-rejected in
+    // apply (draft is awaiting_delivery, not awaiting_review), so
+    // the late send result lands on the still-current revision
+    // instead of a superseded one.
+    let edit = action(
+        &mut store,
+        &Action::Edit {
+            text: copy.replace("pelan-pelan", "dengan tenang"),
+        },
+        1,
+        "edit-racing-send",
     );
+    assert_eq!(edit["status"], "rejected");
+    assert_eq!(edit["reason"], "NOT_AWAITING_REVIEW");
     store
         .finish_send(
             &SendEvent {
@@ -1578,11 +1705,11 @@ fn late_send_result_stays_with_superseded_revision_and_cannot_approve_new_copy()
             now() + 1000,
         )
         .unwrap();
-    assert_eq!(scalar(&store, "SELECT current_revision FROM drafts"), 2);
-    assert_eq!(scalar(&store,"SELECT count(*) FROM outbox_parts p JOIN outbox_deliveries d ON d.id=p.delivery_id WHERE d.revision=1 AND p.purpose='controls' AND p.state='canceled'"),1);
+    assert_eq!(scalar(&store, "SELECT current_revision FROM drafts"), 1);
+    assert_eq!(scalar(&store,"SELECT count(*) FROM outbox_parts p JOIN outbox_deliveries d ON d.id=p.delivery_id WHERE d.revision=1 AND p.purpose='controls' AND p.state='canceled'"),0);
     assert_eq!(
         action(&mut store, &Action::Approve, 1, "old-approval")["status"],
-        "conflict"
+        "rejected"
     );
     assert_eq!(scalar(&store,"SELECT count(*) FROM outbox_parts p JOIN outbox_deliveries d ON d.id=p.delivery_id WHERE d.revision=1 AND p.state='sent'"),2);
     server.handle.join().unwrap();
@@ -1634,6 +1761,7 @@ fn expiry_after_partial_delivery_cancels_final_controls_and_records_status_corre
 fn human_edit_revision_report_outbox_and_audit_commit_together() {
     for fault in [CommitFault::Before, CommitFault::After] {
         let (_dir, mut store, _clock) = ready_store("short");
+        awaiting_review(&store);
         let copy: String = store
             .read()
             .query_row("SELECT copy FROM short_revisions", [], |r| r.get(0))
@@ -1778,6 +1906,7 @@ fn identical_regeneration_is_deduplicated_without_replaying_delivered_copy() {
 #[test]
 fn clock_uncertainty_blocks_freshness_assertions_without_losing_human_dispositions() {
     let (_dir, mut store, _clock) = ready_store("short");
+    awaiting_review(&store);
     let copy: String = store
         .read()
         .query_row("SELECT copy FROM short_revisions", [], |r| r.get(0))

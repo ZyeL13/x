@@ -472,22 +472,37 @@ impl Services {
             provider: blocked(),
         }
     }
-    /// Parse persisted `breakers_json`. The initial schema-only
-    /// payload (no `market`) is the empty state; anything else that
-    /// does not parse into `Services` is corrupt and fails closed
-    /// instead of erroring every caller into a crash loop.
+    /// Parse persisted `breakers_json`. Only the exact initial
+    /// schema-only payload `{"schema_version":1}` is the empty state;
+    /// the only other valid shape is the full record production
+    /// writes (schema_version 1 plus both services, each with every
+    /// field). Unknown version, unexpected, or missing fields are
+    /// corrupt and fail closed instead of dropping a quota/billing
+    /// blocker or erroring every caller into a crash loop (W2).
     pub fn parse_persisted(raw: &str) -> Self {
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
-            return Self::corrupt_blocked();
-        };
-        if value.get("market").is_none() {
-            return if value.is_object() {
-                Self::default()
-            } else {
-                Self::corrupt_blocked()
-            };
+        Self::parse_persisted_checked(raw).unwrap_or_else(Self::corrupt_blocked)
+    }
+    /// `Some` only for a valid persisted shape (exact schema-only or
+    /// the full production record); `None` is corrupt. Recovery uses
+    /// this to persist+audit the corrupt_blocked replacement.
+    pub(crate) fn parse_persisted_checked(raw: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let object = value.as_object()?;
+        if object.len() == 1 {
+            return (object
+                .get("schema_version")
+                .and_then(serde_json::Value::as_u64)
+                == Some(1))
+            .then(Self::default);
         }
-        serde_json::from_value(value).unwrap_or_else(|_| Self::corrupt_blocked())
+        if !keys_exact(&value, &["schema_version", "market", "provider"])
+            || value["schema_version"].as_u64() != Some(1)
+            || !valid_service(&value["market"])
+            || !valid_service(&value["provider"])
+        {
+            return None;
+        }
+        serde_json::from_value(value).ok()
     }
     pub fn service(&mut self, operation: Operation) -> &mut ServiceState {
         if operation == Operation::MarketGet {
@@ -496,6 +511,61 @@ impl Services {
             &mut self.provider
         }
     }
+}
+
+/// Exact key set: no missing, no unexpected fields (W2). Serde alone
+/// would default missing `ServiceState` fields and ignore extras.
+fn keys_exact(value: &serde_json::Value, expected: &[&str]) -> bool {
+    value.as_object().is_some_and(|object| {
+        object.len() == expected.len() && expected.iter().all(|key| object.contains_key(*key))
+    })
+}
+fn valid_breaker(value: &serde_json::Value) -> bool {
+    if !keys_exact(
+        value,
+        &["state", "consecutive_transient_failures", "failed_probes"],
+    ) {
+        return false;
+    }
+    let counter = |field: &str| {
+        value[field]
+            .as_u64()
+            .is_some_and(|count| count <= u64::from(u32::MAX))
+    };
+    let state = &value["state"];
+    let state_ok = match state.as_str() {
+        Some("Closed" | "HalfOpen") => true,
+        _ => {
+            keys_exact(state, &["Open"])
+                && keys_exact(&state["Open"], &["until"])
+                && state["Open"]["until"].as_i64().is_some()
+        }
+    };
+    state_ok && counter("consecutive_transient_failures") && counter("failed_probes")
+}
+fn valid_service(value: &serde_json::Value) -> bool {
+    if !keys_exact(
+        value,
+        &[
+            "breaker",
+            "metadata_breaker",
+            "blocker",
+            "blocked_until",
+            "not_before",
+        ],
+    ) {
+        return false;
+    }
+    let blocker_ok = value["blocker"].is_null()
+        || value["blocker"]
+            .as_str()
+            .is_some_and(|blocker| !blocker.is_empty());
+    let instant_ok = |field: &str| value[field].is_null() || value[field].as_i64().is_some();
+    valid_breaker(&value["breaker"])
+        && valid_breaker(&value["metadata_breaker"])
+        && blocker_ok
+        && instant_ok("blocked_until")
+        && instant_ok("not_before")
 }
 impl crate::storage::sqlite::Store {
     pub fn services(&self) -> Result<Services, crate::storage::sqlite::StoreError> {
@@ -1168,5 +1238,110 @@ mod tests {
         quota.provider.blocker = Some("daily_quota".into());
         let parsed = Services::parse_persisted(&serde_json::to_string(&quota).unwrap());
         assert_eq!(parsed.provider.blocker.as_deref(), Some("daily_quota"));
+    }
+    #[test]
+    fn w2_parse_persisted_only_exact_schema_only_defaults() {
+        // W2: fail-open shapes dropped quota/billing blockers. Only
+        // the exact schema-only payload defaults; unknown version,
+        // unexpected, or missing fields are corrupt (fail closed).
+        let full = || serde_json::to_value(Services::default()).unwrap();
+        let corrupt = |value: serde_json::Value, label: &str| {
+            let services = Services::parse_persisted(&value.to_string());
+            assert_eq!(
+                services.market.blocker.as_deref(),
+                Some(BREAKERS_CORRUPT_BLOCKER),
+                "{label}: {value}"
+            );
+            assert_eq!(
+                services.provider.blocker.as_deref(),
+                Some(BREAKERS_CORRUPT_BLOCKER),
+                "{label}: {value}"
+            );
+        };
+        // Missing market: provider blocker must not vanish into default.
+        let mut value = full();
+        value.as_object_mut().unwrap().remove("market");
+        value["provider"]["blocker"] = serde_json::json!("daily_quota");
+        corrupt(value, "missing market");
+        // Missing provider.
+        let mut value = full();
+        value.as_object_mut().unwrap().remove("provider");
+        corrupt(value, "missing provider");
+        // Unknown / wrong-typed version, full shape otherwise.
+        for version in [
+            serde_json::json!(999),
+            serde_json::json!(0),
+            serde_json::json!("1"),
+            serde_json::json!(1.0),
+            serde_json::json!(null),
+        ] {
+            let mut value = full();
+            value["schema_version"] = version;
+            corrupt(value, "unknown version");
+        }
+        // Schema-only with a wrong version or extra field.
+        corrupt(
+            serde_json::json!({"schema_version": 999}),
+            "schema-only 999",
+        );
+        corrupt(
+            serde_json::json!({"schema_version": 1, "extra": true}),
+            "schema-only extra",
+        );
+        corrupt(serde_json::json!({}), "empty object");
+        corrupt(serde_json::json!({"foo": 1}), "single unknown key");
+        // Unexpected top-level / service / breaker fields.
+        let mut value = full();
+        value["extra"] = serde_json::json!(true);
+        corrupt(value, "extra top-level");
+        let mut value = full();
+        value["provider"]["extra"] = serde_json::json!(true);
+        corrupt(value, "extra service field");
+        let mut value = full();
+        value["market"]["breaker"]["extra"] = serde_json::json!(true);
+        corrupt(value, "extra breaker field");
+        // Missing service / breaker fields production always writes.
+        let mut value = full();
+        value["provider"]
+            .as_object_mut()
+            .unwrap()
+            .remove("not_before");
+        corrupt(value, "missing not_before");
+        let mut value = full();
+        value["market"]["metadata_breaker"]
+            .as_object_mut()
+            .unwrap()
+            .remove("failed_probes");
+        corrupt(value, "missing failed_probes");
+        let mut value = full();
+        value["provider"].as_object_mut().unwrap().remove("blocker");
+        corrupt(value, "missing blocker");
+        // Controls: exact schema-only defaults; the full production
+        // shape (incl. Open/HalfOpen, blocker, timestamps) round-trips.
+        let empty = Services::parse_persisted("{\"schema_version\":1}");
+        assert!(empty.market.blocker.is_none() && empty.provider.blocker.is_none());
+        let mut services = Services::default();
+        services.provider.blocker = Some("daily_quota".into());
+        services.provider.blocked_until =
+            Some("2026-12-17T00:00:00Z".parse::<DateTime<Utc>>().unwrap());
+        services.market.breaker.state = BreakerState::HalfOpen;
+        services.provider.breaker.state = BreakerState::Open {
+            until: "2026-12-16T04:00:00Z".parse::<DateTime<Utc>>().unwrap(),
+        };
+        services.provider.not_before =
+            Some("2026-12-16T03:30:00Z".parse::<DateTime<Utc>>().unwrap());
+        let parsed = Services::parse_persisted(&serde_json::to_string(&services).unwrap());
+        assert_eq!(parsed.provider.blocker.as_deref(), Some("daily_quota"));
+        assert_eq!(
+            parsed.provider.blocked_until,
+            services.provider.blocked_until
+        );
+        assert_eq!(parsed.market.breaker.state, BreakerState::HalfOpen);
+        assert_eq!(
+            parsed.provider.breaker.state,
+            services.provider.breaker.state
+        );
+        assert_eq!(parsed.provider.not_before, services.provider.not_before);
+        assert_eq!(parsed.schema_version, 1);
     }
 }

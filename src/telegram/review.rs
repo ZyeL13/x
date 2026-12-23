@@ -143,6 +143,57 @@ pub(crate) fn apply(
             json!({"status":"conflict","reason":"VERSION_CONFLICT","current_revision":current}),
         );
     }
+    // The 4-hour/lifecycle gate lives here, in apply itself (W5),
+    // so every surface — Telegram callbacks, text replies, pending
+    // prompts, and the CLI command inbox — is bound by it, not only
+    // the interactive layer that used to pre-check it. Reject/edit/
+    // regenerate/promote act only on an awaiting_review draft inside
+    // its review window. Approve keeps its own awaiting_review +
+    // currentness gate below; shared is the post-ready disposition
+    // and stays ungated here. Idempotent replays (same request_id,
+    // handled above) and a repeat reject of an already-rejected
+    // draft still answer already_applied; terminal lifecycles keep
+    // their REVIEW_TERMINAL reason.
+    if matches!(
+        action,
+        Action::Reject { .. } | Action::Edit { .. } | Action::Regenerate | Action::Promote { .. }
+    ) {
+        // Preserve the arms' input-error contract before gating.
+        match action {
+            Action::Reject { reason } if reason.trim().is_empty() || reason.len() > 2048 => {
+                return Err(StoreError::Input);
+            }
+            Action::Edit { text } if text.is_empty() || text.len() > 65536 => {
+                return Err(StoreError::Input);
+            }
+            Action::Promote { candidate_id }
+                if candidate_id.is_empty() || candidate_id.len() > 64 =>
+            {
+                return Err(StoreError::Input);
+            }
+            _ => {}
+        }
+        let gated = if matches!(action, Action::Reject { .. }) && lifecycle == "rejected" {
+            Some(json!({"status":"already_applied","state":"rejected"}))
+        } else if matches!(
+            lifecycle.as_str(),
+            "rejected" | "shared_reported" | "superseded" | "expired"
+        ) {
+            Some(json!({"status":"rejected","reason":"REVIEW_TERMINAL","state":lifecycle}))
+        } else if lifecycle != "awaiting_review" {
+            Some(json!({"status":"rejected","reason":"NOT_AWAITING_REVIEW","state":lifecycle}))
+        } else if deliver::review_deadline(tx, draft, revision)?
+            .is_some_and(|deadline| now >= deadline)
+        {
+            Some(json!({"status":"rejected","reason":"REVIEW_EXPIRED","state":lifecycle}))
+        } else {
+            None
+        };
+        if let Some(result) = gated {
+            record_result(tx, request, &lifecycle, &result)?;
+            return Ok(result);
+        }
+    }
     let table = if format == "short" {
         "short_revisions"
     } else {
@@ -545,6 +596,28 @@ pub(crate) fn apply(
             }
         }
     };
+    record_result(tx, request, &lifecycle, &result)?;
+    Ok(result)
+}
+
+/// Persist one review-action result with its audit event and
+/// counter, identically for applied actions and gate rejections.
+fn record_result(
+    tx: &Transaction<'_>,
+    request: &ReviewRequest<'_>,
+    lifecycle: &str,
+    result: &Value,
+) -> Result<(), StoreError> {
+    let ReviewRequest {
+        namespace,
+        draft,
+        revision,
+        action,
+        request_id,
+        actor,
+        now,
+        ..
+    } = *request;
     tx.execute("INSERT INTO review_actions(namespace,draft_id,revision,action,request_id,actor,result,at_utc) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![namespace,draft,revision,action.name(),request_id,actor,result.to_string(),now])?;
     event(
         tx,
@@ -558,8 +631,7 @@ pub(crate) fn apply(
         "x_alpha_review_actions_total",
         &format!("action=\"{}\"", action.name()),
         1,
-    )?;
-    Ok(result)
+    )
 }
 /// Promote a stored PersonaPlan alternate: validate it on its own
 /// against the briefs in job context (Delivery stage); on success it
@@ -1006,6 +1078,14 @@ pub(crate) mod medium_tests {
     #[test]
     fn d17_expired_generation_deadline_rejects_a_still_current_human_edit() {
         let (_root, mut store, _clock) = ready_store();
+        // Simulate completed delivery (W5 gate: awaiting_review).
+        store
+            .read()
+            .execute(
+                "UPDATE drafts SET lifecycle='awaiting_review' WHERE id=1",
+                [],
+            )
+            .unwrap();
         let expires: i64 = store
             .read()
             .query_row("SELECT expires_at FROM drafts WHERE id=1", [], |r| r.get(0))
@@ -1022,7 +1102,10 @@ pub(crate) mod medium_tests {
         let text = text.replace("Gue", "Buat gue");
         let result = apply_edit(&mut store, text, expires + 1);
         assert_eq!(result["status"], "rejected");
-        assert_eq!(result["reason"], "GENERATION_DEADLINE_EXPIRED");
+        // W5: expires_at is past the 4h review deadline here, so
+        // apply's gate fires first (REVIEW_EXPIRED) before the edit
+        // arm's generation-deadline check.
+        assert_eq!(result["reason"], "REVIEW_EXPIRED");
         let current: u32 = store
             .read()
             .query_row("SELECT current_revision FROM drafts WHERE id=1", [], |r| {
@@ -1034,6 +1117,13 @@ pub(crate) mod medium_tests {
     #[test]
     fn d18_unchanged_edit_is_an_idempotent_no_op() {
         let (_root, mut store, _clock) = ready_store();
+        store
+            .read()
+            .execute(
+                "UPDATE drafts SET lifecycle='awaiting_review' WHERE id=1",
+                [],
+            )
+            .unwrap();
         let text: String = store
             .read()
             .query_row(
@@ -1128,6 +1218,106 @@ pub(crate) mod medium_tests {
                 .query_row("SELECT lifecycle FROM drafts WHERE id=1", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(lifecycle, terminal);
+        }
+    }
+
+    #[test]
+    fn apply_gate_rejects_past_deadline_and_non_review_lifecycles() {
+        // W5: the 4h/lifecycle gate lives in apply itself, so the
+        // CLI path (this direct apply, actor=cli) cannot bypass it
+        // the way it could when only interactive.rs pre-checked.
+        let now = fixtures::now().timestamp_millis();
+        let gated_actions = [
+            Action::Reject {
+                reason: "too late".into(),
+            },
+            Action::Edit {
+                text: "replacement".into(),
+            },
+            Action::Regenerate,
+            Action::Promote {
+                candidate_id: "c1".into(),
+            },
+        ];
+        // Past the review deadline while still awaiting_review
+        // (expiry sweep has not run): every gated action expires.
+        let (_root, mut store, _clock) = ready_store();
+        store
+            .read()
+            .execute(
+                "UPDATE drafts SET lifecycle='awaiting_review' WHERE id=1",
+                [],
+            )
+            .unwrap();
+        let deadline = deliver::review_deadline(store.read(), 1, 1)
+            .unwrap()
+            .unwrap();
+        let jobs: i64 = store
+            .read()
+            .query_row("SELECT count(*) FROM jobs", [], |r| r.get(0))
+            .unwrap();
+        for (index, action) in gated_actions.iter().enumerate() {
+            let result = apply_action(
+                &mut store,
+                1,
+                action,
+                &format!("expired-{index}"),
+                deadline + 1,
+            );
+            assert_eq!(result["status"], "rejected", "{action:?}");
+            assert_eq!(result["reason"], "REVIEW_EXPIRED", "{action:?}");
+        }
+        let after: i64 = store
+            .read()
+            .query_row("SELECT count(*) FROM jobs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(jobs, after, "no job admitted past the deadline");
+        // Inside the window the same reject applies (control).
+        let result = apply_action(
+            &mut store,
+            1,
+            &Action::Reject {
+                reason: "inside window".into(),
+            },
+            "inside-window",
+            now,
+        );
+        assert_eq!(result["status"], "applied");
+        // Non-review lifecycles: ready and awaiting_delivery reject
+        // every gated action; ready -> shared still passes.
+        for lifecycle in [
+            "ready",
+            "awaiting_delivery",
+            "delivery_uncertain",
+            "working",
+        ] {
+            let (_root, mut store, _clock) = ready_store();
+            store
+                .read()
+                .execute("UPDATE drafts SET lifecycle=?1 WHERE id=1", [lifecycle])
+                .unwrap();
+            for (index, action) in gated_actions.iter().enumerate() {
+                let result = apply_action(&mut store, 1, action, &format!("gate-{index}"), now);
+                assert_eq!(result["status"], "rejected", "{lifecycle} {action:?}");
+                assert_eq!(
+                    result["reason"], "NOT_AWAITING_REVIEW",
+                    "{lifecycle} {action:?}"
+                );
+            }
+            if lifecycle == "ready" {
+                let shared = apply_action(
+                    &mut store,
+                    1,
+                    &Action::Shared {
+                        at: None,
+                        url: None,
+                    },
+                    "ready-shared",
+                    now,
+                );
+                assert_eq!(shared["status"], "applied", "ready->shared passes");
+                assert_eq!(shared["state"], "shared_reported");
+            }
         }
     }
 

@@ -164,16 +164,31 @@ pub fn reconcile(store: &mut Store, now: i64) -> Result<(), StoreError> {
         // fail-closed blocked state and record it, never clear a
         // possible daily-quota blocker silently.
         let raw:String=tx.query_row("SELECT breakers_json FROM service_state",[],|r|r.get(0))?;
-        match serde_json::from_str::<serde_json::Value>(&raw) {
-            Ok(mut value)
-                if value.get("market").is_some()
-                    && serde_json::from_value::<retry::Services>(value.clone()).is_ok() =>
-            {
-                for service in ["market","provider"] {if value[service]["breaker"]["state"]=="HalfOpen" {value[service]["breaker"]["state"]=json!({"Open":{"until":now}});}}
-                tx.execute("UPDATE service_state SET breakers_json=?1",[value.to_string()])?;
+        // W2 sibling: only the exact schema-only payload or the full
+        // production shape is valid. Any other object (missing
+        // market, unknown version, unexpected/missing fields) is
+        // corrupt: persist the fail-closed replacement and audit it,
+        // never leave it in place dropping a possible blocker.
+        match retry::Services::parse_persisted_checked(&raw) {
+            Some(mut services) => {
+                let mut changed = false;
+                for service in [&mut services.market, &mut services.provider] {
+                    for breaker in [&mut service.breaker, &mut service.metadata_breaker] {
+                        if breaker.state == retry::BreakerState::HalfOpen {
+                            breaker.state =
+                                retry::BreakerState::Open { until: utc(now)? };
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    tx.execute(
+                        "UPDATE service_state SET breakers_json=?1",
+                        [serde_json::to_string(&services)?],
+                    )?;
+                }
             }
-            Ok(value) if value.is_object() => {}
-            _ => {
+            None => {
                 let blocked = serde_json::to_string(&retry::Services::corrupt_blocked())?;
                 tx.execute("UPDATE service_state SET breakers_json=?1",[blocked])?;
                 event(tx,now,"breakers_corrupt",None,&json!({"blocker":retry::BREAKERS_CORRUPT_BLOCKER}))?;
@@ -617,5 +632,99 @@ mod containment_tests {
             assert_eq!(audits, after, "no spurious audit row for {terminal}");
         }
         assert!(!fail_job_input(&mut store, 9999, "input_failed", "x", now()).unwrap());
+    }
+
+    #[test]
+    fn w2_reconcile_persists_and_audits_corrupt_breakers_object() {
+        // W2 sibling: a corrupt breakers object (missing market, or an
+        // unknown schema_version) was left unpersisted with no audit,
+        // silently dropping any blocker it carried.
+        for raw in [
+            // Provider-only daily_quota, no market field.
+            {
+                let mut value = serde_json::to_value(retry::Services::default()).unwrap();
+                value.as_object_mut().unwrap().remove("market");
+                value["provider"]["blocker"] = json!("daily_quota");
+                value.to_string()
+            },
+            // Full shape, unknown version.
+            {
+                let mut value = serde_json::to_value(retry::Services::default()).unwrap();
+                value["schema_version"] = json!(999);
+                value.to_string()
+            },
+            "{\"schema_version\":1,\"extra\":true}".to_owned(),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let mut store = p5::prepared_store(&root.path().join("state"), "short", false);
+            store
+                .read()
+                .execute("UPDATE service_state SET breakers_json=?1", [&raw])
+                .unwrap();
+            reconcile(&mut store, now()).unwrap();
+            let persisted: String = store
+                .read()
+                .query_row("SELECT breakers_json FROM service_state", [], |r| r.get(0))
+                .unwrap();
+            let services = retry::Services::parse_persisted(&persisted);
+            assert_eq!(
+                services.market.blocker.as_deref(),
+                Some(retry::BREAKERS_CORRUPT_BLOCKER),
+                "{raw} -> {persisted}"
+            );
+            assert_eq!(
+                services.provider.blocker.as_deref(),
+                Some(retry::BREAKERS_CORRUPT_BLOCKER),
+                "{raw} -> {persisted}"
+            );
+            let audits: i64 = store
+                .read()
+                .query_row(
+                    "SELECT count(*) FROM audit_events WHERE event_type='breakers_corrupt'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(audits, 1, "{raw}");
+            // Repeat restart is stable: the persisted corrupt_blocked
+            // shape is valid, so no second audit row.
+            reconcile(&mut store, now()).unwrap();
+            let audits: i64 = store
+                .read()
+                .query_row(
+                    "SELECT count(*) FROM audit_events WHERE event_type='breakers_corrupt'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(audits, 1, "repeat reconcile for {raw}");
+        }
+        // Control: the exact schema-only initial payload is valid and
+        // produces no corrupt audit.
+        let root = tempfile::tempdir().unwrap();
+        let mut store = p5::prepared_store(&root.path().join("state"), "short", false);
+        store
+            .read()
+            .execute(
+                "UPDATE service_state SET breakers_json='{\"schema_version\":1}'",
+                [],
+            )
+            .unwrap();
+        reconcile(&mut store, now()).unwrap();
+        let persisted: String = store
+            .read()
+            .query_row("SELECT breakers_json FROM service_state", [], |r| r.get(0))
+            .unwrap();
+        let services = retry::Services::parse_persisted(&persisted);
+        assert!(services.market.blocker.is_none() && services.provider.blocker.is_none());
+        let audits: i64 = store
+            .read()
+            .query_row(
+                "SELECT count(*) FROM audit_events WHERE event_type='breakers_corrupt'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(audits, 0);
     }
 }

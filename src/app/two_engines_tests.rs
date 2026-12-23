@@ -665,6 +665,15 @@ fn promote_alternate_success_and_failure_leaves_current() {
             row.get(0)
         })
         .unwrap();
+    // Simulate completed delivery: apply's W5 gate requires
+    // awaiting_review for promote/edit.
+    store
+        .connection
+        .execute(
+            "UPDATE drafts SET lifecycle='awaiting_review' WHERE id=?1",
+            [draft],
+        )
+        .unwrap();
     // Promote c2: becomes revision 2 with a fresh package.
     review(
         &mut store,
@@ -730,6 +739,13 @@ fn promote_alternate_success_and_failure_leaves_current() {
     assert!(!promoted_card.contains("Sumber:"), "{promoted_card}");
     assert!(!promoted_card.contains("short/market"), "{promoted_card}");
     // Promote c5 (context 3, below the gate): rejected, current intact.
+    store
+        .connection
+        .execute(
+            "UPDATE drafts SET lifecycle='awaiting_review' WHERE id=?1",
+            [draft],
+        )
+        .unwrap();
     review(
         &mut store,
         &state,
@@ -761,6 +777,13 @@ fn promote_alternate_success_and_failure_leaves_current() {
     assert_eq!(result["status"], "rejected");
     assert_eq!(result["reason"], "VALIDATION_FAILED");
     // Human edit of the promoted commentary draft: same card rules.
+    store
+        .connection
+        .execute(
+            "UPDATE drafts SET lifecycle='awaiting_review' WHERE id=?1",
+            [draft],
+        )
+        .unwrap();
     review(
         &mut store,
         &state,

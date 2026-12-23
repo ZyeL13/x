@@ -21,6 +21,12 @@ Phase completion and verification results are taken from [NOTES.md](../NOTES.md)
   the active catalog at delivery/promote/edit/approve (unbound pre-upgrade
   briefs fail closed); poisoned stored evidence fails only its job/draft
   (`stored_input_invalid`) instead of crash-looping the controller.
+- Telegram review UX: copy part carries a mono/code entity for tap-to-copy
+  (byte-identical text); bot command menu (`status`/`queue`/`cycle`/
+  `cancel`) is asserted by the app at startup across default and
+  all-private-chats scopes (id/en), group/chat-specific lists deleted;
+  menu assertion failure degrades to a recorded stale-menu retry and never
+  blocks polling/sending.
 - Recorded deviation: PersonaPlan parsing strips a single outer markdown
   fence before strict parsing (live Qwen4 fenced a valid plan on
   2026-12-20); see ARCHITECTURE §7.5. The five-cycle live acceptance
