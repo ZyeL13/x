@@ -1,5 +1,6 @@
 //! Plain review envelopes with lossless, ordered copy ranges.
 use crate::domain::draft::ReviewChecklist;
+use serde_json::{json, Value};
 use std::ops::Range;
 
 pub const ENVELOPE_UNITS: usize = 3500;
@@ -22,6 +23,65 @@ pub fn bounded(text: &str) -> bool {
 
 pub fn header(namespace: &str, draft: i64, revision: u32, index: usize, total: usize) -> String {
     format!("Review {namespace} draft {draft} revision {revision} part {index}/{total}\n")
+}
+
+/// True only for a header line exactly as `header` renders it, so a
+/// stored payload whose lengths no longer line up cannot be mistaken
+/// for header + copy body.
+fn is_header(line: &str) -> bool {
+    let Some(line) = line.strip_suffix('\n') else {
+        return false;
+    };
+    let fields: Vec<&str> = line.split(' ').collect();
+    fields.len() == 8
+        && fields[0] == "Review"
+        && fields[1].len() == 16
+        && fields[1].bytes().all(|c| c.is_ascii_hexdigit())
+        && fields[2] == "draft"
+        && fields[3].parse::<i64>().is_ok_and(|draft| draft > 0)
+        && fields[4] == "revision"
+        && fields[5].parse::<u32>().is_ok_and(|revision| revision > 0)
+        && fields[6] == "part"
+        && fields[7].split_once('/').is_some_and(|(index, total)| {
+            match (index.parse::<usize>(), total.parse::<usize>()) {
+                (Ok(index), Ok(total)) => index > 0 && total >= index,
+                _ => false,
+            }
+        })
+        && line == fields.join(" ")
+}
+
+/// Telegram `entities` for a stored copy part: one `code` entity over
+/// exactly the copy body, so tap-to-copy yields the exact post text
+/// (or its exact slice, for a multi-part article) without the review
+/// header. The payload text itself is untouched: no characters are
+/// added, and the stored copy stays byte-identical. `body_start` /
+/// `body_end` are the part's stored byte range in the full copy, so
+/// the body is the payload's tail of that byte length. Entity offset
+/// and length are UTF-16 code units, as the Bot API requires.
+/// Returns `None` for anything that is not a well-formed copy part;
+/// the caller then sends the exact text plain rather than guessing.
+pub fn stored_copy_entities(
+    payload: &str,
+    body_start: Option<i64>,
+    body_end: Option<i64>,
+) -> Option<Value> {
+    let start = usize::try_from(body_start?).ok()?;
+    let end = usize::try_from(body_end?).ok()?;
+    let body_bytes = end.checked_sub(start).filter(|bytes| *bytes > 0)?;
+    let header_bytes = payload.len().checked_sub(body_bytes)?;
+    if header_bytes == 0 || !payload.is_char_boundary(header_bytes) {
+        return None;
+    }
+    let (head, body) = payload.split_at(header_bytes);
+    if !is_header(head) || body.is_empty() {
+        return None;
+    }
+    Some(json!([{
+        "type": "code",
+        "offset": head.encode_utf16().count(),
+        "length": body.encode_utf16().count(),
+    }]))
 }
 
 /// Prefer paragraphs, then sentence boundaries, then whitespace. Tokens are indivisible:
@@ -209,6 +269,77 @@ mod tests {
         }
         assert!(split_copy(&format!("https://example.org/{}", "x".repeat(4000)), 3400).is_err());
         assert!(split_copy(&"1".repeat(4000), 3400).is_err());
+    }
+
+    #[test]
+    fn copy_entity_spans_exact_body_in_utf16_units() {
+        // Multi-byte and surrogate-pair text: byte, char, and UTF-16
+        // lengths all differ, so only UTF-16 accounting passes.
+        let copy = "Café 🙂 日本語 e\u{301} tail";
+        let parts = build(&PackageInput {
+            namespace: "0123456789abcdef",
+            draft: 7,
+            revision: 2,
+            format: "short",
+            lane: "market",
+            copy,
+            hash: "synthetic_hash",
+            provenance: "Binance evidence",
+            current_until: 123,
+            extra_lines: &[],
+        })
+        .unwrap();
+        let part = parts.iter().find(|p| p.purpose == "copy").unwrap();
+        let body = part.body.clone().unwrap();
+        assert_eq!(&copy[body.clone()], copy);
+        let entities = stored_copy_entities(
+            &part.payload,
+            Some(body.start as i64),
+            Some(body.end as i64),
+        )
+        .unwrap();
+        let head = header("0123456789abcdef", 7, 2, 2, 3);
+        assert_eq!(part.payload, format!("{head}{copy}"));
+        assert_eq!(
+            entities,
+            json!([{
+                "type": "code",
+                "offset": head.encode_utf16().count(),
+                "length": copy.encode_utf16().count(),
+            }])
+        );
+        // The entity's UTF-16 span decodes to the stored copy exactly.
+        let units: Vec<u16> = part.payload.encode_utf16().collect();
+        let offset = entities[0]["offset"].as_u64().unwrap() as usize;
+        let length = entities[0]["length"].as_u64().unwrap() as usize;
+        assert_eq!(
+            String::from_utf16(&units[offset..offset + length]).unwrap(),
+            copy
+        );
+        // A later slice of a multi-part copy keeps its own exact span.
+        let slice = "🙂 second";
+        let payload = format!("{}{slice}", header("0123456789abcdef", 7, 2, 3, 4));
+        let entities =
+            stored_copy_entities(&payload, Some(100), Some(100 + slice.len() as i64)).unwrap();
+        assert_eq!(entities[0]["length"], json!(slice.encode_utf16().count()));
+    }
+
+    #[test]
+    fn copy_entity_rejects_malformed_stored_parts() {
+        let payload = format!("{}body", header("0123456789abcdef", 7, 2, 2, 3));
+        // Missing, empty, reversed, and overlong body ranges.
+        assert!(stored_copy_entities(&payload, None, Some(4)).is_none());
+        assert!(stored_copy_entities(&payload, Some(0), None).is_none());
+        assert!(stored_copy_entities(&payload, Some(4), Some(4)).is_none());
+        assert!(stored_copy_entities(&payload, Some(4), Some(0)).is_none());
+        assert!(stored_copy_entities(&payload, Some(-1), Some(4)).is_none());
+        assert!(stored_copy_entities(&payload, Some(0), Some(10_000)).is_none());
+        // Body length that lands inside the header or off a char
+        // boundary, and a payload with no review header at all.
+        assert!(stored_copy_entities(&payload, Some(0), Some(6)).is_none());
+        assert!(stored_copy_entities("plain status text", Some(0), Some(4)).is_none());
+        let emoji = format!("{}🙂", header("0123456789abcdef", 7, 2, 2, 3));
+        assert!(stored_copy_entities(&emoji, Some(0), Some(2)).is_none());
     }
 
     #[test]

@@ -113,6 +113,8 @@ impl Server {
                                     json!({"id":12345,"type":"private"})
                                 } else if path.ends_with("getWebhookInfo") {
                                     json!({"url":""})
+                                } else if path.ends_with("setMyCommands") {
+                                    json!(true)
                                 } else if path.ends_with("getUpdates") {
                                     if body["offset"] == 101 {
                                         shutdown.store(true, Ordering::SeqCst);
@@ -288,6 +290,127 @@ fn sender_confirms_parts_in_order_and_resumes_confirmed_parts_after_restart() {
             .contains(&format!("part {}/{}", index + 1, count)));
         assert!(body.get("parse_mode").is_none());
     }
+}
+#[test]
+fn copy_part_sends_code_entity_over_exact_copy_and_other_parts_stay_plain() {
+    let (_dir, mut store, clock) = ready_store("short");
+    let stored: Vec<(String, String)> = store
+        .read()
+        .prepare("SELECT purpose,payload FROM outbox_parts ORDER BY sequence")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        stored
+            .iter()
+            .map(|(purpose, _)| purpose.as_str())
+            .collect::<Vec<_>>(),
+        ["review_card", "copy", "controls"]
+    );
+    let copy: String = store
+        .read()
+        .query_row("SELECT copy FROM short_revisions", [], |r| r.get(0))
+        .unwrap();
+    let server = Server::new((0..stored.len()).map(|_| Response::Message).collect());
+    let client = server.client(clock);
+    configure(&mut store, &client);
+    // Drive each part exactly as the sender worker does.
+    for index in 0..stored.len() {
+        let task = store
+            .reserve_send(&client.destination(), now() + index as i64 * 1000)
+            .unwrap()
+            .unwrap();
+        let result = client.send_before(
+            &task.payload,
+            task.edit,
+            task.expires_at,
+            task.markup.as_ref(),
+            task.entities.as_ref(),
+        );
+        store
+            .finish_send(
+                &SendEvent {
+                    task,
+                    result,
+                    panicked: false,
+                },
+                now() + index as i64 * 1000,
+            )
+            .unwrap();
+    }
+    server.handle.join().unwrap();
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), stored.len());
+    for ((path, body), (purpose, payload)) in requests.iter().zip(&stored) {
+        assert!(path.ends_with("/sendMessage"));
+        // Text is the stored payload byte for byte: no backticks or
+        // other characters were added for the entity.
+        assert_eq!(body["text"].as_str().unwrap(), payload);
+        assert!(body.get("parse_mode").is_none());
+        if purpose == "copy" {
+            let entities = body["entities"].as_array().unwrap();
+            assert_eq!(entities.len(), 1);
+            assert_eq!(entities[0]["type"], "code");
+            let offset = entities[0]["offset"].as_u64().unwrap() as usize;
+            let length = entities[0]["length"].as_u64().unwrap() as usize;
+            let units: Vec<u16> = payload.encode_utf16().collect();
+            // Tap-to-copy yields the stored copy exactly, header excluded.
+            assert_eq!(
+                String::from_utf16(&units[offset..offset + length]).unwrap(),
+                copy
+            );
+            assert_eq!(length, copy.encode_utf16().count());
+        } else {
+            assert!(body.get("entities").is_none(), "{purpose} must stay plain");
+        }
+    }
+}
+#[test]
+fn client_send_and_edit_carry_entities_without_touching_text() {
+    let clock = Arc::new(TestClock::new(fixtures::now()));
+    let text = "Review 0123456789abcdef draft 7 revision 2 part 2/3\nCafé 🙂 日本語";
+    let body = "Café 🙂 日本語";
+    let entities = json!([{
+        "type": "code",
+        "offset": text.encode_utf16().count() - body.encode_utf16().count(),
+        "length": body.encode_utf16().count(),
+    }]);
+    let message = |id: i64| {
+        Response::Json(
+            200,
+            json!({"ok":true,"result":{"message_id":id,"date":1796637600_i64,"chat":{"id":12345},"text":text}}),
+            None,
+        )
+    };
+    let server = Server::new(vec![message(100), message(777)]);
+    let client = server.client(clock);
+    client
+        .send_before(text, None, now() + 60_000, None, Some(&entities))
+        .unwrap();
+    client
+        .send_before(text, Some(777), now() + 60_000, None, Some(&entities))
+        .unwrap();
+    server.handle.join().unwrap();
+    let requests = server.requests.lock().unwrap();
+    assert!(requests[0].0.ends_with("/sendMessage"));
+    assert!(requests[1].0.ends_with("/editMessageText"));
+    for (_, sent) in requests.iter() {
+        assert_eq!(sent["text"].as_str().unwrap(), text);
+        assert_eq!(sent["entities"], entities);
+        assert!(sent.get("parse_mode").is_none());
+    }
+    // An entity span outside the text is rejected before dispatch.
+    let server = Server::new(vec![]);
+    let client = server.client(Arc::new(TestClock::new(fixtures::now())));
+    let invalid = json!([{"type":"code","offset":0,"length":10_000}]);
+    let error = client
+        .send_before(text, None, now() + 60_000, None, Some(&invalid))
+        .unwrap_err();
+    assert_eq!(error.code, "PAYLOAD_INVALID");
+    server.handle.join().unwrap();
+    assert!(server.requests.lock().unwrap().is_empty());
 }
 #[test]
 fn ambiguous_send_and_restart_never_replay_confirmed_or_uncertain_parts() {
@@ -1032,15 +1155,79 @@ fn startup_setup_verifies_private_chat_and_blocks_webhook_without_mutating_it() 
                 None,
             ));
         }
+        if ok {
+            script.push(Response::Json(200, json!({"ok":true,"result":true}), None));
+        }
         let server = Server::new(script);
         assert_eq!(server.client(clock).setup().is_ok(), ok);
         server.handle.join().unwrap();
-        assert!(server
-            .requests
-            .lock()
-            .unwrap()
+        let requests = server.requests.lock().unwrap();
+        assert!(requests
             .iter()
             .all(|(path, _)| !path.ends_with("deleteWebhook")));
+        // The menu is asserted exactly once, only after every safety
+        // check passes, with exactly the implemented commands.
+        let menu: Vec<&Value> = requests
+            .iter()
+            .filter(|(path, _)| path.ends_with("setMyCommands"))
+            .map(|(_, body)| body)
+            .collect();
+        if ok {
+            assert_eq!(menu.len(), 1);
+            assert_eq!(
+                menu[0],
+                &json!({"commands":[
+                    {"command":"status","description":"Controller, provider, budget, queue and next cycle"},
+                    {"command":"queue","description":"Drafts awaiting review"},
+                    {"command":"cycle","description":"Queue a research cycle now"},
+                    {"command":"cancel","description":"Cancel a pending edit or reject prompt"},
+                ]})
+            );
+            for command in menu[0]["commands"].as_array().unwrap() {
+                let name = command["command"].as_str().unwrap();
+                assert!(
+                    super::interactive::parse_command(&format!("/{name}")).is_some(),
+                    "menu command /{name} must be implemented"
+                );
+                let description = command["description"].as_str().unwrap();
+                assert!(!description.is_empty() && description.chars().count() <= 256);
+            }
+        } else {
+            assert!(menu.is_empty());
+        }
+    }
+}
+
+#[test]
+fn setup_fails_when_bot_menu_is_not_confirmed() {
+    for (result, code) in [
+        (json!({"ok":true,"result":false}), "COMMANDS_UNCONFIRMED"),
+        (
+            json!({"ok":false,"error_code":400,"description":"Bad Request"}),
+            "REJECTED",
+        ),
+    ] {
+        let clock = Arc::new(TestClock::new(fixtures::now()));
+        let server = Server::new(vec![
+            Response::Json(
+                200,
+                json!({"ok":true,"result":{"id":99,"is_bot":true}}),
+                None,
+            ),
+            Response::Json(
+                200,
+                json!({"ok":true,"result":{"id":12345,"type":"private"}}),
+                None,
+            ),
+            Response::Json(200, json!({"ok":true,"result":{"url":""}}), None),
+            Response::Json(200, result, None),
+        ]);
+        let error = server.client(clock).setup().unwrap_err();
+        assert_eq!(error.code, code);
+        server.handle.join().unwrap();
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[3].0.ends_with("setMyCommands"));
     }
 }
 

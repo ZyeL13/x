@@ -72,6 +72,50 @@ pub struct UpdateBatch {
     pub updates: Vec<Value>,
 }
 
+/// The bot menu, exactly the slash commands the interactive handler
+/// implements (`interactive::parse_command`). Asserted with
+/// `setMyCommands` at setup so a stale BotFather list is replaced.
+pub(crate) const BOT_COMMANDS: [(&str, &str); 4] = [
+    (
+        "status",
+        "Controller, provider, budget, queue and next cycle",
+    ),
+    ("queue", "Drafts awaiting review"),
+    ("cycle", "Queue a research cycle now"),
+    ("cancel", "Cancel a pending edit or reject prompt"),
+];
+
+/// Only the entity shape this client sends: a non-empty array of
+/// `code` entities whose UTF-16 offset/length spans lie inside the
+/// text. Anything else is rejected before dispatch instead of
+/// earning a Telegram 400 on a durable outbox part.
+fn valid_code_entities(text: &str, entities: &Value) -> bool {
+    let units = text.encode_utf16().count() as u64;
+    entities.as_array().is_some_and(|entities| {
+        !entities.is_empty()
+            && entities.iter().all(|entity| {
+                entity["type"] == "code"
+                    && entity["offset"].as_u64().is_some_and(|offset| {
+                        entity["length"].as_u64().is_some_and(|length| {
+                            length > 0 && offset.checked_add(length).is_some_and(|end| end <= units)
+                        })
+                    })
+            })
+    })
+}
+
+pub(crate) fn bot_commands_body() -> Value {
+    json!({
+        "commands": BOT_COMMANDS
+            .iter()
+            .map(|(command, description)| json!({
+                "command": command,
+                "description": description,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
 pub(crate) fn safe_error_body(bytes: &[u8]) -> Vec<u8> {
     // Escaped strings and malformed JSON cannot be made safe by literal replacement.
     // The typed error keeps classification; provenance retains only a bounded receipt.
@@ -322,16 +366,34 @@ impl TelegramClient {
                 DeliveryCertainty::ResponseReceived,
             ));
         }
+        // Idempotent: setup runs at every process start until verified,
+        // so the menu is re-asserted on each restart and a stale
+        // BotFather list never survives. A failure here is a setup
+        // failure like the checks above (transient errors retry with
+        // the existing setup backoff) rather than a silently stale menu.
+        let commands = self.request(
+            "setMyCommands",
+            bot_commands_body(),
+            self.setup_timeout,
+            false,
+        )?;
+        if commands != true {
+            return Err(TelegramError::new(
+                "COMMANDS_UNCONFIRMED",
+                FailureKind::MalformedResponse,
+                DeliveryCertainty::ResponseReceived,
+            ));
+        }
         Ok(Identity {
             bot_id,
             destination: self.destination(),
         })
     }
     pub fn send(&self, text: &str) -> Result<SentMessage, TelegramError> {
-        self.send_or_edit(text, None, None, None)
+        self.send_or_edit(text, None, None, None, None)
     }
     pub fn edit(&self, text: &str, message: i64) -> Result<SentMessage, TelegramError> {
-        self.send_or_edit(text, Some(message), None, None)
+        self.send_or_edit(text, Some(message), None, None, None)
     }
     /// Send a new message with an inline keyboard (`reply_markup`).
     pub fn send_with_markup(
@@ -339,7 +401,7 @@ impl TelegramClient {
         text: &str,
         markup: Option<&Value>,
     ) -> Result<SentMessage, TelegramError> {
-        self.send_or_edit(text, None, None, markup)
+        self.send_or_edit(text, None, None, markup, None)
     }
     /// Edit a known message's text and keyboard in place. A `None`
     /// markup leaves the keyboard untouched; an empty inline keyboard
@@ -350,7 +412,7 @@ impl TelegramClient {
         message: i64,
         markup: Option<&Value>,
     ) -> Result<SentMessage, TelegramError> {
-        self.send_or_edit(text, Some(message), None, markup)
+        self.send_or_edit(text, Some(message), None, markup, None)
     }
     /// Replace only a known message's keyboard. "Message is not
     /// modified" is success, like text edits.
@@ -391,14 +453,18 @@ impl TelegramClient {
         }
         Ok(())
     }
-    pub(crate) fn send_before_with_markup(
+    /// Outbox send/edit: optional keyboard plus optional `entities`
+    /// (the copy part's code entity). Entities never alter the text;
+    /// the response text must still equal `text` byte for byte.
+    pub(crate) fn send_before(
         &self,
         text: &str,
         message: Option<i64>,
         expires_at: i64,
         markup: Option<&Value>,
+        entities: Option<&Value>,
     ) -> Result<SentMessage, TelegramError> {
-        self.send_or_edit(text, message, Some(expires_at), markup)
+        self.send_or_edit(text, message, Some(expires_at), markup, entities)
     }
     fn send_or_edit(
         &self,
@@ -406,8 +472,11 @@ impl TelegramClient {
         message: Option<i64>,
         expires_at: Option<i64>,
         markup: Option<&Value>,
+        entities: Option<&Value>,
     ) -> Result<SentMessage, TelegramError> {
-        if !super::package::bounded(text) {
+        if !super::package::bounded(text)
+            || entities.is_some_and(|entities| !valid_code_entities(text, entities))
+        {
             return Err(TelegramError::new(
                 "PAYLOAD_INVALID",
                 FailureKind::InvalidInput,
@@ -420,6 +489,9 @@ impl TelegramClient {
         }
         if let Some(markup) = markup {
             body["reply_markup"] = markup.clone();
+        }
+        if let Some(entities) = entities {
+            body["entities"] = entities.clone();
         }
         let value = match self.request_until(
             if message.is_some() {

@@ -543,6 +543,8 @@ fn setup_script() -> Vec<Reply> {
             json!({"ok":true,"result":{"id":CHAT,"type":"private"}}),
         ),
         Reply::Json(200, json!({"ok":true,"result":{"url":""}})),
+        // setMyCommands: setup asserts the bot menu after the checks.
+        Reply::Json(200, json!({"ok":true,"result":true})),
     ]
 }
 
@@ -866,7 +868,8 @@ fn provider_outage(code: ProviderCode) {
     let receiver = receiving.telegram(clock.clone());
     setup(&mut driver.controller.store, &receiver, at);
     receive(&mut driver.controller.store, &receiver, at);
-    assert_eq!(receiving.finish().len(), 4);
+    // Setup (getMe/getChat/getWebhookInfo/setMyCommands) + one poll.
+    assert_eq!(receiving.finish().len(), 5);
     assert_eq!(driver.controller.store.job(1).unwrap().stage, "retry_wait");
     assert_eq!(
         scalar(

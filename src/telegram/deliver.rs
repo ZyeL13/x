@@ -28,7 +28,19 @@ use std::{
     thread::JoinHandle,
 };
 
-type DuePartRow = (i64, i64, i64, u32, i64, String, Option<i64>, String);
+type DuePartRow = (
+    i64,
+    i64,
+    i64,
+    u32,
+    i64,
+    String,
+    Option<i64>,
+    String,
+    String,
+    Option<i64>,
+    Option<i64>,
+);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -578,6 +590,14 @@ pub struct SendTask {
     /// outbox payload stays the durable record, and the keyboard is a
     /// pure function of namespace/draft/revision/candidate position.
     pub markup: Option<serde_json::Value>,
+    /// Code entity derived at reserve time for a copy part, spanning
+    /// exactly the copy body so tap-to-copy yields the exact post
+    /// text; `None` for every other part. Derived, never stored, and
+    /// the payload text is sent byte-identical either way. Deriving
+    /// here covers every path that (re)sends a copy part — initial
+    /// delivery, promote/edit packages, resend, and recovery of a
+    /// pending part — because all of them reserve through this task.
+    pub entities: Option<serde_json::Value>,
 }
 impl std::fmt::Debug for SendTask {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -625,11 +645,12 @@ impl Sender {
                         SenderTask::Part(task) => {
                             let result =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    client.send_before_with_markup(
+                                    client.send_before(
                                         &task.payload,
                                         task.edit,
                                         task.expires_at,
                                         task.markup.as_ref(),
+                                        task.entities.as_ref(),
                                     )
                                 }));
                             let panicked = result.is_err();
@@ -832,8 +853,21 @@ impl Store {
             return Ok(None);
         }
         let next:Option<DuePartRow> = self.read().query_row(
-            "SELECT p.id,d.id,d.draft_id,d.revision,d.state_version,p.payload,p.edit_message_id,d.destination_fingerprint FROM outbox_parts p JOIN outbox_deliveries d ON d.id=p.delivery_id JOIN drafts f ON f.id=d.draft_id WHERE p.state='pending' AND p.not_before<=?1 AND p.attempts<5 AND d.state IN('pending','sending','retry_wait') AND d.reconciliation_required=0 AND (d.package_purpose!='review' OR (f.current_revision=d.revision AND f.lifecycle='awaiting_delivery')) AND NOT EXISTS(SELECT 1 FROM outbox_parts earlier WHERE earlier.delivery_id=d.id AND earlier.sequence<p.sequence AND earlier.state!='sent') ORDER BY CASE WHEN d.package_purpose='status' THEN 0 ELSE 1 END,d.id,p.sequence LIMIT 1", [now], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?))).optional()?;
-        let Some((part, delivery, draft, revision, version, payload, edit, bound)) = next else {
+            "SELECT p.id,d.id,d.draft_id,d.revision,d.state_version,p.payload,p.edit_message_id,d.destination_fingerprint,p.purpose,p.body_start,p.body_end FROM outbox_parts p JOIN outbox_deliveries d ON d.id=p.delivery_id JOIN drafts f ON f.id=d.draft_id WHERE p.state='pending' AND p.not_before<=?1 AND p.attempts<5 AND d.state IN('pending','sending','retry_wait') AND d.reconciliation_required=0 AND (d.package_purpose!='review' OR (f.current_revision=d.revision AND f.lifecycle='awaiting_delivery')) AND NOT EXISTS(SELECT 1 FROM outbox_parts earlier WHERE earlier.delivery_id=d.id AND earlier.sequence<p.sequence AND earlier.state!='sent') ORDER BY CASE WHEN d.package_purpose='status' THEN 0 ELSE 1 END,d.id,p.sequence LIMIT 1", [now], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?,r.get(10)?))).optional()?;
+        let Some((
+            part,
+            delivery,
+            draft,
+            revision,
+            version,
+            payload,
+            edit,
+            bound,
+            part_purpose,
+            body_start,
+            body_end,
+        )) = next
+        else {
             return Ok(None);
         };
         if bound != destination {
@@ -883,17 +917,22 @@ impl Store {
         let Some((attempt, expires_at)) = reserved else {
             return Ok(None);
         };
+        // The copy part carries a code entity over exactly its copy
+        // body (tap-to-copy); every other part sends plain. Derived
+        // from the stored payload + body range, so a part enqueued
+        // before this change, a promote/edit package, and a resend
+        // all render the same entity with the text untouched.
+        let entities = if part_purpose == "copy" {
+            package::stored_copy_entities(&payload, body_start, body_end)
+        } else {
+            None
+        };
         // The final controls message carries the inline keyboard. It is
         // derived here, at reserve time, from stored identity only —
         // namespace, draft, revision, and the current candidate's
         // carousel position — so no markup is ever persisted and a
         // re-reserved part renders the same buttons.
         let markup = if purpose == "review" {
-            let part_purpose: String = self.read().query_row(
-                "SELECT purpose FROM outbox_parts WHERE id=?1",
-                [part],
-                |r| r.get(0),
-            )?;
             if part_purpose == "controls" {
                 let namespace: String = self.read().query_row(
                     "SELECT review_namespace FROM service_state",
@@ -931,6 +970,7 @@ impl Store {
             edit,
             expires_at,
             markup,
+            entities,
         }))
     }
     pub fn finish_send(&mut self, result_event: &SendEvent, now: i64) -> Result<(), StoreError> {
