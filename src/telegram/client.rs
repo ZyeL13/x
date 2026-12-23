@@ -104,8 +104,19 @@ fn valid_code_entities(text: &str, entities: &Value) -> bool {
     })
 }
 
-pub(crate) fn bot_commands_body() -> Value {
-    json!({
+/// Scopes and languages the menu is asserted under. Telegram
+/// resolves a private chat's menu from the `all_private_chats` scope
+/// before the default scope, and by the client's language within a
+/// scope; BotFather's `/setcommands` writes the private-chat scope.
+/// Asserting only the default list therefore leaves a stale BotFather
+/// menu shadowing it in the user's client indefinitely (observed
+/// 2026-12-23: default correct, client still showing the old list).
+/// Same commands in every scope/language combination.
+pub(crate) const BOT_COMMAND_SCOPES: [Option<&str>; 2] = [None, Some("all_private_chats")];
+pub(crate) const BOT_COMMAND_LANGUAGES: [Option<&str>; 3] = [None, Some("id"), Some("en")];
+
+pub(crate) fn bot_commands_body(scope: Option<&str>, language: Option<&str>) -> Value {
+    let mut body = json!({
         "commands": BOT_COMMANDS
             .iter()
             .map(|(command, description)| json!({
@@ -113,7 +124,14 @@ pub(crate) fn bot_commands_body() -> Value {
                 "description": description,
             }))
             .collect::<Vec<_>>(),
-    })
+    });
+    if let Some(scope) = scope {
+        body["scope"] = json!({"type": scope});
+    }
+    if let Some(language) = language {
+        body["language_code"] = json!(language);
+    }
+    body
 }
 
 pub(crate) fn safe_error_body(bytes: &[u8]) -> Vec<u8> {
@@ -368,21 +386,27 @@ impl TelegramClient {
         }
         // Idempotent: setup runs at every process start until verified,
         // so the menu is re-asserted on each restart and a stale
-        // BotFather list never survives. A failure here is a setup
-        // failure like the checks above (transient errors retry with
-        // the existing setup backoff) rather than a silently stale menu.
-        let commands = self.request(
-            "setMyCommands",
-            bot_commands_body(),
-            self.setup_timeout,
-            false,
-        )?;
-        if commands != true {
-            return Err(TelegramError::new(
-                "COMMANDS_UNCONFIRMED",
-                FailureKind::MalformedResponse,
-                DeliveryCertainty::ResponseReceived,
-            ));
+        // BotFather list never survives — in the default scope and in
+        // each language scope a client may resolve first (see
+        // BOT_COMMAND_LANGUAGES). A failure here is a setup failure
+        // like the checks above (transient errors retry with the
+        // existing setup backoff) rather than a silently stale menu.
+        for scope in BOT_COMMAND_SCOPES {
+            for language in BOT_COMMAND_LANGUAGES {
+                let commands = self.request(
+                    "setMyCommands",
+                    bot_commands_body(scope, language),
+                    self.setup_timeout,
+                    false,
+                )?;
+                if commands != true {
+                    return Err(TelegramError::new(
+                        "COMMANDS_UNCONFIRMED",
+                        FailureKind::MalformedResponse,
+                        DeliveryCertainty::ResponseReceived,
+                    ));
+                }
+            }
         }
         Ok(Identity {
             bot_id,

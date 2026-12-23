@@ -543,7 +543,14 @@ fn setup_script() -> Vec<Reply> {
             json!({"ok":true,"result":{"id":CHAT,"type":"private"}}),
         ),
         Reply::Json(200, json!({"ok":true,"result":{"url":""}})),
-        // setMyCommands: setup asserts the bot menu after the checks.
+        // setMyCommands x6: setup asserts the bot menu after the
+        // checks, in default + all_private_chats scopes, each in
+        // none/id/en languages.
+        Reply::Json(200, json!({"ok":true,"result":true})),
+        Reply::Json(200, json!({"ok":true,"result":true})),
+        Reply::Json(200, json!({"ok":true,"result":true})),
+        Reply::Json(200, json!({"ok":true,"result":true})),
+        Reply::Json(200, json!({"ok":true,"result":true})),
         Reply::Json(200, json!({"ok":true,"result":true})),
     ]
 }
@@ -868,8 +875,9 @@ fn provider_outage(code: ProviderCode) {
     let receiver = receiving.telegram(clock.clone());
     setup(&mut driver.controller.store, &receiver, at);
     receive(&mut driver.controller.store, &receiver, at);
-    // Setup (getMe/getChat/getWebhookInfo/setMyCommands) + one poll.
-    assert_eq!(receiving.finish().len(), 5);
+    // Setup (getMe/getChat/getWebhookInfo/setMyCommands x6
+    // scope/language combinations) + one poll.
+    assert_eq!(receiving.finish().len(), 10);
     assert_eq!(driver.controller.store.job(1).unwrap().stage, "retry_wait");
     assert_eq!(
         scalar(

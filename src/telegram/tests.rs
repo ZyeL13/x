@@ -1156,7 +1156,11 @@ fn startup_setup_verifies_private_chat_and_blocks_webhook_without_mutating_it() 
             ));
         }
         if ok {
-            script.push(Response::Json(200, json!({"ok":true,"result":true}), None));
+            // One setMyCommands per scope/language combination
+            // (default + all_private_chats, each in none/id/en).
+            for _ in 0..6 {
+                script.push(Response::Json(200, json!({"ok":true,"result":true}), None));
+            }
         }
         let server = Server::new(script);
         assert_eq!(server.client(clock).setup().is_ok(), ok);
@@ -1165,23 +1169,42 @@ fn startup_setup_verifies_private_chat_and_blocks_webhook_without_mutating_it() 
         assert!(requests
             .iter()
             .all(|(path, _)| !path.ends_with("deleteWebhook")));
-        // The menu is asserted exactly once, only after every safety
-        // check passes, with exactly the implemented commands.
+        // The menu is asserted once per scope/language combination
+        // (default + all_private_chats — the private-chat scope
+        // BotFather writes and clients resolve first — each in
+        // none/id/en), only after every safety check passes, with
+        // exactly the implemented commands in every combination.
         let menu: Vec<&Value> = requests
             .iter()
             .filter(|(path, _)| path.ends_with("setMyCommands"))
             .map(|(_, body)| body)
             .collect();
         if ok {
-            assert_eq!(menu.len(), 1);
+            assert_eq!(menu.len(), 6);
+            let commands = json!([
+                {"command":"status","description":"Controller, provider, budget, queue and next cycle"},
+                {"command":"queue","description":"Drafts awaiting review"},
+                {"command":"cycle","description":"Queue a research cycle now"},
+                {"command":"cancel","description":"Cancel a pending edit or reject prompt"},
+            ]);
+            assert_eq!(menu[0], &json!({"commands": commands}));
             assert_eq!(
-                menu[0],
-                &json!({"commands":[
-                    {"command":"status","description":"Controller, provider, budget, queue and next cycle"},
-                    {"command":"queue","description":"Drafts awaiting review"},
-                    {"command":"cycle","description":"Queue a research cycle now"},
-                    {"command":"cancel","description":"Cancel a pending edit or reject prompt"},
-                ]})
+                menu[1],
+                &json!({"commands": commands, "language_code": "id"})
+            );
+            assert_eq!(
+                menu[2],
+                &json!({"commands": commands, "language_code": "en"})
+            );
+            let private = json!({"type": "all_private_chats"});
+            assert_eq!(menu[3], &json!({"commands": commands, "scope": private}));
+            assert_eq!(
+                menu[4],
+                &json!({"commands": commands, "scope": private, "language_code": "id"})
+            );
+            assert_eq!(
+                menu[5],
+                &json!({"commands": commands, "scope": private, "language_code": "en"})
             );
             for command in menu[0]["commands"].as_array().unwrap() {
                 let name = command["command"].as_str().unwrap();
@@ -1229,6 +1252,34 @@ fn setup_fails_when_bot_menu_is_not_confirmed() {
         assert_eq!(requests.len(), 4);
         assert!(requests[3].0.ends_with("setMyCommands"));
     }
+}
+
+#[test]
+fn setup_fails_when_a_language_scoped_bot_menu_is_not_confirmed() {
+    // Default scope confirms, the id scope does not: setup must fail
+    // rather than leave that client's menu stale.
+    let clock = Arc::new(TestClock::new(fixtures::now()));
+    let server = Server::new(vec![
+        Response::Json(
+            200,
+            json!({"ok":true,"result":{"id":99,"is_bot":true}}),
+            None,
+        ),
+        Response::Json(
+            200,
+            json!({"ok":true,"result":{"id":12345,"type":"private"}}),
+            None,
+        ),
+        Response::Json(200, json!({"ok":true,"result":{"url":""}}), None),
+        Response::Json(200, json!({"ok":true,"result":true}), None),
+        Response::Json(200, json!({"ok":true,"result":false}), None),
+    ]);
+    let error = server.client(clock).setup().unwrap_err();
+    assert_eq!(error.code, "COMMANDS_UNCONFIRMED");
+    server.handle.join().unwrap();
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[4].1["language_code"], "id");
 }
 
 #[test]
