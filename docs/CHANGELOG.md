@@ -6,7 +6,7 @@ Added, Changed, Fixed, and Known limitations.
 The package version is taken from [Cargo.toml](../Cargo.toml).
 Phase completion and verification results are taken from [NOTES.md](../NOTES.md).
 
-## Unreleased — two-engines and audit fix rounds (2026-12-19 to 2026-12-22)
+## Unreleased — two-engines and audit fix rounds (2026-12-19 to 2026-12-23)
 
 - Research + Persona two-engines direction shipped: deterministic Research
   briefs (Reddit, news RSS, manual X trends, observations, market,
@@ -24,9 +24,27 @@ Phase completion and verification results are taken from [NOTES.md](../NOTES.md)
 - Telegram review UX: copy part carries a mono/code entity for tap-to-copy
   (byte-identical text); bot command menu (`status`/`queue`/`cycle`/
   `cancel`) is asserted by the app at startup across default and
-  all-private-chats scopes (id/en), group/chat-specific lists deleted;
-  menu assertion failure degrades to a recorded stale-menu retry and never
-  blocks polling/sending.
+  all-private-chats scopes (none/id/en), with group, administrator, and
+  authorized-chat lists deleted in the same languages. Coverage limit:
+  language lists outside none/id/en and chat-specific lists for other
+  chats cannot be enumerated through the Bot API and may survive; they
+  only affect a client resolving exactly that language/chat and grant no
+  authority. Menu assertion failure degrades to a recorded stale-menu
+  retry (own backoff, poll-first dispatch) and never blocks
+  polling/sending.
+- Audit fix rounds (W1–W12, then A1–A4/B1–B2 residuals): provider cost
+  signals are scanned recursively over the whole wire body — any
+  charge-shaped field name, depth, array, or error object — and an
+  unscannable body (truncated, duplicate keys, deep nesting) with a
+  retained candidate arms the fail-closed billing block instead of
+  reading as free; persisted breaker state and billing re-arm records
+  require exact production shape with no duplicate keys; invalid
+  enabled schedules are disabled and audited on initialize regardless
+  of id/kind; research claim anchoring is clause-level with
+  token-bounded, negation-aware attribution and shall/would/scheduled/
+  tomorrow futures demoted; the 4-hour review gate lives inside the
+  shared review-apply path for CLI and Telegram alike; research
+  fetching refuses redirects and uses an honest user agent.
 - Recorded deviation: PersonaPlan parsing strips a single outer markdown
   fence before strict parsing (live Qwen4 fenced a valid plan on
   2026-12-20); see ARCHITECTURE §7.5. The five-cycle live acceptance

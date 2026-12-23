@@ -4,6 +4,7 @@ pub mod clock;
 pub mod config;
 pub mod domain;
 pub mod editorial;
+pub(crate) mod json_guard;
 pub mod observability;
 pub mod providers;
 pub mod research;

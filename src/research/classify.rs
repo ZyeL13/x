@@ -124,16 +124,46 @@ const SPECULATION_MARKERS: &[&str] = &[
     "predicted",
     "prediction",
     "plans to",
+    "plan to",
     "set to",
     "aims to",
     "hopes to",
     // W9: future/intent and hidden-motive phrasing is not a verified
     // present fact ("It will replace...", "going to ship", "the
-    // founder is secretly..."). Bare "will" is matched as a token in
-    // `is_speculation`, not as a substring ("william" must not trip).
+    // founder is secretly..."). Bare future auxiliaries are matched
+    // as tokens in `is_speculation`, not substrings ("william" and
+    // "shallot" must not trip).
     "going to",
     "secretly",
     "behind the scenes",
+    // W9 sibling: scheduled/tomorrow-class futures demote the same
+    // way will/shall/would do.
+    "scheduled to",
+    "scheduled for",
+    "tomorrow",
+    "upcoming",
+    "next week",
+    "next month",
+    "next year",
+    "in the future",
+    "is to",
+    "are to",
+    "about to",
+    "due to launch",
+    "due to ship",
+    "due to release",
+    // Negated-attribution tokens: the attribution verb is present
+    // only in negated form, so the clause is not anchored to a
+    // source at all (W9 sibling: unpublished/misstated/disconfirmed).
+    "unpublished",
+    "misstated",
+    "misreported",
+    "disconfirmed",
+    "unsaid",
+    "unannounced",
+    "unreported",
+    "unsubstantiated",
+    "unverified",
 ];
 const OPINION_MARKERS: &[&str] = &[
     "i think",
@@ -144,43 +174,175 @@ const OPINION_MARKERS: &[&str] = &[
     "feels like",
     "seems like",
 ];
-/// Phrasing that anchors a sentence to its source. Only an attributed
-/// sentence (or a human-attested summary, where the attestation covers
-/// the whole text) may join the verified claim: the adapter's
-/// "<feed> reported: ..." prefix covers its own sentence only, so a
-/// following unattributed sentence must not ride inside the verified
+/// Phrasing that anchors a clause to its source, matched as whole
+/// token sequences (W9 sibling): substring matching let negated
+/// forms anchor a claim ("not confirmed", "unpublished",
+/// "misstated" contains "stated"). Only an attributed clause (or a
+/// human-attested summary, where the attestation covers the whole
+/// text) may join the verified claim: the adapter's
+/// "<feed> reported: ..." prefix covers its own clause only, so a
+/// following unattributed clause must not ride inside the verified
 /// claim on that prefix (W9).
 const ATTRIBUTION_MARKERS: &[&str] = &[
-    "reported:",
-    "reported ",
+    "reported",
+    "reports",
     "according to",
-    "per the ",
+    "per the",
     "announced",
-    "said ",
-    "says ",
+    "announces",
+    "said",
+    "says",
     "published",
     "confirmed",
+    "confirms",
     "stated",
+    "states",
     "disclosed",
     "noted that",
     "wrote that",
 ];
+/// Negation tokens that demote an attribution when they appear in
+/// the few tokens before it ("not confirmed", "never announced",
+/// "hasn't said", "failed to confirm" via the attribution verb).
+const NEGATION_TOKENS: &[&str] = &[
+    "not", "never", "no", "without", "failed", "fails", "refused", "refuses", "denied", "denies",
+    "yet",
+];
+
+/// Word tokens of a normalized clause: alphanumerics and internal
+/// apostrophes, so "won't" and "it'll" stay single tokens while
+/// punctuation separates.
+fn tokens(normalized: &str) -> Vec<&str> {
+    normalized
+        .split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .map(|word| word.trim_matches('\''))
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// Start indices where the marker phrase occurs as whole tokens.
+fn phrase_positions(words: &[&str], marker: &str) -> Vec<usize> {
+    let phrase: Vec<&str> = marker.split_whitespace().collect();
+    if phrase.is_empty() || words.len() < phrase.len() {
+        return Vec::new();
+    }
+    (0..=words.len() - phrase.len())
+        .filter(|start| words[*start..*start + phrase.len()] == phrase[..])
+        .collect()
+}
 
 fn is_speculation(normalized: &str) -> bool {
-    if SPECULATION_MARKERS.iter().any(|m| normalized.contains(m)) {
+    let words = tokens(normalized);
+    if SPECULATION_MARKERS
+        .iter()
+        .any(|marker| !phrase_positions(&words, marker).is_empty())
+    {
         return true;
     }
-    // Future auxiliary as a whole token: "will", "it'll", "won't".
-    // A noun use ("the founder's will was read") also demotes; that is
-    // the fail-safe direction for a verified label.
-    normalized.split_whitespace().any(|word| {
-        let word = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'');
-        word == "will" || word == "won't" || word.ends_with("'ll")
+    // Future auxiliary as a whole token: will/shall/would, won't,
+    // shan't, and 'll contractions. A noun use ("the founder's will
+    // was read") also demotes; that is the fail-safe direction for a
+    // verified label.
+    words.iter().any(|word| {
+        matches!(
+            *word,
+            "will" | "shall" | "would" | "won't" | "shan't" | "wouldn't"
+        ) || word.ends_with("'ll")
     })
 }
 
+fn is_opinion(normalized: &str) -> bool {
+    let words = tokens(normalized);
+    OPINION_MARKERS
+        .iter()
+        .any(|marker| !phrase_positions(&words, marker).is_empty())
+}
+
+/// Token-bounded attribution with negation demotion: an attribution
+/// occurrence anchors the clause only when no negation token sits
+/// in the three tokens before it and it is not "reported by
+/// no/nobody/none". One clean occurrence is enough; a clause whose
+/// every attribution is negated is unattributed.
 fn is_attributed(normalized: &str) -> bool {
-    ATTRIBUTION_MARKERS.iter().any(|m| normalized.contains(m))
+    let words = tokens(normalized);
+    ATTRIBUTION_MARKERS.iter().any(|marker| {
+        phrase_positions(&words, marker).iter().any(|start| {
+            let before = &words[start.saturating_sub(3)..*start];
+            let negated_before = before
+                .iter()
+                .any(|word| NEGATION_TOKENS.contains(word) || word.ends_with("n't"));
+            let after = *start + marker.split_whitespace().count();
+            let negated_after = words.get(after).is_some_and(|word| *word == "by")
+                && words
+                    .get(after + 1)
+                    .is_some_and(|word| matches!(*word, "no" | "nobody" | "none"));
+            !negated_before && !negated_after
+        })
+    })
+}
+
+/// Split a sentence into clauses at separators that can carry an
+/// unattributed rider past an attributed head (W9 sibling):
+/// semicolons, commas, parentheses/brackets, spaced dashes, and
+/// "while"/"whereas". Each clause is classified on its own
+/// attribution; the colon in the adapter's "<feed> reported: ..."
+/// prefix deliberately does not split, so the attribution stays
+/// attached to the claim it anchors. Short fragments (< 12 chars)
+/// are dropped when sibling clauses exist, mirroring sentence
+/// handling; a lone short clause is kept for the caller to judge.
+fn clauses(sentence: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = sentence.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        let c = chars[index];
+        let spaced_dash = matches!(c, '-' | '–' | '—')
+            && (index == 0 || chars[index - 1].is_whitespace())
+            && (index + 1 >= chars.len() || chars[index + 1].is_whitespace());
+        if matches!(c, ';' | ',' | '(' | ')' | '[' | ']') || spaced_dash {
+            parts.push(std::mem::take(&mut current));
+            index += 1;
+            continue;
+        }
+        current.push(c);
+        index += 1;
+    }
+    parts.push(current);
+    // "while"/"whereas" as whole words split too.
+    let mut split: Vec<String> = Vec::new();
+    for part in parts {
+        let mut rest = part.as_str();
+        loop {
+            let lower = rest.to_ascii_lowercase();
+            let found = [" while ", " whereas "]
+                .iter()
+                .filter_map(|needle| lower.find(needle).map(|at| (at, needle.len())))
+                .min_by_key(|(at, _)| *at);
+            match found {
+                Some((at, width)) => {
+                    split.push(rest[..at].to_string());
+                    rest = &rest[at + width..];
+                }
+                None => {
+                    split.push(rest.to_string());
+                    break;
+                }
+            }
+        }
+    }
+    let cleaned: Vec<String> = split
+        .into_iter()
+        .map(|part| part.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|part| !part.is_empty())
+        .collect();
+    if cleaned.len() <= 1 {
+        return cleaned;
+    }
+    cleaned
+        .into_iter()
+        .filter(|part| part.chars().count() >= 12)
+        .collect()
 }
 
 fn excerpt_sentences(excerpt: &str) -> Vec<String> {
@@ -312,7 +474,7 @@ fn split_claims_detailed(candidate: &SourceCandidate) -> Result<(Vec<Claim>, Str
                     kept_summary.push(sentence.to_string());
                 }
             }
-        } else if OPINION_MARKERS.iter().any(|m| normalized.contains(m)) {
+        } else if is_opinion(&normalized) {
             if fits && extra_claims.len() < 3 {
                 extra_claims.push(Claim::opinion(truncate_chars(sentence, 500)));
                 if !extract_only {
@@ -345,26 +507,33 @@ fn split_claims_detailed(candidate: &SourceCandidate) -> Result<(Vec<Claim>, Str
                 .to_ascii_lowercase(),
         );
     } else {
+        // W9 sibling: classify per clause, not per sentence, so an
+        // unattributed rider after ; , () - or "while" cannot ride
+        // inside the verified claim on the head clause's attribution.
         for sentence in summary_sentences(&candidate.what_happened) {
+            for clause in clauses(&sentence) {
+                classify_sentence(
+                    &clause,
+                    false,
+                    &mut seen,
+                    &mut verified_parts,
+                    &mut extra_claims,
+                    &mut kept_summary,
+                );
+            }
+        }
+    }
+    for sentence in excerpt_sentences(&candidate.excerpt) {
+        for clause in clauses(&sentence) {
             classify_sentence(
-                &sentence,
-                false,
+                &clause,
+                true,
                 &mut seen,
                 &mut verified_parts,
                 &mut extra_claims,
                 &mut kept_summary,
             );
         }
-    }
-    for sentence in excerpt_sentences(&candidate.excerpt) {
-        classify_sentence(
-            &sentence,
-            true,
-            &mut seen,
-            &mut verified_parts,
-            &mut extra_claims,
-            &mut kept_summary,
-        );
     }
     let mut claims = Vec::new();
     if !verified_parts.is_empty() {

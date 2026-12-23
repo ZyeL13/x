@@ -486,6 +486,13 @@ impl Services {
     /// the full production record); `None` is corrupt. Recovery uses
     /// this to persist+audit the corrupt_blocked replacement.
     pub(crate) fn parse_persisted_checked(raw: &str) -> Option<Self> {
+        // A3: duplicate keys at any level are corrupt. Value dedups
+        // last-wins, so {"schema_version":999,"schema_version":1}
+        // would otherwise read as the empty state and a duplicated
+        // provider object could hide a blocker behind a clean copy.
+        if crate::json_guard::has_duplicate_or_unscannable(raw.as_bytes()) {
+            return None;
+        }
         let value: serde_json::Value = serde_json::from_str(raw).ok()?;
         let object = value.as_object()?;
         if object.len() == 1 {
@@ -561,9 +568,15 @@ fn valid_service(value: &serde_json::Value) -> bool {
             .as_str()
             .is_some_and(|blocker| !blocker.is_empty());
     let instant_ok = |field: &str| value[field].is_null() || value[field].as_i64().is_some();
+    // A3: blocked_until without a blocker is inconsistent — an expiry
+    // for a block that does not exist means the record was tampered
+    // with or half-written; production only sets the pair together
+    // (a blocker with no expiry is the legitimate no-expiry block).
+    let pair_ok = value["blocked_until"].is_null() || !value["blocker"].is_null();
     valid_breaker(&value["breaker"])
         && valid_breaker(&value["metadata_breaker"])
         && blocker_ok
+        && pair_ok
         && instant_ok("blocked_until")
         && instant_ok("not_before")
 }
@@ -1343,5 +1356,64 @@ mod tests {
         );
         assert_eq!(parsed.provider.not_before, services.provider.not_before);
         assert_eq!(parsed.schema_version, 1);
+    }
+
+    #[test]
+    fn a3_duplicate_keys_and_inconsistent_blocked_until_are_corrupt() {
+        // A3: duplicate keys at any level bypassed exact-shape
+        // validation through Value dedup; blocked_until without a
+        // blocker is an inconsistent pair. Both fail closed.
+        let full = serde_json::to_string(&Services::default()).unwrap();
+        let mut quota = Services::default();
+        quota.provider.blocker = Some("daily_quota".into());
+        let quota_raw = serde_json::to_string(&quota).unwrap();
+        let cases = [
+            // Duplicate schema_version: last-wins read as empty state.
+            "{\"schema_version\":999,\"schema_version\":1}".to_string(),
+            // Duplicate provider: clean copy hides the quota blocker.
+            format!(
+                "{{\"schema_version\":1,\"market\":{},\"provider\":{},\"provider\":{}}}",
+                serde_json::to_string(&Services::default().market).unwrap(),
+                serde_json::to_string(&quota.provider).unwrap(),
+                serde_json::to_string(&Services::default().provider).unwrap(),
+            ),
+            // Duplicate nested field inside a service.
+            full.replacen(
+                "\"blocker\":null",
+                "\"blocker\":\"daily_quota\",\"blocker\":null",
+                1,
+            ),
+            // Escaped duplicate key.
+            "{\"schema_version\":1,\"\\u0073chema_version\":1}".to_string(),
+        ];
+        for raw in cases {
+            assert!(
+                Services::parse_persisted_checked(&raw).is_none(),
+                "duplicate keys must be corrupt: {raw}"
+            );
+            let services = Services::parse_persisted(&raw);
+            assert_eq!(
+                services.provider.blocker.as_deref(),
+                Some(BREAKERS_CORRUPT_BLOCKER),
+                "{raw}"
+            );
+        }
+        // blocked_until with blocker null: inconsistent pair.
+        let mut value = serde_json::to_value(Services::default()).unwrap();
+        value["provider"]["blocked_until"] = serde_json::json!(1_797_390_000_000i64);
+        assert!(Services::parse_persisted_checked(&value.to_string()).is_none());
+        // Controls: the consistent pairs round-trip (blocker with
+        // expiry, blocker without expiry, neither).
+        let mut paired = Services::default();
+        paired.provider.blocker = Some("daily_quota".into());
+        paired.provider.blocked_until =
+            Some(chrono::DateTime::from_timestamp_millis(1_797_390_000_000).unwrap());
+        let raw = serde_json::to_string(&paired).unwrap();
+        assert_eq!(
+            Services::parse_persisted(&raw).provider.blocker.as_deref(),
+            Some("daily_quota")
+        );
+        assert!(Services::parse_persisted_checked(&quota_raw).is_some());
+        assert!(Services::parse_persisted_checked(&full).is_some());
     }
 }

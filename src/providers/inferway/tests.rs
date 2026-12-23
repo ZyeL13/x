@@ -770,3 +770,112 @@ fn w1_cost_anywhere_arms_billing_even_when_candidate_not_retained() {
         FreeEligibility::Ineligible
     );
 }
+
+#[test]
+fn a1_a2_cost_any_name_anywhere_and_unscannable_bodies_arm() {
+    // A2: renamed/relocated charge fields arm+persist exactly like
+    // cost_usd did; A1: unscannable bodies (deep unknown field,
+    // duplicate keys, truncation) with a candidate or a visible
+    // charge never read as free.
+    let persists = |error: &ProviderError| {
+        error.code == ProviderCode::FreeTierIneligible
+            || error
+                .received
+                .as_deref()
+                .and_then(|received| received.reported_cost_usd)
+                .is_some_and(|cost| cost > rust_decimal::Decimal::ZERO)
+    };
+    let mut bodies: Vec<(u16, Vec<u8>)> = Vec::new();
+    for insert in [
+        json!({"usage": {"cost": 0.25}}),
+        json!({"usage": {"total_cost": 0.25}}),
+        json!({"total_cost": 0.25}),
+        json!({"cost": 0.25}),
+        json!({"error": {"cost_usd": 0.25}}),
+        json!({"billing": {"amount": 0.25}}),
+        json!({"data": [{"cost_usd": 0.25}]}),
+        json!({"Cost_USD": 0.25}),
+        json!({"costUsd": "0.25"}),
+        json!({"price": 0.25}),
+        json!({"amount_due": 2.5e-1}),
+    ] {
+        let mut value = good_value();
+        for (key, field) in insert.as_object().unwrap() {
+            if key == "usage" {
+                value["usage"]["cost"] = field["cost"].clone();
+                if field.get("total_cost").is_some() {
+                    value["usage"]["total_cost"] = field["total_cost"].clone();
+                }
+            } else {
+                value[key] = field.clone();
+            }
+        }
+        bodies.push((200, body_of(&value)));
+    }
+    // choices[0]-nested and usage.details-nested charges.
+    let mut value = good_value();
+    value["choices"][0]["cost_usd"] = json!(0.25);
+    bodies.push((200, body_of(&value)));
+    let mut value = good_value();
+    value["usage"]["details"] = json!({"cost_usd": 0.25});
+    bodies.push((200, body_of(&value)));
+    // 429 quota envelope carrying a renamed charge.
+    let mut value = good_value();
+    value["error"] = json!({"code": "quota_exceeded", "cost_usd": 0.25});
+    bodies.push((429, body_of(&value)));
+    // A1 deep unknown field beside a visible cost (Value parse
+    // fails on recursion; the candidate still parses).
+    let good = String::from_utf8(body_of(&good_value())).unwrap();
+    let deep = format!(
+        "{{\"cost_usd\":0.25,\"deep\":{}1{},{}",
+        "[".repeat(200),
+        "]".repeat(200),
+        &good[1..]
+    );
+    bodies.push((200, deep.into_bytes()));
+    // A1 duplicate cost keys: malformed wire, visible charge arms.
+    let dup = format!("{{\"cost_usd\":0,\"cost_usd\":0.25,{}", &good[1..]);
+    bodies.push((200, dup.into_bytes()));
+    // A1 duplicate unknown key, zero cost: unscannable candidate
+    // arms even with no visible charge.
+    let dup_unknown = format!("{{\"cost_usd\":0,\"x\":1,\"x\":2,{}", &good[1..]);
+    bodies.push((200, dup_unknown.into_bytes()));
+    for (status, body) in bodies {
+        let (mut adapter, _clock) = primed(vec![Ok(reply(status, &body))], 0);
+        let error = adapter.complete(&request()).unwrap_err();
+        assert!(persists(&error), "status {status}: {error:?}");
+        assert_eq!(
+            adapter.quota_status().unwrap().free_eligibility,
+            FreeEligibility::Ineligible,
+            "status {status}"
+        );
+    }
+    // Truncated body with visible cost + body failure: arms.
+    let mut truncated = reply(200, br#"{"cost_usd":0.25,"choices":[{"message":"#);
+    truncated.body_failure = Some(BodyFailure::Incomplete);
+    let (mut adapter, _clock) = primed(vec![Ok(truncated)], 0);
+    let error = adapter.complete(&request()).unwrap_err();
+    assert!(persists(&error), "{error:?}");
+    assert_eq!(
+        adapter.quota_status().unwrap().free_eligibility,
+        FreeEligibility::Ineligible
+    );
+    // Controls: zero/absent everywhere and catalogue pricing stay
+    // free; metadata total_cost arms while pricing does not.
+    let mut value = good_value();
+    value["usage"]["cost"] = json!(0);
+    value["total_cost"] = json!("0.00");
+    value["pricing"] = json!({"input": 0.048, "output": 0.288});
+    let (mut adapter, _clock) = primed(vec![Ok(reply(200, &body_of(&value)))], 0);
+    assert!(adapter.complete(&request()).is_ok());
+    let metadata = br#"{"data":[{"id":"qwen/qwen4-35b-a3b-uncensored","total_cost":0.25}]}"#;
+    let (mut adapter, _clock) = make_adapter(vec![Ok(reply(200, metadata))], 0);
+    assert_eq!(
+        adapter.capabilities(MODEL).unwrap_err().code,
+        ProviderCode::FreeTierIneligible
+    );
+    assert_eq!(
+        adapter.quota_status().unwrap().free_eligibility,
+        FreeEligibility::Ineligible
+    );
+}

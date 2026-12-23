@@ -108,7 +108,24 @@ impl StateLock {
             reject_file_alias(&directory.join(name))?;
         }
         let file = private_file(&directory.join("run.lock"))?;
-        file.try_lock().map_err(|_| StoreError::AlreadyRunning)?;
+        // Bounded retry on WouldBlock only: flock locks ride the open
+        // file description, so a child forked by any thread between
+        // open and exec briefly holds this lock even after the owner
+        // dropped it (the AlreadyRunning reopen flake under parallel
+        // test load, where sibling tests spawn crash-child processes).
+        // A genuine second instance still gets AlreadyRunning, at
+        // most ~500ms later; other lock errors fail immediately.
+        let mut attempt = 0;
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if attempt < 50 => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => return Err(StoreError::AlreadyRunning),
+            }
+        }
         reject_file_alias(&directory.join("run.lock"))?;
         Ok(Self {
             _file: file,
@@ -406,17 +423,37 @@ impl Store {
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<_, _>>()?;
         for (request_json, response_json) in rows {
-            // W3: an unparseable record (e.g. 200-deep nesting past
+            // W3/A4: an unparseable record (e.g. 200-deep nesting past
             // serde_json's recursion limit) must fail closed as
             // blocked, never propagate Payload into a startup crash
-            // loop. An unparseable request cannot prove it belongs to
-            // another model, so it blocks too; a parseable request for
-            // another model is skipped without parsing its response.
+            // loop. Only a request in the exact production shape
+            // (schema_version 1 plus a non-empty string
+            // request.selected_model, no duplicate keys anywhere)
+            // for another model is skipped without parsing its
+            // response; every other shape — null/array/missing/
+            // mistyped/case-changed selected_model, wrong or missing
+            // schema_version, duplicate keys — cannot prove it
+            // belongs to another model, so it blocks.
+            if crate::json_guard::has_duplicate_or_unscannable(request_json.as_bytes()) {
+                return Ok(true);
+            }
             let Ok(request) = serde_json::from_str::<Value>(&request_json) else {
                 return Ok(true);
             };
-            if request["request"]["selected_model"].as_str() != Some(model) {
+            let selected_model = request["request"]["selected_model"]
+                .as_str()
+                .filter(|selected| !selected.trim().is_empty());
+            if request["schema_version"].as_u64() != Some(1) || selected_model.is_none() {
+                return Ok(true);
+            }
+            if selected_model != Some(model) {
                 continue;
+            }
+            // Duplicate keys in the response wrapper could hide an
+            // earlier FREE_TIER_INELIGIBLE/positive-cost record
+            // behind a clean last value (Value dedups): fail closed.
+            if crate::json_guard::has_duplicate_or_unscannable(response_json.as_bytes()) {
+                return Ok(true);
             }
             let Ok(value) = serde_json::from_str::<Value>(&response_json) else {
                 return Ok(true);
@@ -848,13 +885,15 @@ pub(crate) mod medium_tests {
             allowance_reduced: false,
             metadata: ResponseMetadata::default(),
         };
-        // Reported usage counts max(total, input+output).
+        // Reported usage counts max(total, input+output). The
+        // request carries selected_model like production (A4: a
+        // model attempt without it is a wrong-shape record).
         let current = store.job(job).unwrap();
         let attempt = store
             .reserve_operation(
                 Some(&current),
                 Operation::ModelPost,
-                json!({}),
+                json!({"selected_model":"qwen/qwen4-35b-a3b-uncensored"}),
                 now,
                 8,
                 6000,
@@ -1153,6 +1192,85 @@ pub(crate) mod medium_tests {
         // Unparseable request_json cannot prove it is another model's
         // record, so it also fails closed instead of erroring.
         insert(&deep, &free);
+        assert!(store.provider_billing_blocked(model).unwrap());
+    }
+
+    #[test]
+    fn a4_wrong_shape_request_record_blocks_instead_of_skipping() {
+        // A4: only a well-formed other-model request (schema_version
+        // 1 + string selected_model, no duplicate keys) is skipped.
+        // Every wrong shape blocks, because it cannot prove the
+        // billing response belongs to another model.
+        let root = tempfile::tempdir().unwrap();
+        let now = 1_797_390_000_000;
+        let store = Store::open(&root.path().join("state"), now).unwrap();
+        let model = "qwen/qwen4-35b-a3b-uncensored";
+        let free = serde_json::to_string(&json!({
+            "schema_version": 1,
+            "received": ReceivedAttempt::Error(ProviderError::new(
+                ProviderCategory::TransientService,
+                ProviderCode::TransientService,
+                DeliveryCertainty::ResponseReceived,
+            )),
+        }))
+        .unwrap();
+        let insert = |request_json: &str, response_json: &str| {
+            store
+                .read()
+                .execute(
+                    "INSERT INTO attempts(operation,expected_version,request_hash,request_json,started_at,outcome,response_json) VALUES('model',1,'hash',?1,?2,'received',?3)",
+                    params![request_json, now, response_json],
+                )
+                .unwrap();
+        };
+        // Control: well-formed other-model record is skipped, the
+        // free record for this model underneath clears the block.
+        insert(
+            &json!({"schema_version":1,"request":{"selected_model":model}}).to_string(),
+            &free,
+        );
+        insert(
+            &json!({"schema_version":1,"request":{"selected_model":"other/model"}}).to_string(),
+            &free,
+        );
+        assert!(!store.provider_billing_blocked(model).unwrap());
+        for wrong in [
+            "null",
+            "[]",
+            "{}",
+            "42",
+            r#"{"request":{"selected_model":"other/model"}}"#,
+            r#"{"schema_version":2,"request":{"selected_model":"other/model"}}"#,
+            r#"{"schema_version":"1","request":{"selected_model":"other/model"}}"#,
+            r#"{"schema_version":1,"request":null}"#,
+            r#"{"schema_version":1,"request":{}}"#,
+            r#"{"schema_version":1,"request":{"selected_model":null}}"#,
+            r#"{"schema_version":1,"request":{"selected_model":42}}"#,
+            r#"{"schema_version":1,"request":{"selected_model":""}}"#,
+            r#"{"schema_version":1,"request":{"selected_model":"  "}}"#,
+            r#"{"schema_version":1,"request":{"Selected_Model":"other/model"}}"#,
+            r#"{"schema_version":1,"request":{"selected_model":"other/model","selected_model":"other/model"}}"#,
+            r#"{"schema_version":999,"schema_version":1,"request":{"selected_model":"other/model"}}"#,
+        ] {
+            insert(wrong, &free);
+            assert!(
+                store.provider_billing_blocked(model).unwrap(),
+                "wrong-shape request must block: {wrong}"
+            );
+            // Remove the wrong-shape row so the next case is latest.
+            store
+                .read()
+                .execute(
+                    "DELETE FROM attempts WHERE id=(SELECT max(id) FROM attempts)",
+                    [],
+                )
+                .unwrap();
+        }
+        // Duplicate keys in the response wrapper block too.
+        insert(
+            &json!({"schema_version":1,"request":{"selected_model":model}}).to_string(),
+            &format!("{{\"schema_version\":999,{}", &free[1..]),
+        );
         assert!(store.provider_billing_blocked(model).unwrap());
     }
 }

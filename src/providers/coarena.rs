@@ -1182,6 +1182,11 @@ impl Coarena {
         };
         let mut choice_issue = None;
         let mut money_invalid = false;
+        // A1/A2 sibling scan (see below): run before the wire-shape
+        // decision so a charge on an unparseable/error body still
+        // lands on the retained candidate record.
+        let scan = crate::json_guard::scan_cost(&reply.body, true);
+        candidate.reported_cost_usd = scan.positive;
         if let Ok(wire) = &wire {
             candidate.returned_model.clone_from(&wire.model);
             if candidate.provider_request_id.is_none() {
@@ -1203,13 +1208,23 @@ impl Coarena {
                 .cost_usd
                 .as_ref()
                 .or_else(|| wire.usage.as_ref().and_then(|u| u.cost_usd.as_ref()));
-            candidate.reported_cost_usd = cost.and_then(MoneyWire::decimal);
+            // The recursive raw scan (estimates and catalogue pricing
+            // excluded) raises the reported cost to the largest
+            // charge anywhere in the wire; an unparseable charge or
+            // an unscannable body with this retained candidate is
+            // malformed, fail-closed.
+            candidate.reported_cost_usd = match (cost.and_then(MoneyWire::decimal), scan.positive) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
             candidate.estimated_cost_usd = wire
                 .estimated_cost_usd
                 .as_ref()
                 .and_then(MoneyWire::decimal);
             money_invalid = cost.is_some() && candidate.reported_cost_usd.is_none()
-                || wire.estimated_cost_usd.is_some() && candidate.estimated_cost_usd.is_none();
+                || wire.estimated_cost_usd.is_some() && candidate.estimated_cost_usd.is_none()
+                || scan.unparseable
+                || scan.unscannable;
             if wire.choices.len() == 1 {
                 let choice = &wire.choices[0];
                 candidate.assistant_content = choice.message.content.clone().unwrap_or_default();

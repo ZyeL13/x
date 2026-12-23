@@ -1086,3 +1086,37 @@ fn extreme_decimal_quota_metadata_never_panics_and_fails_closed() {
     assert_eq!(parse_decimal("1000000"), Some(Decimal::from(1_000_000)));
     assert_eq!(parse_decimal("1000000.01"), None);
 }
+
+#[test]
+fn a2_sibling_renamed_or_deep_cost_is_recorded_not_hidden() {
+    // A1/A2 sibling (Coarena): a charge under a renamed/deep/array
+    // field raises the retained reported cost instead of hiding
+    // spend; an unparseable charge or duplicate keys fail closed.
+    let original: Value = serde_json::from_slice(GOOD).unwrap();
+    for mutate in [
+        |value: &mut Value| value["total_cost"] = json!(0.25),
+        |value: &mut Value| value["usage"]["cost"] = json!("0.25"),
+        |value: &mut Value| value["billing"] = json!({"amount": 0.25}),
+        |value: &mut Value| value["choices"][0]["cost_usd"] = json!(0.25),
+    ] {
+        let mut value = original.clone();
+        mutate(&mut value);
+        let response = parsed(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(
+            response.reported_cost_usd,
+            Some(Decimal::new(25, 2)),
+            "{value}"
+        );
+    }
+    // Unparseable renamed charge: malformed, candidate retained.
+    let mut value = original.clone();
+    value["total_cost"] = json!("not-money");
+    let error = parsed(&serde_json::to_vec(&value).unwrap()).unwrap_err();
+    assert_eq!(error.code, ProviderCode::MalformedResponse);
+    assert!(error.received.is_some());
+    // Duplicate keys: unscannable body with a candidate fails closed.
+    let good = String::from_utf8(GOOD.to_vec()).unwrap();
+    let dup = format!("{{\"x\":1,\"x\":2,{}", &good[1..]);
+    let error = parsed(dup.as_bytes()).unwrap_err();
+    assert_eq!(error.code, ProviderCode::MalformedResponse);
+}

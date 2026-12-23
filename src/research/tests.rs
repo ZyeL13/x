@@ -1152,3 +1152,92 @@ fn w9_unattributed_and_future_sentences_are_not_verified() {
     assert_eq!(claims[0].status, ClaimStatus::Verified);
     assert!(claims[0].statement.contains("backed up"), "{claims:?}");
 }
+
+#[test]
+fn w9_sibling_negated_attribution_clause_riders_and_futures_not_verified() {
+    // W9 sibling: negated substring attribution, clause-riding via
+    // ; , () - while, and shall/would/scheduled-to/tomorrow futures
+    // all entered the verified claim. None may now; a clean
+    // attributed head clause still verifies.
+    let verified_text = |what_happened: &str| {
+        let mut item = candidate(
+            SourceKind::News,
+            "Agent framework release",
+            now() - TimeDelta::hours(2),
+        );
+        item.what_happened = what_happened.into();
+        item.excerpt = String::new();
+        let claims = classify::split_claims(&item).unwrap();
+        claims
+            .iter()
+            .filter(|c| c.status == ClaimStatus::Verified)
+            .map(|c| c.statement.clone())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    // Negated attribution never anchors.
+    for text in [
+        "The launch was not confirmed by the team today.",
+        "The team has not announced the launch yet today.",
+        "The launch was never reported by any outlet today.",
+        "An unpublished report describes the secret launch.",
+        "The misstated release claims the queue shipped today.",
+        "The disconfirmed rumor says the founder sold shares.",
+        "The unsaid plan involves selling the whole treasury.",
+        "The launch was reported by nobody at the event today.",
+        "The team failed to confirm the launch happened today.",
+        "No outlet confirmed the launch happened today at all.",
+    ] {
+        assert_eq!(verified_text(text), "", "{text}");
+    }
+    // Clause riders do not ride on the head clause's attribution.
+    for (text, rider) in [
+        (
+            "Fixture News reported: The framework shipped a scheduler; the founder sold his shares.",
+            "sold his shares",
+        ),
+        (
+            "Fixture News reported: The framework shipped a scheduler, and the founder sold shares.",
+            "sold shares",
+        ),
+        (
+            "Fixture News reported: The framework shipped a scheduler (the founder sold shares).",
+            "sold shares",
+        ),
+        (
+            "Fixture News reported: The framework shipped a scheduler - the founder sold shares.",
+            "sold shares",
+        ),
+        (
+            "Fixture News reported: The framework shipped a scheduler while the founder sold shares.",
+            "sold shares",
+        ),
+        (
+            "Fixture News reported: The framework shipped a scheduler whereas insiders dumped tokens.",
+            "dumped tokens",
+        ),
+    ] {
+        let verified = verified_text(text);
+        assert!(verified.contains("shipped a scheduler"), "{text}: {verified}");
+        assert!(!verified.contains(rider), "{text}: {verified}");
+    }
+    // Shall/would/scheduled/tomorrow-class futures demote.
+    for text in [
+        "Fixture News reported: The framework shall replace every tool.",
+        "Fixture News reported: The framework would replace every tool.",
+        "Fixture News reported: The launch is scheduled to happen soon.",
+        "Fixture News reported: The launch happens tomorrow morning.",
+        "Fixture News reported: The upcoming launch changes everything.",
+        "Fixture News reported: The team is about to ship the queue.",
+    ] {
+        assert_eq!(verified_text(text), "", "{text}");
+    }
+    // Controls: clean attribution verifies, including a second
+    // clause with its own attribution and a negated object (the
+    // attribution itself is not negated).
+    let verified = verified_text(
+        "Fixture News reported: The framework shipped a scheduler. The team confirmed no outage occurred.",
+    );
+    assert!(verified.contains("shipped a scheduler"), "{verified}");
+    assert!(verified.contains("confirmed no outage"), "{verified}");
+}

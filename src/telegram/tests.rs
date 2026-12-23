@@ -1270,7 +1270,7 @@ fn startup_setup_verifies_private_chat_and_blocks_webhook_without_mutating_it() 
 }
 
 #[test]
-fn setup_fails_when_bot_menu_is_not_confirmed() {
+fn strict_setup_fails_when_bot_menu_is_not_confirmed() {
     for (result, code) in [
         (json!({"ok":true,"result":false}), "COMMANDS_UNCONFIRMED"),
         (
@@ -1303,8 +1303,8 @@ fn setup_fails_when_bot_menu_is_not_confirmed() {
 }
 
 #[test]
-fn setup_fails_when_a_language_scoped_bot_menu_is_not_confirmed() {
-    // Default scope confirms, the id scope does not: setup must fail
+fn strict_setup_fails_when_a_language_scoped_bot_menu_is_not_confirmed() {
+    // Default scope confirms, the id scope does not: strict setup() must fail
     // rather than leave that client's menu stale.
     let clock = Arc::new(TestClock::new(fixtures::now()));
     let server = Server::new(vec![
@@ -1357,6 +1357,9 @@ fn menu_failure_at_setup_still_polls_and_menu_retries_on_its_own_schedule() {
         ),
         // Poll proceeds despite the stale menu.
         Response::Json(200, json!({"ok":true,"result":[]}), None),
+        // B1: at menu due time a due poll still goes first; the
+        // menu retry takes the following dispatch slot.
+        Response::Json(200, json!({"ok":true,"result":[]}), None),
     ];
     for _ in 0..15 {
         script.push(Response::Json(200, json!({"ok":true,"result":true}), None));
@@ -1379,7 +1382,13 @@ fn menu_failure_at_setup_still_polls_and_menu_retries_on_its_own_schedule() {
     let tg = deliver::state(store.read()).unwrap();
     assert_eq!(tg.last_poll.as_deref(), Some("success"));
     assert!(tg.menu_stale, "menu still stale until its retry");
-    // At menu due time the menu leg retries and clears.
+    // B1: at menu due time the due poll preempts the menu leg
+    // (15 sequential menu calls must not delay polling); the menu
+    // retry then runs on the next dispatch and clears.
+    assert!(roles.dispatch(&mut store, now() + 60_000, false).unwrap());
+    roles.wait_for_test(&mut store, now() + 60_000).unwrap();
+    let tg = deliver::state(store.read()).unwrap();
+    assert!(tg.menu_stale, "poll went first, menu not yet retried");
     assert!(roles.dispatch(&mut store, now() + 60_000, false).unwrap());
     roles.wait_for_test(&mut store, now() + 60_000).unwrap();
     let tg = deliver::state(store.read()).unwrap();
@@ -1390,15 +1399,16 @@ fn menu_failure_at_setup_still_polls_and_menu_retries_on_its_own_schedule() {
     let requests = server.requests.lock().unwrap();
     let paths: Vec<&str> = requests.iter().map(|(path, _)| path.as_str()).collect();
     assert!(paths[4].ends_with("getUpdates"), "{paths:?}");
+    assert!(paths[5].ends_with("getUpdates"), "{paths:?}");
     assert_eq!(
-        paths[5..11]
+        paths[6..12]
             .iter()
             .filter(|path| path.ends_with("setMyCommands"))
             .count(),
         6
     );
     assert_eq!(
-        paths[11..]
+        paths[12..]
             .iter()
             .filter(|path| path.ends_with("deleteMyCommands"))
             .count(),

@@ -63,10 +63,15 @@ impl TelegramRoles {
                 state.setup_blocked = false;
                 state.setup_attempts = 0;
                 state.setup_due = now;
-                // Fresh menu schedule per process; the stale flag
-                // itself clears only on a confirmed assertion (W4).
-                state.menu_attempts = 0;
-                state.menu_due = now;
+                // Menu backoff survives restarts: resetting attempts/
+                // due per process let a crash-looping controller
+                // hammer setMyCommands past its own backoff. The
+                // startup setup leg still asserts the menu once; a
+                // failure there escalates the persisted backoff (W4).
+                if !state.menu_stale {
+                    state.menu_attempts = 0;
+                    state.menu_due = 0;
+                }
                 state.poll_blocked = false;
                 state.send_blocked = false;
                 deliver::save_state(tx, &state)
@@ -257,22 +262,17 @@ impl TelegramRoles {
                     .dispatch(ReceiveTask::Setup)?;
                 self.receive_flight = true;
                 progress = true;
-            } else if self.verified && state.menu_stale && now >= state.menu_due {
-                // Menu retry (W4) ahead of the next poll: it is a
-                // short bounded leg, while a poll can long-wait; the
-                // poll follows on the next dispatch. Poll/send are
-                // never gated on the menu state.
-                self.receiver
-                    .as_ref()
-                    .unwrap()
-                    .dispatch(ReceiveTask::Menu)?;
-                self.receive_flight = true;
-                progress = true;
             } else if self.verified
                 && !state.poll_blocked
                 && now >= state.poll_due
                 && (!once || !self.polled_once)
             {
+                // B1: poll first. The menu retry leg is 15 sequential
+                // calls at the setup timeout; dispatching it ahead of
+                // a due poll delayed polling by up to ~225s on a
+                // slow-success tail. A completed poll sets poll_due
+                // 1s out, so the menu retry takes the next dispatch
+                // slot and is not starved.
                 let offset = store.telegram_cursor(now)?;
                 self.receiver
                     .as_ref()
@@ -280,6 +280,13 @@ impl TelegramRoles {
                     .dispatch(ReceiveTask::Poll { offset, once })?;
                 self.receive_flight = true;
                 self.polled_once = true;
+                progress = true;
+            } else if self.verified && state.menu_stale && now >= state.menu_due {
+                self.receiver
+                    .as_ref()
+                    .unwrap()
+                    .dispatch(ReceiveTask::Menu)?;
+                self.receive_flight = true;
                 progress = true;
             }
         }

@@ -295,10 +295,13 @@ impl Inferway {
             self.settings.http.completion_max_bytes,
         )?;
         let envelope = error_envelope(&reply.body);
-        // W1: a cost signal on the metadata wire is a billing signal
-        // too, whatever the status; there is no retained candidate
-        // here to carry it, so it reclassifies to FreeTierIneligible.
-        let billing = cost_signal(&reply.body).is_billing();
+        // W1/A1/A2: a charge-shaped field anywhere on the metadata
+        // wire is a billing signal too, whatever the status; there is
+        // no retained candidate here to carry it, so it reclassifies
+        // to FreeTierIneligible. Price/catalogue shapes are excluded
+        // (the live /models body carries pricing:{input,output}).
+        let scan = crate::json_guard::scan_cost(&reply.body, false);
+        let billing = scan.is_billing();
         if reply.body_failure.is_some() || !(200..300).contains(&reply.status) || envelope.is_some()
         {
             let mut error = if reply.body_failure.is_some() {
@@ -315,7 +318,13 @@ impl Inferway {
             self.note_error_block(&error, self.clock.now_utc());
             return Err(error);
         }
-        if billing {
+        let capabilities = parse_models(&reply);
+        // A1: an unscannable metadata body (duplicate keys, deep
+        // unknown field, truncation) that still parses as a usable
+        // model list cannot prove free; arm instead of accepting it.
+        // Unscannable + unparseable is just malformed, no candidate
+        // was retained and no charge was visible.
+        if billing || (scan.unscannable && capabilities.is_ok()) {
             let mut error = provider_error(
                 ProviderCategory::Authentication,
                 ProviderCode::FreeTierIneligible,
@@ -329,7 +338,7 @@ impl Inferway {
             self.note_error_block(&error, self.clock.now_utc());
             return Err(error);
         }
-        let capabilities = parse_models(&reply)?;
+        let capabilities = capabilities?;
         self.capabilities = Some((self.clock.monotonic(), capabilities.clone()));
         Ok(capabilities)
     }
@@ -691,11 +700,16 @@ impl Inferway {
         // (late-commit keepalives); an error envelope can then arrive inside
         // a 200 body. Classify it before looking for choices.
         let envelope = error_envelope(&reply.body);
-        // W1: scan the raw wire for a cost signal (top-level or
-        // usage-nested) before any model/choices retention decision,
-        // so a positive/unparseable cost is never lost when the
-        // candidate is not retained.
-        let billing = cost_signal(&reply.body).is_billing();
+        // W1/A1/A2: scan the whole raw wire recursively for a
+        // charge-shaped field (any name variant, any depth, arrays,
+        // error/metadata objects) before any model/choices retention
+        // decision, so a positive/unparseable cost is never lost when
+        // the candidate is not retained. A body the scan cannot fully
+        // account for (truncated, duplicate keys, deep nesting) is
+        // `unscannable`: with a retained candidate it arms too, never
+        // free.
+        let scan = crate::json_guard::scan_cost(&reply.body, true);
+        let billing = scan.is_billing();
         if reply.body_failure.is_some() || !(200..300).contains(&reply.status) || envelope.is_some()
         {
             let mut error = if reply.body_failure.is_some() {
@@ -707,11 +721,15 @@ impl Inferway {
                 if wire.model == MODEL {
                     if let Some(choice) = wire.choices.first() {
                         error.received = Some(Box::new(
-                            self.candidate(reply, &wire, choice, effective, requested),
+                            self.candidate(reply, &wire, choice, effective, requested, &scan),
                         ));
                     }
                 }
             }
+            // A1: unscannable + retained candidate arms even with no
+            // visible charge; unscannable with no candidate and no
+            // visible charge is just the error it already is.
+            let billing = billing || (scan.unscannable && error.received.is_some());
             if billing && !carries_positive_cost(&error) {
                 // The retained candidate (if any) cannot carry this
                 // signal (model mismatch, no choices, or an
@@ -741,7 +759,7 @@ impl Inferway {
             }
             error
         })?;
-        let candidate = self.candidate(reply, &wire, choice, effective, requested);
+        let candidate = self.candidate(reply, &wire, choice, effective, requested, &scan);
         let received = |category, code| {
             let mut error = provider_error(category, code, DeliveryCertainty::ResponseReceived);
             error.http_status = Some(reply.status);
@@ -751,10 +769,11 @@ impl Inferway {
         // A positive reported cost on a 200 is a billing signal: the free
         // proof is void and the candidate must never become a draft. An
         // unparseable/negative/out-of-magnitude cost cannot prove free
-        // either, so it fails closed the same way. Top-level and
-        // usage-nested costs both count (W1); zero/absent/null in both
-        // places is the only free shape.
-        if billing {
+        // either, so it fails closed the same way (W1/A2: any
+        // charge-shaped field anywhere in the wire). An unscannable
+        // body with this retained candidate arms too (A1): zero/absent
+        // everywhere in a fully scannable body is the only free shape.
+        if billing || scan.unscannable {
             return Err(received(
                 ProviderCategory::Authentication,
                 ProviderCode::FreeTierIneligible,
@@ -864,6 +883,7 @@ impl Inferway {
         choice: &ChoiceWire,
         effective: u32,
         requested: u32,
+        scan: &crate::json_guard::CostScan,
     ) -> CompletionResponse {
         let usage = wire.usage.as_ref();
         let header = |name: &str| reply.headers.get(name).cloned();
@@ -897,7 +917,13 @@ impl Inferway {
                     .and_then(|usage| usage.completion_tokens_details.as_ref())
                     .and_then(|details| details.reasoning_tokens),
             },
-            reported_cost_usd: reported_cost(wire),
+            // A2: the retained candidate carries the largest charge
+            // found anywhere in the wire, not only the two declared
+            // locations, so persistence re-arms from it after restart.
+            reported_cost_usd: match (reported_cost(wire), scan.positive) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            },
             estimated_cost_usd: None,
             elapsed: reply.elapsed,
             effective_output_tokens: effective,
@@ -1060,54 +1086,6 @@ fn parse_reset(value: &str) -> Option<DateTime<Utc>> {
         .map(|at| at.with_timezone(&Utc))
 }
 
-/// Billing signal carried by a wire body (W1): a parseable positive
-/// cost, or an unparseable one (non-numeric, negative, out of
-/// magnitude), at the top level or nested under `usage`. Absent,
-/// null, and explicit zero in both places are free. Scanned on the
-/// raw JSON so model mismatch, empty/missing choices, and error
-/// statuses cannot drop it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CostSignal {
-    Free,
-    Positive(rust_decimal::Decimal),
-    Unparseable,
-}
-impl CostSignal {
-    fn is_billing(self) -> bool {
-        !matches!(self, Self::Free)
-    }
-}
-fn cost_signal(body: &[u8]) -> CostSignal {
-    let Ok(value) = serde_json::from_slice::<Value>(body) else {
-        return CostSignal::Free;
-    };
-    let mut signal = CostSignal::Free;
-    for cost in [
-        value.get("cost_usd"),
-        value.get("usage").and_then(|usage| usage.get("cost_usd")),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        match money(cost) {
-            Ok(None) => {}
-            Ok(Some(amount)) if amount > rust_decimal::Decimal::ZERO => {
-                // A parseable positive is the persistable form; it
-                // wins over an unparseable sibling.
-                if !matches!(signal, CostSignal::Positive(existing) if existing >= amount) {
-                    signal = CostSignal::Positive(amount);
-                }
-            }
-            Ok(Some(_)) => {}
-            Err(()) => {
-                if !matches!(signal, CostSignal::Positive(_)) {
-                    signal = CostSignal::Unparseable;
-                }
-            }
-        }
-    }
-    signal
-}
 /// Combined reported cost for a retained candidate: the largest
 /// parseable amount across top-level and usage (the same charge
 /// reported twice is not summed). Unparseable amounts report as
